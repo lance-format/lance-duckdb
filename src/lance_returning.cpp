@@ -115,7 +115,7 @@ void LanceAppendReturningRows(ClientContext &context,
                               optional_ptr<LanceDatasetCacheEntry> dataset,
                               const vector<uint64_t> &row_ids,
                               const string &action) {
-  const auto &columns = table.GetColumns();
+  const auto &lance_table = table.Cast<LanceTableEntry>();
   auto table_types = table.GetTypes();
   vector<idx_t> assigned_to_table;
   vector<idx_t> assigned_to_input;
@@ -131,8 +131,7 @@ void LanceAppendReturningRows(ClientContext &context,
     }
     assigned_to_table.push_back(column);
     assigned_to_input.push_back(i);
-    assigned_names.push_back(
-        columns.GetColumn(PhysicalIndex(column)).Name().GetIdentifierName());
+    assigned_names.push_back(lance_table.PhysicalColumnName(column));
     assigned_types.push_back(table_types[column]);
     input_types.push_back(values.data[i].GetType());
   }
@@ -152,8 +151,7 @@ void LanceAppendReturningRows(ClientContext &context,
   for (idx_t i = 0; i < table_types.size(); i++) {
     if (needed[i] && !assigned[i]) {
       taken_to_table.push_back(i);
-      taken_names.push_back(
-          columns.GetColumn(PhysicalIndex(i)).Name().GetIdentifierName());
+      taken_names.push_back(lance_table.PhysicalColumnName(i));
       taken_types.push_back(table_types[i]);
     }
   }
