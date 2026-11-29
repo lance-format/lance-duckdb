@@ -1,0 +1,77 @@
+# name: test/sql/attached_column_alias_index.test
+# description: CREATE INDEX on an attached table indexes the physical field when DuckDB deduplicates case-insensitive columns
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/column_alias_index' AS ns (TYPE LANCE);
+
+# The physical fields are Foo, foo, foo_1 and st. The attached catalog exposes
+# the first three as Foo, foo_1 and foo_1_1.
+statement ok
+COPY (
+  SELECT i AS "Foo", 'w' || i AS "foo", [i::FLOAT, 1.0::FLOAT]::FLOAT[2] AS "foo_1", {'x': i} AS st
+  FROM range(8) t(i)
+) TO '{TEST_DIR}/column_alias_index/t.lance' (FORMAT lance);
+
+# SQL foo_1 is the physical foo.
+statement ok
+CREATE INDEX idx_btree ON ns.main.t (foo_1) USING BTREE;
+
+statement ok
+CREATE INDEX idx_fts ON ns.main.t (foo_1) USING INVERTED;
+
+# SQL foo_1_1 is the physical foo_1.
+statement ok
+CREATE INDEX idx_vec ON ns.main.t (foo_1_1) USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+statement ok
+CREATE INDEX idx_first ON ns.main.t (Foo) USING BTREE;
+
+# The qualified form resolves the same field.
+statement ok
+CREATE INDEX idx_qualified ON ns.main.t (t.foo_1_1) USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+# Only the leading segment is a catalog name; nested segments stay native.
+statement ok
+CREATE INDEX idx_nested ON ns.main.t (st.x) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON ns.main.t;
+----
+idx_btree	<REGEX>:.*	foo	8	<REGEX>:.*
+idx_first	<REGEX>:.*	Foo	8	<REGEX>:.*
+idx_fts	<REGEX>:.*	foo	8	<REGEX>:.*
+idx_nested	<REGEX>:.*	st.x	8	<REGEX>:.*
+idx_qualified	<REGEX>:.*	foo_1	8	<REGEX>:.*
+idx_vec	<REGEX>:.*	foo_1	8	<REGEX>:.*
+
+# A column that is not in the catalog is still rejected by Lance.
+statement error
+CREATE INDEX idx_missing ON ns.main.t (nope) USING BTREE;
+----
+index column not found
+
+# Same-typed fields: the unfixed build silently indexed another physical field.
+statement ok
+COPY (SELECT i AS "Foo", i * 2 AS "foo", i * 3 AS "foo_1" FROM range(8) t(i))
+TO '{TEST_DIR}/column_alias_index/u.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX u_second ON ns.main.u (foo_1) USING BTREE;
+
+statement ok
+CREATE INDEX u_third ON ns.main.u (foo_1_1) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON ns.main.u;
+----
+u_second	<REGEX>:.*	foo	8	<REGEX>:.*
+u_third	<REGEX>:.*	foo_1	8	<REGEX>:.*
+
+# The indexed predicate still returns the rows of the SQL column.
+query I
+SELECT "Foo" FROM ns.main.u WHERE foo_1_1 = 9;
+----
+3
