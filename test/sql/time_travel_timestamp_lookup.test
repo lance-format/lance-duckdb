@@ -1,0 +1,66 @@
+# name: test/sql/time_travel_timestamp_lookup.test
+# description: AT (TIMESTAMP) resolves a recent snapshot without reading the whole history
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+# 20 versions: v1 is the CREATE, v2..v20 are single-row INSERTs.
+statement ok
+CREATE OR REPLACE TABLE ns.main.deep AS SELECT 1::BIGINT AS id;
+
+statement ok
+SET VARIABLE after_v1 = (SELECT current_timestamp);
+
+loop i 2 21
+
+statement ok
+INSERT INTO ns.main.deep VALUES ({i});
+
+query I
+SELECT count(*) = {i} FROM ns.main.deep;
+----
+true
+
+statement ok
+SET VARIABLE after_v{i} = (SELECT current_timestamp);
+
+endloop
+
+# The lookup stays correct on a deep history.
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v15'));
+----
+15
+
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v19'));
+----
+19
+
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v1'));
+----
+1
+
+# Damage the manifest of v2. A recent cutoff is answered from the newest
+# manifests and must not read it, while a cutoff that needs it surfaces the error.
+statement ok
+COPY (SELECT 'damaged' AS x) TO '{TEST_DIR}/deep.lance/_versions/18446744073709551613.manifest' (FORMAT CSV, HEADER false);
+
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v15'));
+----
+15
+
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v19'));
+----
+19
+
+statement error
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v1'));
+----
+corrupt file

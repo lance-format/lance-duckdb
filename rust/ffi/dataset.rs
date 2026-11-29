@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
+use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::statistics::DatasetStatisticsExt;
@@ -318,24 +319,110 @@ impl TimestampCutoff {
 
 // Directory attachments use the URI's native commit handler. Read metadata
 // from the bound branch and store without caching a speculative checkout.
-async fn directory_version_manifest(
-    dataset: &lance::Dataset,
-    version: u64,
-) -> Option<lance_table::format::Manifest> {
-    let store = dataset.object_store(None).await.ok()?;
-    let handler = lance_table::io::commit::commit_handler_from_url(
-        dataset.uri(),
-        &dataset.store_params().cloned(),
-    )
-    .await
-    .ok()?;
-    let location = handler
-        .resolve_version_location(dataset.refs.base(), version, &store.inner)
-        .await
-        .ok()?;
-    lance_table::io::manifest::read_manifest(&store, &location.path, location.size)
-        .await
-        .ok()
+struct DirectoryManifestReader<'a> {
+    dataset: &'a lance::Dataset,
+    store: Arc<lance_io::object_store::ObjectStore>,
+    handler: Arc<dyn lance_table::io::commit::CommitHandler>,
+}
+
+impl<'a> DirectoryManifestReader<'a> {
+    async fn new(dataset: &'a lance::Dataset) -> lance::Result<Self> {
+        let store = dataset.object_store(None).await?;
+        let handler = lance_table::io::commit::commit_handler_from_url(
+            dataset.uri(),
+            &dataset.store_params().cloned(),
+        )
+        .await?;
+        Ok(Self {
+            dataset,
+            store,
+            handler,
+        })
+    }
+
+    /// Attached manifest locations of the bound branch, ascending by version.
+    /// This only lists paths; no manifest is read.
+    async fn locations(
+        &self,
+    ) -> lance::Result<BTreeMap<u64, lance_table::io::commit::ManifestLocation>> {
+        self.handler
+            .list_manifest_locations(self.dataset.refs.base(), &self.store, false)
+            .map_ok(|location| (location.version, location))
+            .try_collect()
+            .await
+    }
+
+    async fn resolve(
+        &self,
+        version: u64,
+    ) -> lance::Result<lance_table::io::commit::ManifestLocation> {
+        self.handler
+            .resolve_version_location(self.dataset.refs.base(), version, &self.store.inner)
+            .await
+    }
+
+    /// Commit time of `version` read from `location`; a manifest of another
+    /// version or branch is an error.
+    async fn timestamp_at(
+        &self,
+        version: u64,
+        location: &lance_table::io::commit::ManifestLocation,
+    ) -> lance::Result<chrono::DateTime<chrono::Utc>> {
+        let manifest =
+            lance_table::io::manifest::read_manifest(&self.store, &location.path, location.size)
+                .await?;
+        if manifest.version != version || manifest.branch != self.dataset.manifest().branch {
+            return Err(lance::Error::internal(format!(
+                "version {version} resolved a different manifest (version {}, branch {:?})",
+                manifest.version, manifest.branch
+            )));
+        }
+        Ok(manifest.timestamp())
+    }
+
+    async fn timestamp(&self, version: u64) -> lance::Result<chrono::DateTime<chrono::Utc>> {
+        let location = self.resolve(version).await?;
+        self.timestamp_at(version, &location).await
+    }
+}
+
+/// Manifests read concurrently per step of the newest-first timestamp scan.
+const TIMESTAMP_SCAN_CHUNK: usize = 16;
+
+/// Newest attached version below `head` that the cutoff includes, reading
+/// commit timestamps newest first and stopping at the first chunk with a hit.
+///
+/// Commit clocks need not be monotonic across concurrent writers, so the result
+/// is the greatest qualifying version, exactly what a full listing would pick,
+/// without reading the older manifests that cannot change it. `versions` must
+/// be ascending.
+async fn newest_version_at_cutoff<E, F, Fut>(
+    versions: &[u64],
+    cutoff: &TimestampCutoff,
+    head: u64,
+    read_timestamp: F,
+) -> Result<Option<u64>, E>
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<chrono::DateTime<chrono::Utc>, E>>,
+{
+    let candidates: Vec<u64> = versions.iter().copied().filter(|v| *v < head).collect();
+    for chunk in candidates.rchunks(TIMESTAMP_SCAN_CHUNK) {
+        let stamps = futures::future::try_join_all(chunk.iter().map(|version| {
+            let read = read_timestamp(*version);
+            async move { read.await.map(|timestamp| (*version, timestamp)) }
+        }))
+        .await?;
+        let hit = stamps
+            .iter()
+            .filter(|(_, timestamp)| cutoff.includes(*timestamp))
+            .map(|(version, _)| *version)
+            .max();
+        if hit.is_some() {
+            return Ok(hit);
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve the newest version committed at or before a UTC cutoff, given as
@@ -376,16 +463,22 @@ pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
     }
     let selected = match runtime::block_on(async {
         let dataset = &handle.dataset;
-        if directory && !lance_table::format::is_detached_version(head) && head > 1 {
-            let previous = head - 1;
-            if let Some(manifest) = directory_version_manifest(dataset, previous).await {
-                if manifest.version == previous
-                    && manifest.branch == dataset.manifest().branch
-                    && cutoff.includes(manifest.timestamp())
-                {
-                    return Ok(Some(previous));
+        if directory && !lance_table::format::is_detached_version(head) {
+            let reader = DirectoryManifestReader::new(dataset).await?;
+            if head > 1 {
+                let previous = head - 1;
+                if let Ok(timestamp) = reader.timestamp(previous).await {
+                    if cutoff.includes(timestamp) {
+                        return Ok(Some(previous));
+                    }
                 }
             }
+            let locations = reader.locations().await?;
+            let versions: Vec<u64> = locations.keys().copied().collect();
+            return newest_version_at_cutoff(&versions, &cutoff, head, |version| {
+                reader.timestamp_at(version, &locations[&version])
+            })
+            .await;
         }
         dataset
             .versions()
@@ -1565,6 +1658,126 @@ mod tests {
                 -1
             );
 
+            lance_close_dataset(handle);
+        }
+
+        let _ = fs::remove_dir_all(dataset_dir);
+    }
+
+    fn scan_stamp(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    #[test]
+    fn newest_version_scan_stops_at_the_first_chunk_with_a_hit() {
+        let versions: Vec<u64> = (1..=100).collect();
+        let reads = std::sync::Mutex::new(Vec::new());
+        let cutoff = TimestampCutoff::new(95_000_000, 0);
+        let selected = runtime::block_on(newest_version_at_cutoff(
+            &versions,
+            &cutoff,
+            100,
+            |version| {
+                reads.lock().unwrap().push(version);
+                async move { Ok::<_, std::io::Error>(scan_stamp(version as i64)) }
+            },
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected, Some(95));
+        let reads = reads.into_inner().unwrap();
+        assert_eq!(reads.len(), TIMESTAMP_SCAN_CHUNK);
+        assert!(reads.iter().all(|version| *version >= 84 && *version < 100));
+    }
+
+    #[test]
+    fn newest_version_scan_matches_the_full_listing_for_irregular_clocks() {
+        let versions: Vec<u64> = (1..=64).collect();
+        // Concurrent writers can stamp a newer version with an earlier clock.
+        let stamp = |version: u64| match version {
+            60 => 5,
+            30 => 90,
+            other => other as i64,
+        };
+        for cutoff_seconds in [0, 4, 5, 29, 30, 45, 59, 61, 90, 1_000] {
+            let cutoff = TimestampCutoff::new(cutoff_seconds * 1_000_000, 0);
+            for head in [1_u64, 2, 31, 61, 65] {
+                let expected = versions
+                    .iter()
+                    .filter(|v| **v < head && stamp(**v) <= cutoff_seconds)
+                    .max()
+                    .copied();
+                let selected = runtime::block_on(newest_version_at_cutoff(
+                    &versions,
+                    &cutoff,
+                    head,
+                    |version| async move { Ok::<_, std::io::Error>(scan_stamp(stamp(version))) },
+                ))
+                .unwrap()
+                .unwrap();
+                assert_eq!(selected, expected, "cutoff {cutoff_seconds} head {head}");
+            }
+        }
+    }
+
+    #[test]
+    fn newest_version_scan_surfaces_a_failed_manifest_read() {
+        let versions: Vec<u64> = (1..=40).collect();
+        let cutoff = TimestampCutoff::new(10_000_000, 0);
+        let failure = runtime::block_on(newest_version_at_cutoff(
+            &versions,
+            &cutoff,
+            41,
+            |version| async move {
+                if version == 38 {
+                    Err(std::io::Error::other("manifest unreadable"))
+                } else {
+                    Ok(scan_stamp(version as i64))
+                }
+            },
+        ))
+        .unwrap();
+        assert!(failure.is_err());
+    }
+
+    #[test]
+    fn test_version_at_timestamp_directory_scan_matches_full_listing_on_deep_history() {
+        let _counter_guard = crate::ffi::session::debug_counter_test_lock();
+        let dataset_dir =
+            std::env::temp_dir().join(format!("ffi-dataset-at-ts-deep-{}", rand::random::<u64>()));
+        let uri = dataset_dir.to_string_lossy().to_string();
+
+        external_write(&uri, vec![0], WriteMode::Create);
+        for id in 1..40 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            external_write(&uri, vec![id], WriteMode::Append);
+        }
+        let versions = runtime::block_on(async { Dataset::open(&uri).await?.versions().await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(versions.len(), 40);
+
+        unsafe {
+            let uri_c = CString::new(uri.clone()).unwrap();
+            let handle = lance_open_dataset(uri_c.as_ptr());
+            assert!(!handle.is_null());
+            for version in &versions {
+                let micros = version.timestamp.timestamp_micros()
+                    + i64::from(version.timestamp.timestamp_subsec_nanos() % 1_000 != 0);
+                let (mut scanned, mut listed) = (0u64, 0u64);
+                let scanned_rc =
+                    lance_dataset_version_at_timestamp(handle, micros, 0, true, &mut scanned);
+                let listed_rc =
+                    lance_dataset_version_at_timestamp(handle, micros, 0, false, &mut listed);
+                assert_eq!(scanned_rc, listed_rc, "version {}", version.version);
+                assert_eq!(scanned, listed, "version {}", version.version);
+            }
+            let before_first = versions[0].timestamp.timestamp_micros() - 1;
+            let mut out = 0u64;
+            assert_eq!(
+                lance_dataset_version_at_timestamp(handle, before_first, 0, true, &mut out),
+                1
+            );
             lance_close_dataset(handle);
         }
 
