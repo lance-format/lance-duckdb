@@ -228,6 +228,35 @@ static string NormalizeTableIndexColumnPath(const string &column,
       StripMatchingColumnQualifier(segments, table_qualifier));
 }
 
+// DuckDB deduplicates case-insensitive column names, so the catalog name of a
+// column can differ from its Lance field. Resolve the leading segment by its
+// catalog position and keep nested segments, which are native field names.
+static vector<string>
+ResolveTableIndexFieldSegments(const LanceTableEntry &table,
+                               vector<string> segments) {
+  if (segments.empty()) {
+    return segments;
+  }
+  const auto &columns = table.GetColumns();
+  for (auto &column : columns.Logical()) {
+    if (StringUtil::CIEquals(column.Name().GetIdentifierName(), segments[0])) {
+      segments[0] = table.PhysicalColumnName(column.StorageOid());
+      break;
+    }
+  }
+  return segments;
+}
+
+static string ResolveTableIndexColumnPath(const LanceTableEntry &table,
+                                          const string &column) {
+  vector<string> segments;
+  if (!TryParseLanceFieldPathSegments(column, segments)) {
+    return column;
+  }
+  return FormatLanceFieldPath(
+      ResolveTableIndexFieldSegments(table, std::move(segments)));
+}
+
 static bool StartsWithQuotedString(const string &sql) {
   return !sql.empty() && sql[0] == '\'';
 }
@@ -1257,6 +1286,7 @@ static void LanceCreateIndexFunc(ClientContext &context,
   auto &bind_data = data.bind_data->Cast<LanceIndexDdlBindData>();
   void *dataset = nullptr;
   string display_uri = bind_data.dataset_uri;
+  optional_ptr<LanceTableEntry> resolved_table;
   if (bind_data.target_is_table) {
     auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
                                     QualifiedName(Identifier(bind_data.catalog),
@@ -1268,6 +1298,7 @@ static void LanceCreateIndexFunc(ClientContext &context,
       throw InternalException(
           "__lance_create_index_table resolved non-Lance table entry");
     }
+    resolved_table = lance_entry;
     dataset = LanceOpenDatasetForTable(context, *lance_entry, display_uri);
   } else {
     dataset = LanceOpenDataset(context, bind_data.dataset_uri);
@@ -1277,9 +1308,15 @@ static void LanceCreateIndexFunc(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
 
+  vector<string> columns = bind_data.columns;
+  if (resolved_table) {
+    for (auto &c : columns) {
+      c = ResolveTableIndexColumnPath(*resolved_table, c);
+    }
+  }
   vector<const char *> col_ptrs;
-  col_ptrs.reserve(bind_data.columns.size());
-  for (auto &c : bind_data.columns) {
+  col_ptrs.reserve(columns.size());
+  for (auto &c : columns) {
     col_ptrs.push_back(c.c_str());
   }
   const char *name_ptr =
