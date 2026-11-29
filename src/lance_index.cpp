@@ -214,18 +214,29 @@ static bool TryParseLanceFieldPathSegments(const string &path,
   return !out_segments.empty();
 }
 
-static string NormalizeTableIndexColumnPath(const string &column,
-                                            const QualifiedName &table_name) {
+static string ResolveTableIndexColumnPath(const string &column,
+                                          const LanceTableEntry &table) {
   vector<string> segments;
   if (!TryParseLanceFieldPathSegments(column, segments)) {
     return column;
   }
 
+  auto table_name = table.ParentSchema().GetQualifiedName(table.name);
   vector<string> table_qualifier = {table_name.Catalog().GetIdentifierName(),
                                     table_name.Schema().GetIdentifierName(),
                                     table_name.Name().GetIdentifierName()};
-  return FormatLanceFieldPath(
-      StripMatchingColumnQualifier(segments, table_qualifier));
+  segments = StripMatchingColumnQualifier(segments, table_qualifier);
+
+  // Resolve the catalog column by storage ordinal. Lance resolves any nested
+  // fields and validates paths that have no matching catalog column.
+  auto &columns = table.GetColumns();
+  Identifier column_name(segments.front());
+  auto column_index = columns.GetColumnIndex(column_name);
+  if (column_index.index < columns.LogicalColumnCount()) {
+    segments.front() =
+        table.PhysicalColumnName(columns.GetColumn(column_index).StorageOid());
+  }
+  return FormatLanceFieldPath(segments);
 }
 
 static bool StartsWithQuotedString(const string &sql) {
@@ -1161,7 +1172,7 @@ LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
   return_types = {LogicalType::BIGINT};
   names = {"Count"};
   vector<string> columns;
-  columns.push_back(std::move(column));
+  columns.push_back(ResolveTableIndexColumnPath(column, *lance_entry));
   return make_uniq<LanceIndexDdlBindData>(
       std::move(catalog), std::move(schema), std::move(table),
       std::move(index_name), std::move(columns),
@@ -1844,15 +1855,13 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       if (!qname) {
         throw InternalException("CREATE INDEX is missing a target");
       }
-      auto column =
-          NormalizeTableIndexColumnPath(parse_data->columns[0], *qname);
       result.function = LanceCreateIndexTableTableFunction();
       result.parameters = {
           Value(qname->Catalog().GetIdentifierName()),
           Value(qname->Schema().GetIdentifierName()),
           Value(qname->Name().GetIdentifierName()),
           Value(parse_data->index_name),
-          Value(std::move(column)),
+          Value(parse_data->columns[0]),
           Value(parse_data->index_type),
           Value(parse_data->params_json),
           Value::BOOLEAN(parse_data->replace),

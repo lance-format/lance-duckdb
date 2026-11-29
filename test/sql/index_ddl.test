@@ -126,6 +126,27 @@ SHOW INDEXES ON ns.main.index_ddl_base;
 attached_label_idx	<REGEX>:.*	label	2048	<REGEX>:.*
 vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
 
+# DuckDB exposes physical Foo, foo and foo_1 as Foo, foo_1 and foo_1_1.
+statement ok
+COPY (SELECT 1 AS "Foo", 2 AS "foo", 3 AS "foo_1" UNION ALL SELECT 10, 20, 30)
+TO '{TEST_DIR}/index_ddl_alias.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+CREATE INDEX alias_idx ON ns.main.index_ddl_alias (foo_1) USING BTREE;
+
+statement ok
+CREATE INDEX suffix_idx ON ns.main.index_ddl_alias (index_ddl_alias.foo_1_1) USING BTREE;
+
+statement ok
+CREATE INDEX path_idx ON '{TEST_DIR}/index_ddl_alias.lance' (foo_1) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_alias.lance';
+----
+alias_idx	<REGEX>:.*	foo	2	<REGEX>:.*
+path_idx	<REGEX>:.*	foo_1	2	<REGEX>:.*
+suffix_idx	<REGEX>:.*	foo_1	2	<REGEX>:.*
+
 statement ok
 use ns;
 
