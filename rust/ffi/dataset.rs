@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
+use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::statistics::DatasetStatisticsExt;
@@ -339,17 +340,37 @@ impl<'a> DirectoryManifestReader<'a> {
         })
     }
 
-    async fn manifest(&self, version: u64) -> lance::Result<lance_table::format::Manifest> {
-        let location = self
-            .handler
-            .resolve_version_location(self.dataset.refs.base(), version, &self.store.inner)
-            .await?;
-        lance_table::io::manifest::read_manifest(&self.store, &location.path, location.size).await
+    /// Attached manifest locations of the bound branch, ascending by version.
+    /// This only lists paths; no manifest is read.
+    async fn locations(
+        &self,
+    ) -> lance::Result<BTreeMap<u64, lance_table::io::commit::ManifestLocation>> {
+        self.handler
+            .list_manifest_locations(self.dataset.refs.base(), &self.store, false)
+            .map_ok(|location| (location.version, location))
+            .try_collect()
+            .await
     }
 
-    /// Commit time of `version` on the bound branch; any other manifest is an error.
-    async fn timestamp(&self, version: u64) -> lance::Result<chrono::DateTime<chrono::Utc>> {
-        let manifest = self.manifest(version).await?;
+    async fn resolve(
+        &self,
+        version: u64,
+    ) -> lance::Result<lance_table::io::commit::ManifestLocation> {
+        self.handler
+            .resolve_version_location(self.dataset.refs.base(), version, &self.store.inner)
+            .await
+    }
+
+    /// Commit time of `version` read from `location`; a manifest of another
+    /// version or branch is an error.
+    async fn timestamp_at(
+        &self,
+        version: u64,
+        location: &lance_table::io::commit::ManifestLocation,
+    ) -> lance::Result<chrono::DateTime<chrono::Utc>> {
+        let manifest =
+            lance_table::io::manifest::read_manifest(&self.store, &location.path, location.size)
+                .await?;
         if manifest.version != version || manifest.branch != self.dataset.manifest().branch {
             return Err(lance::Error::internal(format!(
                 "version {version} resolved a different manifest (version {}, branch {:?})",
@@ -357,6 +378,11 @@ impl<'a> DirectoryManifestReader<'a> {
             )));
         }
         Ok(manifest.timestamp())
+    }
+
+    async fn timestamp(&self, version: u64) -> lance::Result<chrono::DateTime<chrono::Utc>> {
+        let location = self.resolve(version).await?;
+        self.timestamp_at(version, &location).await
     }
 }
 
@@ -447,14 +473,10 @@ pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
                     }
                 }
             }
-            let versions: Vec<u64> = dataset
-                .version_refs()
-                .await?
-                .into_iter()
-                .map(|version| version.version)
-                .collect();
+            let locations = reader.locations().await?;
+            let versions: Vec<u64> = locations.keys().copied().collect();
             return newest_version_at_cutoff(&versions, &cutoff, head, |version| {
-                reader.timestamp(version)
+                reader.timestamp_at(version, &locations[&version])
             })
             .await;
         }
