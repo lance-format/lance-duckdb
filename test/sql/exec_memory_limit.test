@@ -18,7 +18,8 @@ TO '{TEST_DIR}/exec_memory.lance' (FORMAT lance, max_rows_per_file 65536);
 # EXPLAIN itself allocates, and the next phase exhausts the budget on purpose.
 query II
 EXPLAIN (FORMAT JSON)
-SELECT id, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id;
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
 physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
 
@@ -155,8 +156,10 @@ SET temp_file_encryption = true;
 statement ok
 SET memory_limit = '16MB';
 
+# Keep SUM in the outer result so Lance retains the sum state for each group.
 statement error
-SELECT count(*) FROM (SELECT id, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
 Out of Memory Error
 
