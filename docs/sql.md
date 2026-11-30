@@ -71,14 +71,29 @@ endpoint.
 
 ### Aggregate memory
 
-Pushed aggregates account their tracked intermediate state in DuckDB's shared
-`memory_limit` budget and use the connection's `operator_memory_limit` at
-execution time, including prepared statements. Reservations appear under
-`EXTENSION` in `duckdb_memory()`.
+A pushed aggregate runs in two phases. Lance aggregates the rows of each scan
+partition, and DuckDB's own aggregate combines those partial results per group
+(it appears as a `HASH_GROUP_BY` above the Lance exec scan in `EXPLAIN`).
+DuckDB's aggregate holds the groups, so they stay within `memory_limit` and
+spill to `temp_directory` as in any DuckDB aggregate, following
+`max_temp_directory_size`.
 
-Pushed aggregates fail with a memory error when admission fails; they do not
-spill to disk. Scan batches and Lance caches are outside this accounting, so
-these settings are not a limit on total process memory.
+Lance's phase does not spill. Its state is charged to DuckDB's shared
+`memory_limit` budget and limited by the connection's `operator_memory_limit`
+at execution time, including prepared statements; reservations appear under
+`EXTENSION` in `duckdb_memory()`. Its grouped state may use at most 1/16 of
+`memory_limit` (the share DuckDB guarantees each operator), leaving the rest
+to DuckDB's aggregate; when a reservation is refused, Lance hands the groups it
+holds to DuckDB early. When most rows form their own group it stops grouping
+and passes rows through. State Lance cannot hand back early, such as an
+ungrouped `MIN` holding one large value, is limited by `operator_memory_limit`
+alone. It runs one partition per DuckDB thread.
+
+An aggregate whose input a join filters at runtime (DuckDB's join filter
+pushdown) is not pushed: DuckDB runs it with the filter applied.
+
+Scan batches and Lance caches are outside this accounting, so these settings
+are not a limit on total process memory.
 
 ## JSON columns
 

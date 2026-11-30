@@ -1,4 +1,4 @@
-use datafusion::functions_aggregate::expr_fn::{avg, max, min, sum};
+use datafusion::functions_aggregate::expr_fn::{max, min, sum};
 use datafusion::prelude::lit;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::{Expr, Operator};
@@ -9,29 +9,23 @@ pub struct ExecIr {
     pub scan_projection: Vec<String>,
     pub groups: Vec<GroupIr>,
     pub aggs: Vec<AggIr>,
-    pub order_by: Vec<OrderByIr>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GroupIr {
     pub output_name: String,
     pub expr: ExprIr,
-    pub output_type: Option<OutputTypeHint>,
+    pub output_type: OutputTypeHint,
 }
 
+/// One aggregate of the plan. Its output column holds the aggregate of a part
+/// of the input, which DuckDB combines with the other parts.
 #[derive(Debug, Clone)]
 pub struct AggIr {
     pub func: AggFunc,
     pub output_name: String,
     pub args: Vec<ExprIr>,
-    pub output_type: Option<OutputTypeHint>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OrderByIr {
-    pub column: String,
-    pub asc: bool,
-    pub nulls_first: bool,
+    pub output_type: OutputTypeHint,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +35,6 @@ pub enum AggFunc {
     CountStar,
     Min,
     Max,
-    Avg,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +91,9 @@ pub fn parse_exec_ir_v1(bytes: &[u8]) -> Result<ExecIr, String> {
     if magic != b"LEX1" {
         return Err("invalid ExecIR magic".to_string());
     }
+    // Version 5 returns partial aggregates, which earlier versions did not.
     let version = c.read_u32()?;
-    if version != 1 && version != 2 && version != 3 && version != 4 {
+    if version != 5 {
         return Err(format!("unsupported ExecIR version: {version}"));
     }
     let _flags = c.read_u32()?;
@@ -113,20 +107,17 @@ pub fn parse_exec_ir_v1(bytes: &[u8]) -> Result<ExecIr, String> {
         scan_projection.push(c.read_string()?);
     }
 
-    let mut groups = Vec::new();
-    if version >= 3 {
-        let group_len = c.read_u32()? as usize;
-        groups = Vec::with_capacity(group_len);
-        for _ in 0..group_len {
-            let output_name = c.read_string()?;
-            let expr = parse_expr_ir(&mut c)?;
-            let output_type = Some(parse_output_type_hint(&mut c)?);
-            groups.push(GroupIr {
-                output_name,
-                expr,
-                output_type,
-            });
-        }
+    let group_len = c.read_u32()? as usize;
+    let mut groups = Vec::with_capacity(group_len);
+    for _ in 0..group_len {
+        let output_name = c.read_string()?;
+        let expr = parse_expr_ir(&mut c)?;
+        let output_type = parse_output_type_hint(&mut c)?;
+        groups.push(GroupIr {
+            output_name,
+            expr,
+            output_type,
+        });
     }
 
     let agg_len = c.read_u32()? as usize;
@@ -138,7 +129,6 @@ pub fn parse_exec_ir_v1(bytes: &[u8]) -> Result<ExecIr, String> {
             3 => AggFunc::CountStar,
             4 => AggFunc::Min,
             5 => AggFunc::Max,
-            6 => AggFunc::Avg,
             v => return Err(format!("invalid AggFunc tag: {v}")),
         };
         let output_name = c.read_string()?;
@@ -147,33 +137,13 @@ pub fn parse_exec_ir_v1(bytes: &[u8]) -> Result<ExecIr, String> {
         for _ in 0..arg_count {
             args.push(parse_expr_ir(&mut c)?);
         }
-        let output_type = if version >= 2 {
-            Some(parse_output_type_hint(&mut c)?)
-        } else {
-            None
-        };
+        let output_type = parse_output_type_hint(&mut c)?;
         aggs.push(AggIr {
             func,
             output_name,
             args,
             output_type,
         });
-    }
-
-    let mut order_by = Vec::new();
-    if version >= 3 {
-        let order_len = c.read_u32()? as usize;
-        order_by = Vec::with_capacity(order_len);
-        for _ in 0..order_len {
-            let column = c.read_string()?;
-            let asc = c.read_u8()? != 0;
-            let nulls_first = c.read_u8()? != 0;
-            order_by.push(OrderByIr {
-                column,
-                asc,
-                nulls_first,
-            });
-        }
     }
 
     if !c.is_eof() {
@@ -185,7 +155,6 @@ pub fn parse_exec_ir_v1(bytes: &[u8]) -> Result<ExecIr, String> {
         scan_projection,
         groups,
         aggs,
-        order_by,
     })
 }
 
@@ -333,13 +302,6 @@ pub fn agg_ir_to_df_expr(agg: &AggIr) -> Result<Expr, String> {
             }
             let arg = expr_ir_to_df_expr(&agg.args[0])?;
             max(arg)
-        }
-        AggFunc::Avg => {
-            if agg.args.len() != 1 {
-                return Err("avg must have 1 arg".to_string());
-            }
-            let arg = expr_ir_to_df_expr(&agg.args[0])?;
-            avg(arg)
         }
     };
     Ok(base_expr.alias(&agg.output_name))

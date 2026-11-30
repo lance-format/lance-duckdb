@@ -4,19 +4,26 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema};
 use datafusion::catalog::TableProvider;
-use datafusion::dataframe::DataFrame;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::{cast, Column};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode, AggregateMode};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use datafusion::physical_plan::SendableRecordBatchStream;
-use datafusion::prelude::SessionContext;
-use datafusion_common::{DataFusionError, Result as DFResult};
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream,
+};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_common::{internal_err, DataFusionError, Result as DFResult};
 use datafusion_expr::Expr;
 use futures::StreamExt;
 use lance_table::format::Fragment;
 
 use crate::error::{clear_last_error, datafusion_error_code, set_last_error, ErrorCode};
-use crate::exec_ir::{agg_ir_to_df_expr, literal_column, output_type_to_arrow, parse_exec_ir_v1};
+use crate::exec_ir::{agg_ir_to_df_expr, output_type_to_arrow, parse_exec_ir_v1, ExecIr};
 use crate::runtime;
 
 use super::memory_pool::LanceMemoryPoolCallbacks;
@@ -199,12 +206,22 @@ fn projected_schema(handle: &DatasetHandle, projection: &[String]) -> Result<Arc
     Ok(Arc::new(Schema::new(fields)))
 }
 
-async fn build_exec_df(
+/// Plans the first phase of the aggregation: per input partition, each group's
+/// aggregates over the rows of that partition, cast to the types the IR asks
+/// for. DuckDB combines these partial aggregates, so its own aggregate holds the
+/// groups and spills them within DuckDB's memory limit and temp directory
+/// settings.
+///
+/// DataFusion's partial aggregation does not spill. When its memory reservation
+/// fails it emits the groups it holds, and when most rows form their own
+/// group it stops grouping and passes rows through as partial aggregates
+/// (`skip_partial_aggregation_probe_*`), so its memory use stays bounded.
+async fn build_exec_plan(
     handle: &DatasetHandle,
     exec_ir: &[u8],
-    ctx: SessionContext,
+    ctx: &SessionContext,
     threads: usize,
-) -> Result<DataFrame, String> {
+) -> Result<Arc<dyn ExecutionPlan>, String> {
     let exec_ir = parse_exec_ir_v1(exec_ir).map_err(|e| format!("exec_ir parse: {e}"))?;
 
     let filter = if exec_ir.filter_ir.is_empty() {
@@ -253,54 +270,81 @@ async fn build_exec_df(
         .map(agg_ir_to_df_expr)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let df = df
+    let plan = df
         .aggregate(group_exprs, agg_exprs)
+        .map_err(|e| e.to_string())?
+        .create_physical_plan()
+        .await
         .map_err(|e| e.to_string())?;
+    let partial = partial_aggregate(&plan).map_err(|e| e.to_string())?;
+    cast_outputs(partial, &exec_ir)
+}
 
-    let mut select_exprs = Vec::with_capacity(exec_ir.groups.len() + exec_ir.aggs.len());
-
-    for g in exec_ir.groups.iter() {
-        let name = g.output_name.as_str();
-        let expr = if let Some(hint) = &g.output_type {
-            let dtype = output_type_to_arrow(hint)?;
-            Expr::Cast(datafusion_expr::Cast::new(
-                Box::new(literal_column(name)),
-                dtype,
-            ))
-            .alias(name)
-        } else {
-            literal_column(name)
-        };
-        select_exprs.push(expr);
+/// The aggregation that reads the scan, run as DataFusion's partial
+/// aggregation. The planner places it at the bottom of the aggregate stages, or
+/// plans a single stage (`Single*`) when one partition suffices; the stages
+/// above it would complete the groups inside DataFusion.
+fn partial_aggregate(plan: &Arc<dyn ExecutionPlan>) -> DFResult<Arc<dyn ExecutionPlan>> {
+    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        if aggregate.mode().input_mode() == AggregateInputMode::Raw {
+            if *aggregate.mode() == AggregateMode::Partial {
+                return Ok(Arc::clone(plan));
+            }
+            return Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                aggregate.group_expr().clone(),
+                aggregate.aggr_expr().to_vec(),
+                aggregate.filter_expr().to_vec(),
+                Arc::clone(aggregate.input()),
+                aggregate.input_schema(),
+            )?));
+        }
     }
-    for agg in exec_ir.aggs.iter() {
-        let name = agg.output_name.as_str();
-        let expr = if let Some(hint) = &agg.output_type {
-            let dtype = output_type_to_arrow(hint)?;
-            Expr::Cast(datafusion_expr::Cast::new(
-                Box::new(literal_column(name)),
-                dtype,
-            ))
-            .alias(name)
-        } else {
-            literal_column(name)
-        };
-        select_exprs.push(expr);
+    match plan.children().as_slice() {
+        [child] => partial_aggregate(child),
+        _ => internal_err!("exec plan has no aggregation over its scan"),
     }
+}
 
-    let df = df.select(select_exprs).map_err(|e| e.to_string())?;
-
-    if exec_ir.order_by.is_empty() {
-        return Ok(df);
-    }
-
-    let sort_exprs = exec_ir
-        .order_by
+/// Names the partial aggregation's columns as the IR does and casts them to the
+/// IR's output types. Each supported aggregate (SUM, COUNT, MIN, MAX) has one
+/// state column of its result type, so this matches the types of its result.
+fn cast_outputs(
+    plan: Arc<dyn ExecutionPlan>,
+    exec_ir: &ExecIr,
+) -> Result<Arc<dyn ExecutionPlan>, String> {
+    let schema = plan.schema();
+    let outputs = exec_ir
+        .groups
         .iter()
-        .map(|o| literal_column(&o.column).sort(o.asc, o.nulls_first))
-        .collect();
-
-    df.sort(sort_exprs).map_err(|e| e.to_string())
+        .map(|g| (&g.output_name, &g.output_type))
+        .chain(
+            exec_ir
+                .aggs
+                .iter()
+                .map(|a| (&a.output_name, &a.output_type)),
+        )
+        .collect::<Vec<_>>();
+    if schema.fields().len() != outputs.len() {
+        return Err(format!(
+            "partial aggregation returns {} columns for {} outputs",
+            schema.fields().len(),
+            outputs.len()
+        ));
+    }
+    let exprs = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, hint))| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(schema.field(i).name(), i));
+            let expr =
+                cast(column, &schema, output_type_to_arrow(hint)?).map_err(|e| e.to_string())?;
+            Ok((expr, name.clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Arc::new(
+        ProjectionExec::try_new(exprs, plan).map_err(|e| e.to_string())?,
+    ))
 }
 
 #[no_mangle]
@@ -330,8 +374,7 @@ fn get_exec_schema_inner(
     let bytes = unsafe { slice_from_ptr(exec_ir, exec_ir_len, "exec_ir")? };
 
     let schema_res = runtime::block_on(async {
-        let df = build_exec_df(handle, bytes, SessionContext::new(), 0).await?;
-        let plan = df.create_physical_plan().await.map_err(|e| e.to_string())?;
+        let plan = build_exec_plan(handle, bytes, &SessionContext::new(), 0).await?;
         Ok::<_, String>(plan.schema())
     })
     .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?;
@@ -341,6 +384,31 @@ fn get_exec_schema_inner(
     Ok(Arc::new(Schema::new(schema.fields().clone())))
 }
 
+/// The session an exec plan runs in: DuckDB's memory pool and thread budget.
+fn exec_session(pool: Arc<dyn MemoryPool>, threads: usize) -> DFResult<SessionContext> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        // DataFusion spill files cannot participate in DuckDB's shared temp
+        // quota or encryption policy. The partial aggregation never spills, and
+        // operators that would (repartitioning) are left out of the plan.
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    // One partial aggregation per scan partition, as many as DuckDB threads.
+    // Round-robin repartitioning would run more, and its buffers spill under
+    // memory pressure.
+    let mut config = SessionConfig::new()
+        .with_target_partitions(threads.max(1))
+        .with_round_robin_repartition(false);
+    // The partial aggregation's state is capped below memory_limit (see the
+    // pool's try_grow). The migrated partial streams (DataFusion's default)
+    // hand back even a single group when refused; the fallback grouped stream
+    // needs two or more, so a single wide group would fail there.
+    config.options_mut().execution.enable_migration_aggregate = true;
+    Ok(SessionContext::new_with_config_rt(config, runtime))
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct LanceExecContext {
@@ -348,17 +416,24 @@ pub struct LanceExecContext {
     pub memory_pool: LanceMemoryPoolCallbacks,
 }
 
+/// A planned exec IR. Each output partition is a partial aggregation over one
+/// scan partition, so DuckDB threads read the partitions concurrently.
+pub struct ExecPlanHandle {
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn lance_create_dataset_exec_stream_ir(
+pub unsafe extern "C" fn lance_create_exec_plan(
     dataset: *mut c_void,
     exec_ir: *const u8,
     exec_ir_len: usize,
     exec_ctx: *const LanceExecContext,
 ) -> *mut c_void {
-    match create_dataset_exec_stream_ir_inner(dataset, exec_ir, exec_ir_len, exec_ctx) {
-        Ok(stream) => {
+    match create_exec_plan_inner(dataset, exec_ir, exec_ir_len, exec_ctx) {
+        Ok(plan) => {
             clear_last_error();
-            Box::into_raw(Box::new(stream)) as *mut c_void
+            Box::into_raw(Box::new(plan)) as *mut c_void
         }
         Err(err) => {
             set_last_error(err.code, err.message);
@@ -367,12 +442,12 @@ pub unsafe extern "C" fn lance_create_dataset_exec_stream_ir(
     }
 }
 
-fn create_dataset_exec_stream_ir_inner(
+fn create_exec_plan_inner(
     dataset: *mut c_void,
     exec_ir: *const u8,
     exec_ir_len: usize,
     exec_ctx: *const LanceExecContext,
-) -> FfiResult<StreamHandle> {
+) -> FfiResult<ExecPlanHandle> {
     if exec_ctx.is_null() {
         return Err(FfiError::new(ErrorCode::Exec, "missing exec context"));
     }
@@ -384,34 +459,241 @@ fn create_dataset_exec_stream_ir_inner(
     let handle = unsafe { dataset_handle(dataset)? };
     let bytes = unsafe { slice_from_ptr(exec_ir, exec_ir_len, "exec_ir")? };
 
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(pool)
-        // DataFusion spill files cannot participate in DuckDB's shared temp
-        // quota or encryption policy. Fail admission instead of bypassing them.
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
-        .build_arc()
+    let ctx = exec_session(pool, exec_ctx.threads as usize)
         .map_err(|e| FfiError::new(ErrorCode::Exec, e.to_string()))?;
-    let ctx = SessionContext::new_with_config_rt(Default::default(), runtime);
-
-    let stream_res = runtime::block_on(async {
-        let df = build_exec_df(handle, bytes, ctx, exec_ctx.threads as usize)
-            .await
-            .map_err(|e| FfiError::new(ErrorCode::Exec, format!("exec plan: {e}")))?;
-        df.execute_stream().await.map_err(|e| {
-            FfiError::new(
-                datafusion_error_code(&e, ErrorCode::Exec),
-                format!("exec stream: {e}"),
-            )
-        })
+    let plan = runtime::block_on(build_exec_plan(
+        handle,
+        bytes,
+        &ctx,
+        exec_ctx.threads as usize,
+    ))
+    .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?
+    .map_err(|e| FfiError::new(ErrorCode::Exec, format!("exec plan: {e}")))?;
+    Ok(ExecPlanHandle {
+        plan,
+        task_ctx: ctx.task_ctx(),
     })
-    .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?;
+}
 
-    let stream = stream_res?;
+#[no_mangle]
+pub unsafe extern "C" fn lance_exec_plan_partition_count(plan: *mut c_void) -> usize {
+    if plan.is_null() {
+        return 0;
+    }
+    let plan = unsafe { &*(plan as *const ExecPlanHandle) };
+    plan.plan.output_partitioning().partition_count()
+}
 
-    let df_stream = crate::datafusion_stream::DataFusionStream::try_new(stream)
-        .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?;
+/// A stream over one output partition. Streams keep what they read alive, so
+/// they may outlive the plan handle.
+#[no_mangle]
+pub unsafe extern "C" fn lance_exec_plan_execute(
+    plan: *mut c_void,
+    partition: usize,
+) -> *mut c_void {
+    if plan.is_null() {
+        set_last_error(ErrorCode::Exec, "missing exec plan");
+        return ptr::null_mut();
+    }
+    let plan = unsafe { &*(plan as *const ExecPlanHandle) };
+    let stream = runtime::handle()
+        .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))
+        .and_then(|handle| {
+            // Partition streams spawn their scan on the runtime.
+            let _guard = handle.enter();
+            plan.plan
+                .execute(partition, Arc::clone(&plan.task_ctx))
+                .map_err(|e| {
+                    FfiError::new(
+                        datafusion_error_code(&e, ErrorCode::Exec),
+                        format!("exec stream: {e}"),
+                    )
+                })
+        })
+        .and_then(|stream| {
+            crate::datafusion_stream::DataFusionStream::try_new(stream)
+                .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))
+        });
+    match stream {
+        Ok(stream) => {
+            clear_last_error();
+            Box::into_raw(Box::new(StreamHandle::DataFusion(stream))) as *mut c_void
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            ptr::null_mut()
+        }
+    }
+}
 
-    Ok(StreamHandle::DataFusion(df_stream))
+#[no_mangle]
+pub unsafe extern "C" fn lance_free_exec_plan(plan: *mut c_void) {
+    if !plan.is_null() {
+        drop(unsafe { Box::from_raw(plan as *mut ExecPlanHandle) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow::array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use lance::dataset::{Dataset, WriteParams};
+
+    use super::*;
+
+    /// `rows` rows over `groups` groups: g = i % groups, v = 1.0.
+    fn write_dataset(uri: &str, rows: i64, groups: i64) -> DatasetHandle {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("v", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % groups))),
+                Arc::new(Float64Array::from(vec![1.0; rows as usize])),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let params = WriteParams {
+            max_rows_per_file: (rows / 4) as usize,
+            ..Default::default()
+        };
+        let dataset = runtime::block_on(Dataset::write(reader, uri, Some(params)))
+            .unwrap()
+            .unwrap();
+        DatasetHandle::new(Arc::new(dataset))
+    }
+
+    fn write_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_column_ref(out: &mut Vec<u8>, name: &str) {
+        out.push(1);
+        write_str(out, name);
+    }
+
+    /// `SELECT g, sum(v) AS s, count(*) AS n GROUP BY g` as ExecIR version 5.
+    fn sum_count_by_g() -> Vec<u8> {
+        let mut out = b"LEX1".to_vec();
+        for value in [5u32, 0, 0, 2] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        write_str(&mut out, "g");
+        write_str(&mut out, "v");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        write_str(&mut out, "g");
+        write_column_ref(&mut out, "g");
+        out.push(2); // BIGINT
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.push(1); // SUM
+        write_str(&mut out, "s");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        write_column_ref(&mut out, "v");
+        out.push(3); // DOUBLE
+        out.push(3); // COUNT(*)
+        write_str(&mut out, "n");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(2); // BIGINT
+        out
+    }
+
+    fn plan(handle: &DatasetHandle, pool_bytes: usize) -> (SessionContext, Arc<dyn ExecutionPlan>) {
+        let ctx = exec_session(Arc::new(GreedyMemoryPool::new(pool_bytes)), 2).unwrap();
+        let plan = runtime::block_on(build_exec_plan(handle, &sum_count_by_g(), &ctx, 2))
+            .unwrap()
+            .unwrap();
+        (ctx, plan)
+    }
+
+    fn aggregate_modes(plan: &Arc<dyn ExecutionPlan>, modes: &mut Vec<AggregateMode>) {
+        if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+            modes.push(*aggregate.mode());
+        }
+        for child in plan.children() {
+            aggregate_modes(child, modes);
+        }
+    }
+
+    #[test]
+    fn exec_plan_returns_partial_aggregates_in_the_requested_types() {
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let handle = write_dataset(&dir.path_str(), 1_000, 10);
+        let (_, plan) = plan(&handle, usize::MAX);
+
+        let mut modes = Vec::new();
+        aggregate_modes(&plan, &mut modes);
+        assert_eq!(modes, vec![AggregateMode::Partial]);
+        let schema = plan.schema();
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().as_str(), f.data_type().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            vec![
+                ("g", DataType::Int64),
+                ("s", DataType::Float64),
+                ("n", DataType::Int64),
+            ]
+        );
+    }
+
+    /// The groups need more memory than the pool holds, and spilling is
+    /// disabled: the partial aggregation emits groups early instead of failing,
+    /// and the parts add up to the totals.
+    #[test]
+    fn partial_aggregation_emits_early_under_memory_pressure() {
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let (rows, groups) = (400_000, 100_000);
+        let handle = write_dataset(&dir.path_str(), rows, groups);
+        let (ctx, plan) = plan(&handle, 2 * 1024 * 1024);
+
+        let batches = runtime::block_on(datafusion::physical_plan::collect(plan, ctx.task_ctx()))
+            .unwrap()
+            .unwrap();
+        let mut totals: HashMap<i64, (f64, i64)> = HashMap::new();
+        let mut parts = 0;
+        for batch in &batches {
+            let g = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let s = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let n = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let total = totals.entry(g.value(row)).or_default();
+                total.0 += s.value(row);
+                total.1 += n.value(row);
+            }
+            parts += batch.num_rows();
+        }
+        // Without early emission, each of the two partitions returns a group
+        // once.
+        assert!(
+            parts > 2 * groups as usize,
+            "expected early emission, got {parts} rows"
+        );
+        assert_eq!(totals.len(), groups as usize);
+        let per_group = rows / groups;
+        assert!(totals
+            .values()
+            .all(|&(s, n)| s == per_group as f64 && n == per_group));
+    }
 }

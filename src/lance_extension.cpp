@@ -2,6 +2,7 @@
 
 #include "lance_extension.hpp"
 #include "lance_blob.hpp"
+#include "lance_exec_ir.hpp"
 #include "lance_secrets.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
@@ -34,6 +35,7 @@ static void LoadInternal(ExtensionLoader &loader) {
   RegisterLanceWrite(loader);
   RegisterLanceMaintenance(loader);
   RegisterLanceVersions(loader);
+  loader.RegisterFunction(GetLanceExecFunctions());
 }
 
 void LanceExtension::Load(ExtensionLoader &loader) {

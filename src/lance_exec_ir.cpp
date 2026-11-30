@@ -5,11 +5,14 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
-#include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -20,15 +23,12 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_order.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <tuple>
 #include <unordered_set>
 
 namespace duckdb {
@@ -105,6 +105,7 @@ enum class ExecIrAggFunc : uint8_t {
   COUNT_STAR = 3,
   MIN = 4,
   MAX = 5,
+  // Never encoded: an AVG is sent as a SUM and a COUNT.
   AVG = 6,
 };
 
@@ -667,10 +668,9 @@ bool TryEncodeLanceExecIRv1(
     const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
     const string &filter_ir_msg, const vector<idx_t> &extra_scan_col_ids,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
-    const LogicalAggregate &aggregate, const LogicalOrder *order,
-    const LogicalProjection *post_projection, string &out_exec_ir,
-    vector<LanceExecIRFinish> &out_finishes) {
-  out_finishes.clear();
+    const LogicalAggregate &aggregate, string &out_exec_ir,
+    vector<LanceExecIRAggregate> &out_aggregates) {
+  out_aggregates.clear();
   if (!aggregate.grouping_functions.empty()) {
     if (ExecIrFailfast()) {
       throw IOException("ExecIR grouping functions not supported");
@@ -725,11 +725,11 @@ bool TryEncodeLanceExecIRv1(
     string encoded_args;
     string output_type_hint;
     uint32_t arg_count;
-    // An AVG in `out_finishes`, encoded as SUM(CAST(x AS DECIMAL(38, s))) and
-    // COUNT(x).
-    bool avg_finish = false;
+    // An AVG, encoded as SUM(sum_args) and COUNT(x): sum_args is
+    // CAST(x AS DECIMAL(38, s)) for integer and DECIMAL inputs, else x.
+    bool avg = false;
     string sum_args;
-    uint8_t sum_scale = 0;
+    string sum_type_hint;
   };
 
   std::function<bool(const Expression &)> is_supported_group_expr;
@@ -954,6 +954,29 @@ bool TryEncodeLanceExecIRv1(
 
     enc.arg_count = arg_count;
     enc.encoded_args = std::move(args_buf);
+
+    LanceExecIRAggregate result;
+    result.input_type =
+        arg_expr ? arg_expr->GetReturnType() : LogicalType::INVALID;
+    switch (func) {
+    case ExecIrAggFunc::COUNT:
+    case ExecIrAggFunc::COUNT_STAR:
+      result.kind = LanceExecIRAggregate::Kind::COUNT;
+      break;
+    case ExecIrAggFunc::MIN:
+      result.kind = LanceExecIRAggregate::Kind::MIN;
+      break;
+    case ExecIrAggFunc::MAX:
+      result.kind = LanceExecIRAggregate::Kind::MAX;
+      break;
+    case ExecIrAggFunc::SUM:
+      result.kind = integer_sum ? LanceExecIRAggregate::Kind::INTEGER_SUM
+                                : LanceExecIRAggregate::Kind::SUM;
+      break;
+    case ExecIrAggFunc::AVG:
+      result.kind = LanceExecIRAggregate::Kind::AVG;
+      break;
+    }
     if (arg_expr &&
         (func == ExecIrAggFunc::SUM || func == ExecIrAggFunc::AVG)) {
       auto &input_type = arg_expr->GetReturnType();
@@ -985,21 +1008,34 @@ bool TryEncodeLanceExecIRv1(
         }
         return false;
       }
-      if (func == ExecIrAggFunc::AVG &&
-          (is_decimal || IsExecIntegerSumInput(input_type))) {
-        enc.avg_finish = true;
-        enc.sum_args = std::move(exact_sum_args);
-        enc.sum_scale = scale;
-        out_finishes.push_back(LanceExecIRFinish{
-            LanceExecIRFinish::Kind::AVG, agg_idx, input_type,
-            LogicalType::DECIMAL(Decimal::MAX_WIDTH_INT128, scale)});
+      auto exact = is_decimal || IsExecIntegerSumInput(input_type);
+      if (func == ExecIrAggFunc::AVG) {
+        if (!exact && input_type.id() != LogicalTypeId::DOUBLE) {
+          if (ExecIrFailfast()) {
+            throw IOException("ExecIR avg input type not supported: " +
+                              input_type.ToString());
+          }
+          return false;
+        }
+        auto sum_type =
+            exact ? LogicalType::DECIMAL(Decimal::MAX_WIDTH_INT128, scale)
+                  : LogicalType::DOUBLE;
+        enc.avg = true;
+        enc.sum_args = exact ? std::move(exact_sum_args) : enc.encoded_args;
+        if (!TryEncodeOutputTypeHint(sum_type, enc.sum_type_hint)) {
+          return false;
+        }
+        result.partial_types = {sum_type, LogicalType::BIGINT};
       } else if (integer_sum) {
         enc.encoded_args = std::move(exact_sum_args);
-        out_finishes.push_back(LanceExecIRFinish{
-            LanceExecIRFinish::Kind::INTEGER_SUM, agg_idx, input_type,
-            LogicalType::DECIMAL(Decimal::MAX_WIDTH_INT128, 0)});
+        result.partial_types = {
+            LogicalType::DECIMAL(Decimal::MAX_WIDTH_INT128, 0)};
       }
     }
+    if (result.partial_types.empty()) {
+      result.partial_types = {expr->GetReturnType()};
+    }
+    out_aggregates.push_back(std::move(result));
     aggs.push_back(std::move(enc));
   }
 
@@ -1034,7 +1070,7 @@ bool TryEncodeLanceExecIRv1(
                       groups.size() * 16 + aggregate.expressions.size() * 32);
 
   WriteBytes(out_exec_ir, reinterpret_cast<const_data_ptr_t>("LEX1"), 4);
-  WriteU32(out_exec_ir, 4); // version
+  WriteU32(out_exec_ir, 5); // version
   WriteU32(out_exec_ir, 0); // reserved flags
 
   if (NumericCast<idx_t>(filter_ir_msg.size()) >
@@ -1075,8 +1111,8 @@ bool TryEncodeLanceExecIRv1(
   }
 
   auto exec_agg_count = aggs.size();
-  for (auto &finish : out_finishes) {
-    if (finish.kind == LanceExecIRFinish::Kind::AVG) {
+  for (auto &agg : aggs) {
+    if (agg.avg) {
       exec_agg_count++;
     }
   }
@@ -1099,209 +1135,17 @@ bool TryEncodeLanceExecIRv1(
   };
   for (idx_t agg_idx = 0; agg_idx < aggs.size(); agg_idx++) {
     auto &agg = aggs[agg_idx];
-    if (!agg.avg_finish) {
+    if (!agg.avg) {
       write_agg(agg.func, agg.output_name, agg.arg_count, agg.encoded_args,
                 agg.output_type_hint);
       continue;
     }
-    string sum_type_hint;
-    WriteExecDecimalTypeHint(sum_type_hint, Decimal::MAX_WIDTH_INT128,
-                             agg.sum_scale);
     string count_type_hint;
     WriteU8(count_type_hint, static_cast<uint8_t>(ExecIrOutputTypeTag::INT64));
     write_agg(ExecIrAggFunc::SUM, ExecAvgSumName(agg_idx), 1, agg.sum_args,
-              sum_type_hint);
+              agg.sum_type_hint);
     write_agg(ExecIrAggFunc::COUNT, ExecAvgCountName(agg_idx), 1,
               agg.encoded_args, count_type_hint);
-  }
-
-  vector<string> output_names;
-  output_names.reserve(groups.size() + aggs.size());
-  for (auto &g : groups) {
-    output_names.push_back(g.output_name);
-  }
-  for (auto &a : aggs) {
-    output_names.push_back(a.output_name);
-  }
-
-  // Optional post-aggregate projection: allow simple rename (and identity
-  // selection) so we can replace ORDER BY / PROJECTION roots without changing
-  // user-visible column names.
-  if (post_projection) {
-    if (post_projection->children.size() != 1 ||
-        !post_projection->children[0]) {
-      if (ExecIrFailfast()) {
-        throw IOException("ExecIR post projection child shape not supported");
-      }
-      return false;
-    }
-    if (post_projection->expressions.size() != output_names.size()) {
-      if (ExecIrFailfast()) {
-        throw IOException("ExecIR post projection column count mismatch");
-      }
-      return false;
-    }
-    for (idx_t i = 0; i < post_projection->expressions.size(); i++) {
-      auto &expr_ptr = post_projection->expressions[i];
-      if (!expr_ptr || expr_ptr->HasParameter() || expr_ptr->IsVolatile() ||
-          expr_ptr->CanThrow()) {
-        if (ExecIrFailfast()) {
-          throw IOException(
-              "ExecIR post projection expression not pushdownable");
-        }
-        return false;
-      }
-
-      const Expression *base = expr_ptr.get();
-      while (BoundCastExpression::IsCast(*base)) {
-        auto &cast = base->Cast<BoundFunctionExpression>();
-        if (!cast.GetChildren()[0]) {
-          if (ExecIrFailfast()) {
-            throw IOException("ExecIR post projection cast child is null");
-          }
-          return false;
-        }
-        base = cast.GetChildren()[0].get();
-      }
-
-      idx_t out_idx = DConstants::INVALID_INDEX;
-      if (base->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-        auto &ref = base->Cast<BoundReferenceExpression>();
-        out_idx = NumericCast<idx_t>(ref.Index());
-      } else if (base->GetExpressionClass() ==
-                 ExpressionClass::BOUND_COLUMN_REF) {
-        auto &colref = base->Cast<BoundColumnRefExpression>();
-        if (colref.Binding().table_index == aggregate.group_index) {
-          out_idx = colref.Binding().column_index.GetIndex();
-        } else if (colref.Binding().table_index == aggregate.aggregate_index) {
-          out_idx = groups.size() + colref.Binding().column_index.GetIndex();
-        }
-      }
-      if (out_idx == DConstants::INVALID_INDEX || out_idx != i ||
-          out_idx >= output_names.size()) {
-        if (ExecIrFailfast()) {
-          throw IOException(
-              "ExecIR post projection is not an identity mapping");
-        }
-        return false;
-      }
-
-      auto name = expr_ptr->GetName().GetIdentifierName();
-      if (name.empty()) {
-        if (ExecIrFailfast()) {
-          throw IOException("ExecIR post projection output name is empty");
-        }
-        return false;
-      }
-      output_names[out_idx] = name;
-      if (out_idx < groups.size()) {
-        groups[out_idx].output_name = name;
-      } else {
-        aggs[out_idx - groups.size()].output_name = name;
-      }
-    }
-  }
-
-  vector<std::tuple<string, bool, bool>> order_by;
-  if (order) {
-    order_by.reserve(order->orders.size());
-    for (auto &node : order->orders) {
-      if (!node.expression || node.expression->HasParameter() ||
-          node.expression->IsVolatile() || node.expression->CanThrow()) {
-        if (ExecIrFailfast()) {
-          throw IOException("ExecIR order by expression not pushdownable");
-        }
-        return false;
-      }
-
-      string name;
-      // Position among the outputs: groups, then aggregates.
-      idx_t out_idx = DConstants::INVALID_INDEX;
-      if (node.expression->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-        auto &ref = node.expression->Cast<BoundReferenceExpression>();
-        auto idx = NumericCast<idx_t>(ref.Index());
-        if (idx >= output_names.size()) {
-          if (ExecIrFailfast()) {
-            throw IOException("ExecIR order by bound ref out of bounds");
-          }
-          return false;
-        }
-        name = output_names[idx];
-        out_idx = idx;
-      } else if (node.expression->GetExpressionClass() ==
-                 ExpressionClass::BOUND_COLUMN_REF) {
-        auto &colref = node.expression->Cast<BoundColumnRefExpression>();
-        if (colref.Binding().table_index == aggregate.group_index) {
-          if (colref.Binding().column_index >= groups.size()) {
-            if (ExecIrFailfast()) {
-              throw IOException("ExecIR order by group column out of bounds");
-            }
-            return false;
-          }
-          name = groups[colref.Binding().column_index].output_name;
-          out_idx = colref.Binding().column_index.GetIndex();
-        } else if (colref.Binding().table_index == aggregate.aggregate_index) {
-          if (colref.Binding().column_index >= aggs.size()) {
-            if (ExecIrFailfast()) {
-              throw IOException(
-                  "ExecIR order by aggregate column out of bounds");
-            }
-            return false;
-          }
-          name = aggs[colref.Binding().column_index].output_name;
-          out_idx = groups.size() + colref.Binding().column_index.GetIndex();
-        } else if (post_projection && colref.Binding().table_index ==
-                                          post_projection->table_index) {
-          auto idx = colref.Binding().column_index.GetIndex();
-          if (idx >= output_names.size()) {
-            if (ExecIrFailfast()) {
-              throw IOException(
-                  "ExecIR order by post projection column out of bounds");
-            }
-            return false;
-          }
-          name = output_names[idx];
-          out_idx = idx;
-        } else {
-          if (ExecIrFailfast()) {
-            throw IOException(
-                "ExecIR order by column ref uses unexpected binding");
-          }
-          return false;
-        }
-      } else {
-        if (ExecIrFailfast()) {
-          throw IOException(
-              "ExecIR order by expression class not supported: " +
-              ExpressionClassToString(node.expression->GetExpressionClass()));
-        }
-        return false;
-      }
-
-      // DuckDB divides an AVG in `out_finishes` after the exec plan, so the
-      // plan cannot sort by it. An integer SUM sorts the same as DECIMAL(38).
-      if (out_idx >= groups.size() && out_idx != DConstants::INVALID_INDEX &&
-          aggs[out_idx - groups.size()].avg_finish) {
-        if (ExecIrFailfast()) {
-          throw IOException("ExecIR order by an avg not supported");
-        }
-        return false;
-      }
-      bool asc = node.type == OrderType::ASCENDING;
-      bool nulls_first = node.null_order == OrderByNullType::NULLS_FIRST;
-      order_by.emplace_back(std::move(name), asc, nulls_first);
-    }
-  }
-
-  if (NumericCast<idx_t>(order_by.size()) >
-      NumericCast<idx_t>(NumericLimits<uint32_t>::Maximum())) {
-    return false;
-  }
-  WriteU32(out_exec_ir, NumericCast<uint32_t>(order_by.size()));
-  for (auto &entry : order_by) {
-    WriteString(out_exec_ir, std::get<0>(entry));
-    WriteU8(out_exec_ir, std::get<1>(entry) ? 1 : 0);
-    WriteU8(out_exec_ir, std::get<2>(entry) ? 1 : 0);
   }
 
   return true;
@@ -1362,33 +1206,158 @@ void LanceAvgFinalize(DataChunk &args, ExpressionState &state, Vector &result) {
       });
 }
 
+void LanceAvgFinalizeSerialize(Serializer &serializer,
+                               const optional_ptr<FunctionData> bind_data,
+                               const BoundScalarFunction &) {
+  auto &data = bind_data->Cast<LanceAvgFinalizeData>();
+  serializer.WriteProperty(100, "long_double", data.long_double);
+  serializer.WriteProperty(101, "decimal", data.decimal);
+  serializer.WriteProperty(102, "scale", data.scale);
+}
+
+unique_ptr<FunctionData> LanceAvgFinalizeDeserialize(Deserializer &deserializer,
+                                                     BoundScalarFunction &) {
+  auto long_double = deserializer.ReadProperty<bool>(100, "long_double");
+  auto decimal = deserializer.ReadProperty<bool>(101, "decimal");
+  auto scale = deserializer.ReadProperty<double>(102, "scale");
+  return make_uniq<LanceAvgFinalizeData>(long_double, decimal, scale);
+}
+
+// The finalize depends on the AVG's input type, which its arguments do not
+// carry; only the pushdown binds it.
+unique_ptr<FunctionData> LanceAvgFinalizeBind(BindScalarFunctionInput &) {
+  throw BinderException("__lance_avg_finalize is internal to Lance aggregate "
+                        "pushdown and cannot be called directly");
+}
+
 } // namespace
 
-unique_ptr<Expression> BuildLanceExecFinish(ClientContext &context,
-                                            const LanceExecIRFinish &finish,
-                                            unique_ptr<Expression> sum,
-                                            unique_ptr<Expression> count) {
-  if (finish.kind == LanceExecIRFinish::Kind::INTEGER_SUM) {
-    return BoundCastExpression::AddCastToType(context, std::move(sum),
-                                              LogicalType::HUGEINT);
+// The Finalize of DuckDB's NumericAverageOperation (AVG over DOUBLE), applied
+// to the sum and the count.
+static void LanceDoubleAvgFinalize(DataChunk &args, ExpressionState &,
+                                   Vector &result) {
+  BinaryExecutor::Execute<double, int64_t, double>(
+      args.data[0], args.data[1], result, args.size(),
+      [&](double sum, int64_t count) -> optional<double> {
+        if (count <= 0) {
+          return nullopt;
+        }
+        return sum / double(uint64_t(count));
+      });
+}
+
+// AVG's finalize over a combined sum (`sum_type`) and count. Plans keep it
+// in DuckDB's catalog form (GetLanceExecFunctions), so they serialize, verify
+// and copy like any plan.
+static ScalarFunction LanceAvgFinalizeFunction(const LogicalType &sum_type) {
+  if (sum_type.id() == LogicalTypeId::DOUBLE) {
+    return ScalarFunction("__lance_avg_finalize",
+                          {LogicalType::DOUBLE, LogicalType::BIGINT},
+                          LogicalType::DOUBLE, LanceDoubleAvgFinalize);
   }
-  auto decimal = finish.input_type.id() == LogicalTypeId::DECIMAL;
-  auto scale =
-      decimal
-          ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[DecimalType::GetScale(
-                finish.input_type)])
-          : 1.0;
-  ScalarFunction finalize("__lance_avg_finalize",
-                          {sum->GetReturnType(), LogicalType::BIGINT},
-                          LogicalType::DOUBLE, LanceAvgFinalize);
+  ScalarFunction function("__lance_avg_finalize",
+                          {sum_type, LogicalType::BIGINT}, LogicalType::DOUBLE,
+                          LanceAvgFinalize, LanceAvgFinalizeBind);
+  function.SetSerializeCallback(LanceAvgFinalizeSerialize);
+  function.SetDeserializeCallback(LanceAvgFinalizeDeserialize);
+  // A 16-bit AVG's sum that leaves BIGINT raises an error.
+  function.SetFallible();
+  return function;
+}
+
+ScalarFunctionSet GetLanceExecFunctions() {
+  ScalarFunctionSet set("__lance_avg_finalize");
+  set.AddFunction(LanceAvgFinalizeFunction(LogicalTypeId::DECIMAL));
+  set.AddFunction(LanceAvgFinalizeFunction(LogicalType::DOUBLE));
+  return set;
+}
+
+static unique_ptr<Expression> BindLanceExecCombine(ClientContext &context,
+                                                   const char *name,
+                                                   unique_ptr<Expression> arg) {
+  auto function =
+      GetBuiltinAggregateFunction(context, name, {arg->GetReturnType()});
   vector<unique_ptr<Expression>> children;
-  children.push_back(std::move(sum));
-  children.push_back(std::move(count));
+  children.push_back(std::move(arg));
+  FunctionBinder binder(context);
+  return binder.BindAggregateFunction(std::move(function), std::move(children),
+                                      nullptr, AggregateType::NON_DISTINCT);
+}
+
+vector<unique_ptr<Expression>>
+BuildLanceExecCombine(ClientContext &context,
+                      const LanceExecIRAggregate &aggregate,
+                      vector<unique_ptr<Expression>> partials) {
+  D_ASSERT(partials.size() == aggregate.partial_types.size());
+  // A part's MIN or MAX combines with the same function; sums and counts of
+  // parts add up. Counts add up with sum_no_overflow, whose BIGINT state is
+  // half the size of sum's: a count cannot exceed BIGINT.
+  const char *name = "sum";
+  if (aggregate.kind == LanceExecIRAggregate::Kind::MIN) {
+    name = "min";
+  } else if (aggregate.kind == LanceExecIRAggregate::Kind::MAX) {
+    name = "max";
+  }
+  vector<unique_ptr<Expression>> result;
+  result.reserve(partials.size());
+  for (idx_t i = 0; i < partials.size(); i++) {
+    auto count = aggregate.kind == LanceExecIRAggregate::Kind::COUNT ||
+                 (aggregate.kind == LanceExecIRAggregate::Kind::AVG && i == 1);
+    result.push_back(BindLanceExecCombine(
+        context, count ? "sum_no_overflow" : name, std::move(partials[i])));
+  }
+  return result;
+}
+
+// The combined sum of the parts' counts, a HUGEINT, as COUNT's BIGINT. Zero
+// parts count zero rows.
+static unique_ptr<Expression> LanceExecCount(ClientContext &context,
+                                             unique_ptr<Expression> combined) {
+  auto coalesce = make_uniq<BoundOperatorExpression>(
+      ExpressionType::OPERATOR_COALESCE, LogicalType::BIGINT);
+  coalesce->GetChildrenMutable().push_back(BoundCastExpression::AddCastToType(
+      context, std::move(combined), LogicalType::BIGINT));
+  coalesce->GetChildrenMutable().push_back(
+      make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
+  return std::move(coalesce);
+}
+
+unique_ptr<Expression> BuildLanceExecFinish(
+    ClientContext &context, const LanceExecIRAggregate &aggregate,
+    vector<unique_ptr<Expression>> combined, const LogicalType &result_type) {
+  D_ASSERT(combined.size() == aggregate.partial_types.size());
+  switch (aggregate.kind) {
+  case LanceExecIRAggregate::Kind::SUM:
+  case LanceExecIRAggregate::Kind::MIN:
+  case LanceExecIRAggregate::Kind::MAX:
+    return BoundCastExpression::AddCastToType(context, std::move(combined[0]),
+                                              result_type);
+  case LanceExecIRAggregate::Kind::COUNT:
+    return LanceExecCount(context, std::move(combined[0]));
+  case LanceExecIRAggregate::Kind::INTEGER_SUM:
+    return BoundCastExpression::AddCastToType(context, std::move(combined[0]),
+                                              LogicalType::HUGEINT);
+  case LanceExecIRAggregate::Kind::AVG:
+    break;
+  }
+  auto &input_type = aggregate.input_type;
+  vector<unique_ptr<Expression>> children;
+  children.push_back(std::move(combined[0]));
+  children.push_back(LanceExecCount(context, std::move(combined[1])));
+  auto finalize = LanceAvgFinalizeFunction(children[0]->GetReturnType());
+  if (input_type.id() == LogicalTypeId::DOUBLE) {
+    return make_uniq<BoundFunctionExpression>(BoundScalarFunction(finalize),
+                                              std::move(children), nullptr);
+  }
+  auto decimal = input_type.id() == LogicalTypeId::DECIMAL;
+  auto scale =
+      decimal ? Hugeint::Cast<double>(
+                    Hugeint::POWERS_OF_TEN[DecimalType::GetScale(input_type)])
+              : 1.0;
   return make_uniq<BoundFunctionExpression>(
       BoundScalarFunction(finalize), std::move(children),
-      make_uniq<LanceAvgFinalizeData>(finish.input_type.InternalType() !=
-                                          PhysicalType::INT16,
-                                      decimal, scale));
+      make_uniq<LanceAvgFinalizeData>(
+          input_type.InternalType() != PhysicalType::INT16, decimal, scale));
 }
 
 } // namespace duckdb

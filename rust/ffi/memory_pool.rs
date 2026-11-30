@@ -10,7 +10,7 @@ pub struct LanceMemoryPoolCallbacks {
     pub pool: *mut c_void,
     pub grow: unsafe extern "C" fn(*mut c_void, usize),
     pub shrink: unsafe extern "C" fn(*mut c_void, usize),
-    pub try_grow: unsafe extern "C" fn(*mut c_void, usize, *mut c_char, usize) -> i32,
+    pub try_grow: unsafe extern "C" fn(*mut c_void, usize, u8, *mut c_char, usize) -> i32,
     pub reserved: unsafe extern "C" fn(*mut c_void) -> usize,
     pub memory_limit: unsafe extern "C" fn(*mut c_void) -> usize,
     pub release: unsafe extern "C" fn(*mut c_void),
@@ -57,12 +57,22 @@ impl MemoryPool for LanceMemoryPoolCallbacks {
         unsafe { (self.shrink)(self.pool, shrink) }
     }
 
-    fn try_grow(&self, _reservation: &MemoryReservation, additional: usize) -> Result<()> {
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         let mut error = [0 as c_char; 1024];
+        // A consumer that can spill handles a refusal by releasing memory: the
+        // partial aggregation emits its groups early.
+        let can_spill = u8::from(reservation.consumer().can_spill());
         // SAFETY: The host pool is alive and the error buffer is writable for
         // its entire capacity. The callback always NUL-terminates on failure.
-        let status =
-            unsafe { (self.try_grow)(self.pool, additional, error.as_mut_ptr(), error.len()) };
+        let status = unsafe {
+            (self.try_grow)(
+                self.pool,
+                additional,
+                can_spill,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
         if status == 0 {
             return Ok(());
         }
