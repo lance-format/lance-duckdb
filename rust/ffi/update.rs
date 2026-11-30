@@ -1556,7 +1556,17 @@ mod tests {
         let (fragments, fields_modified, fragment_offsets) =
             write_column_updates(&dataset, batches, &RoaringTreemap::new()).unwrap();
         assert_eq!(fragments.len(), 1);
-        assert_eq!(fields_modified.len(), 1);
+        // Lance reports the logical field tree for index invalidation.
+        let mut payload_fields: Vec<u32> = dataset
+            .schema()
+            .project(&["payload"])
+            .unwrap()
+            .field_ids()
+            .into_iter()
+            .map(|id| u32::try_from(id).unwrap())
+            .collect();
+        payload_fields.sort_unstable();
+        assert_eq!(fields_modified, payload_fields);
         assert_eq!(fragment_offsets.len(), 1);
         let offsets = fragment_offsets.values().next().unwrap();
         assert_eq!(offsets.len(), 2);
