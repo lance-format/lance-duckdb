@@ -128,12 +128,6 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &api_key, const string &delimiter,
                                 const string &headers_tsv, string &out_error);
 
-// Lance 14 aborts the process while encoding a fixed-size list of
-// variable-width elements. Reject such column types before any catalog change;
-// the Rust writer repeats the check on the Arrow schema.
-void LanceCheckFixedSizeListTypes(const vector<string> &names,
-                                  const vector<LogicalType> &types);
-
 struct LanceNamespaceTableConfig;
 class LanceTableEntry;
 

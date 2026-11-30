@@ -35,6 +35,23 @@ COPY (SELECT [['a', 'b']::VARCHAR[2]] AS l) TO '{TEST_DIR}/fsl_ns/bad_list.lance
 ----
 <REGEX>:.*column 'l'.*cannot write yet.*
 
+# Types that DuckDB exports as FixedSizeList<Binary> and tuples (exported as structs).
+
+statement error
+COPY (SELECT [1::BIGNUM, 2::BIGNUM]::BIGNUM[2] AS c) TO '{TEST_DIR}/fsl_ns/bad_bignum.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement error
+COPY (SELECT ['POINT(0 0)'::GEOMETRY, 'POINT(1 1)'::GEOMETRY]::GEOMETRY[2] AS c) TO '{TEST_DIR}/fsl_ns/bad_geometry.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement error
+COPY (SELECT ROW(['a', 'b']::VARCHAR[2], 1) AS c) TO '{TEST_DIR}/fsl_ns/bad_tuple.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'c.element1'.*cannot write yet.*
+
 # A table cannot be declared with such a column either.
 
 statement error

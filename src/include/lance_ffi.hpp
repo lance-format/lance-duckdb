@@ -349,6 +349,7 @@ int32_t lance_writer_write_batch_with_source_options(
 int32_t lance_writer_finish(void *writer);
 int32_t lance_writer_finish_uncommitted(void *writer, void **out_transaction);
 void lance_close_writer(void *writer);
+int32_t lance_validate_write_schema(const ArrowSchema *schema);
 
 int32_t lance_commit_transaction_with_storage_options(
     const char *path, const char **option_keys, const char **option_values,

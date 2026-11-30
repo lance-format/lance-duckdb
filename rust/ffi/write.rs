@@ -1833,6 +1833,40 @@ impl UncommittedTransaction {
     }
 }
 
+/// Validates the Arrow schema a writer would open with, so callers can reject
+/// it before changing any catalog state.
+#[no_mangle]
+pub unsafe extern "C" fn lance_validate_write_schema(schema: *const c_void) -> i32 {
+    match validate_write_schema_inner(schema) {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+fn validate_write_schema_inner(schema: *const c_void) -> FfiResult<()> {
+    if schema.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "schema is null"));
+    }
+    let ffi_schema = unsafe { &*(schema as *const arrow_schema::ffi::FFI_ArrowSchema) };
+    let data_type = DataType::try_from(ffi_schema).map_err(|err| {
+        FfiError::new(ErrorCode::InvalidArgument, format!("schema import: {err}"))
+    })?;
+    let DataType::Struct(fields) = &data_type else {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "schema must be a struct",
+        ));
+    };
+    reject_variable_width_fixed_size_list(fields)
+        .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lance_close_writer(writer: *mut c_void) {
     if writer.is_null() {

@@ -23,48 +23,6 @@
 
 namespace duckdb {
 
-static void CheckFixedSizeListType(const string &path,
-                                   const LogicalType &type) {
-  switch (type.id()) {
-  case LogicalTypeId::ARRAY: {
-    auto &child = ArrayType::GetChildType(type);
-    switch (child.id()) {
-    case LogicalTypeId::VARCHAR:
-    case LogicalTypeId::BLOB:
-    case LogicalTypeId::BIT:
-    case LogicalTypeId::UUID:
-      throw InvalidInputException("column '%s' has type %s, which Lance "
-                                  "cannot write yet; use a LIST column "
-                                  "instead",
-                                  path, type.ToString());
-    default:
-      CheckFixedSizeListType(path, child);
-    }
-    break;
-  }
-  case LogicalTypeId::LIST:
-  case LogicalTypeId::MAP:
-    CheckFixedSizeListType(path, ListType::GetChildType(type));
-    break;
-  case LogicalTypeId::STRUCT: {
-    auto &children = StructType::GetChildTypes(type);
-    for (auto &child : children) {
-      CheckFixedSizeListType(path + "." + child.first, child.second);
-    }
-    break;
-  }
-  default:
-    break;
-  }
-}
-
-void LanceCheckFixedSizeListTypes(const vector<string> &names,
-                                  const vector<LogicalType> &types) {
-  for (idx_t i = 0; i < types.size(); i++) {
-    CheckFixedSizeListType(names[i], types[i]);
-  }
-}
-
 string LanceConsumeLastError() {
   auto code = lance_last_error_code();
   string message;
