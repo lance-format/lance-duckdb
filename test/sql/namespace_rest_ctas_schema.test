@@ -52,6 +52,29 @@ WHERE database_name = 'ns' AND schema_name = 'main'
 ----
 0
 
+# A schema Lance cannot write is rejected before the REST table is replaced.
+
+statement error
+CREATE OR REPLACE TABLE ns."${LANCE_TEST_SCHEMA}".routed_table AS SELECT [1::BIGNUM, 2::BIGNUM]::BIGNUM[2] AS c;
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '${LANCE_NAMESPACE_ID}' AS ns (TYPE LANCE, ENDPOINT '${LANCE_NAMESPACE_ENDPOINT}');
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE ns."${LANCE_TEST_SCHEMA}".routed_table);
+----
+id	INTEGER
+
+query I
+SELECT id FROM ns."${LANCE_TEST_SCHEMA}".routed_table;
+----
+42
+
 statement ok
 DROP TABLE ns."${LANCE_TEST_SCHEMA}".routed_table;
 
