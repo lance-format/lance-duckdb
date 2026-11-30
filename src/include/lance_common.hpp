@@ -22,6 +22,16 @@ public:
   LanceInterruptScope &operator=(const LanceInterruptScope &) = delete;
 };
 
+// lance_memory_limit in bytes: the read-ahead target of one Lance scan, which
+// its threads share. Empty (unset), it is 1/8 of memory_limit. Invalid when set
+// to 'none', which keeps Lance's own default.
+optional_idx LanceMemoryLimit(ClientContext &context);
+
+// One of `streams` concurrent scan streams' share of lance_memory_limit, used
+// as its read-ahead (Lance's io_buffer_size): at least 1 MiB, at most Lance's
+// own default. 0 without a limit, which keeps Lance's default.
+uint64_t LanceReadAheadShare(ClientContext &context, idx_t streams);
+
 bool IsComputedSearchColumn(const string &name);
 
 void ApplyDuckDBFilters(ClientContext &context, TableFilterSet &filters,

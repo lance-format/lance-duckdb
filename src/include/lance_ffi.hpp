@@ -39,6 +39,8 @@ typedef struct LanceMemoryPoolCallbacks {
 typedef struct LanceExecContext {
   uint32_t threads;
   LanceMemoryPoolCallbacks memory_pool;
+  // Each partition's read-ahead, as `read_ahead_bytes` below.
+  uint64_t read_ahead_bytes;
 } LanceExecContext;
 
 typedef struct LanceStringList {
@@ -311,17 +313,21 @@ LanceNamedFieldStats *lance_dataset_list_named_field_stats(void *dataset,
 void lance_free_named_field_stats_list(LanceNamedFieldStats *ptr, size_t len);
 // `slice_rows` < 0 scans the whole fragment; otherwise only the physical rows
 // [slice_offset, slice_offset + slice_rows) of it.
+// `read_ahead_bytes` caps the I/O a scan reads ahead of its consumer (Lance's
+// io_buffer_size); 0 keeps Lance's default.
 void *lance_create_fragment_stream_ir(void *dataset, uint64_t fragment_id,
                                       int64_t slice_offset, int64_t slice_rows,
                                       const char **columns, size_t columns_len,
                                       const uint8_t *filter_ir,
                                       size_t filter_ir_len,
-                                      uint8_t scan_in_order);
+                                      uint8_t scan_in_order,
+                                      uint64_t read_ahead_bytes);
 void *lance_create_dataset_stream_ir(void *dataset, const char **columns,
                                      size_t columns_len,
                                      const uint8_t *filter_ir,
                                      size_t filter_ir_len, int64_t limit,
-                                     int64_t offset, uint8_t scan_in_order);
+                                     int64_t offset, uint8_t scan_in_order,
+                                     uint64_t read_ahead_bytes);
 void *lance_create_dataset_sample_stream_ir(void *dataset, const char **columns,
                                             size_t columns_len,
                                             double sample_percentage,
@@ -439,7 +445,7 @@ void *lance_create_knn_stream_ir(void *dataset, const char *vector_column,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
                                  const char *filter_sql, uint8_t prefilter,
-                                 uint8_t use_index);
+                                 uint8_t use_index, uint64_t read_ahead_bytes);
 
 const char *lance_normalize_distance_type(const char *distance_type);
 const char *lance_explain_knn_scan_ir(
@@ -457,7 +463,8 @@ void *lance_create_fts_stream_ir(void *dataset, const char *text_column,
                                  const char *query, uint64_t k,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
-                                 const char *filter_sql, uint8_t prefilter);
+                                 const char *filter_sql, uint8_t prefilter,
+                                 uint64_t read_ahead_bytes);
 const char *lance_explain_fts_scan_ir(
     void *dataset, const char *text_column, const char *query, uint64_t k,
     const char **columns, size_t columns_len, const uint8_t *filter_ir,
@@ -521,7 +528,7 @@ void *lance_create_hybrid_stream_ir(
     uint64_t refine_factor, uint64_t ef, const char *distance_type,
     const char **columns, size_t columns_len, const uint8_t *filter_ir,
     size_t filter_ir_len, uint8_t prefilter, uint8_t use_index, float alpha,
-    uint32_t oversample_factor);
+    uint32_t oversample_factor, uint64_t read_ahead_bytes);
 
 // Index DDL / metadata
 int32_t lance_dataset_create_index(void *dataset, const char *index_name,

@@ -28,6 +28,7 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
     filter_ir: *const u8,
     filter_ir_len: usize,
     scan_in_order: u8,
+    read_ahead_bytes: u64,
 ) -> *mut c_void {
     match create_fragment_stream_ir_inner(
         dataset,
@@ -39,6 +40,7 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
         filter_ir,
         filter_ir_len,
         scan_in_order != 0,
+        read_ahead_bytes,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -62,6 +64,7 @@ fn create_fragment_stream_ir_inner(
     filter_ir: *const u8,
     filter_ir_len: usize,
     scan_in_order: bool,
+    read_ahead_bytes: u64,
 ) -> FfiResult<StreamHandle> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let fragment_id_usize = u64_to_usize(fragment_id, "fragment_id")?;
@@ -78,6 +81,7 @@ fn create_fragment_stream_ir_inner(
 
     let mut scan = fragment.scan();
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+    crate::scanner::limit_read_ahead(&mut scan, read_ahead_bytes);
 
     if slice_rows >= 0 {
         let slice = FragmentSlice {
@@ -146,6 +150,7 @@ pub unsafe extern "C" fn lance_create_dataset_stream_ir(
     limit: i64,
     offset: i64,
     scan_in_order: u8,
+    read_ahead_bytes: u64,
 ) -> *mut c_void {
     match create_dataset_stream_ir_inner(
         dataset,
@@ -156,6 +161,7 @@ pub unsafe extern "C" fn lance_create_dataset_stream_ir(
         limit,
         offset,
         scan_in_order != 0,
+        read_ahead_bytes,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -177,6 +183,7 @@ fn create_dataset_stream_ir_inner(
     limit: i64,
     offset: i64,
     scan_in_order: bool,
+    read_ahead_bytes: u64,
 ) -> FfiResult<StreamHandle> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
 
@@ -195,6 +202,7 @@ fn create_dataset_stream_ir_inner(
 
     let mut scan = handle.dataset.scan();
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+    crate::scanner::limit_read_ahead(&mut scan, read_ahead_bytes);
 
     let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
     if !projection.is_empty() {
@@ -461,6 +469,7 @@ mod tests {
             ptr::null(),
             0,
             true,
+            0,
         )
         .unwrap();
         let mut out = Vec::new();

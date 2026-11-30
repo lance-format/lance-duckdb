@@ -62,6 +62,35 @@ static int32_t LanceIsInterrupted(void *context) {
   return 0;
 }
 
+static constexpr const char *LANCE_MEMORY_LIMIT_SETTING = "lance_memory_limit";
+// The share of memory_limit lance_memory_limit defaults to, as for the blob
+// range-read and ingest budgets.
+static constexpr idx_t LANCE_MEMORY_LIMIT_DIVISOR = 8;
+static constexpr uint64_t LANCE_MIN_READ_AHEAD = 1ULL << 20;
+// The largest per-thread target the extension sets, Lance's fixed fallback
+// io_buffer_size (DEFAULT_IO_BUFFER_SIZE).
+static constexpr uint64_t LANCE_MAX_READ_AHEAD = 2ULL << 30;
+
+optional_idx LanceMemoryLimit(ClientContext &context) {
+  Value value;
+  if (context.TryGetCurrentSetting(LANCE_MEMORY_LIMIT_SETTING, value) &&
+      !value.IsNull() && !value.ToString().empty()) {
+    return DBConfig::ParseMemoryLimit(value.ToString());
+  }
+  return BufferManager::GetBufferManager(context).GetMaxMemory() /
+         LANCE_MEMORY_LIMIT_DIVISOR;
+}
+
+uint64_t LanceReadAheadShare(ClientContext &context, idx_t streams) {
+  auto limit = LanceMemoryLimit(context);
+  if (!limit.IsValid()) {
+    return 0;
+  }
+  auto share = limit.GetIndex() / MaxValue<idx_t>(streams, 1);
+  return MinValue<uint64_t>(MaxValue<uint64_t>(share, LANCE_MIN_READ_AHEAD),
+                            LANCE_MAX_READ_AHEAD);
+}
+
 LanceInterruptScope::LanceInterruptScope(ClientContext &context) {
   lance_set_interrupt_check(LanceIsInterrupted, &context);
 }

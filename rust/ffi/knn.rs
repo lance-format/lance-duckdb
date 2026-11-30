@@ -161,6 +161,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    read_ahead_bytes: u64,
 ) -> *mut c_void {
     match create_knn_stream_ir_inner(
         dataset,
@@ -180,6 +181,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
         filter_sql,
         prefilter,
         use_index,
+        read_ahead_bytes,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -211,6 +213,7 @@ fn create_knn_stream_ir_inner(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    read_ahead_bytes: u64,
 ) -> FfiResult<StreamHandle> {
     if query_len == 0 {
         return Err(FfiError::new(
@@ -239,6 +242,7 @@ fn create_knn_stream_ir_inner(
     projection_columns.push(crate::constants::ROW_ID_COLUMN.to_string());
 
     let mut scan = handle.dataset.scan();
+    crate::scanner::limit_read_ahead(&mut scan, read_ahead_bytes);
     scan.prefilter(prefilter != 0);
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     let query = validate_query_vector(handle, vector_column, query, distance_type.as_ref())?;

@@ -1,0 +1,93 @@
+# name: test/sql/lance_memory_limit.test
+# description: lance_memory_limit sets the read-ahead target of Lance scans, shared by a scan's threads
+# group: [sql]
+
+require lance
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET memory_limit = '1GB';
+
+# 10 fragments, so scans and pushed aggregates run on all 4 threads.
+statement ok
+COPY (SELECT i::BIGINT AS id, (i % 100)::BIGINT AS g, (i % 100)::DOUBLE AS v FROM range(600000) r(i))
+TO '{TEST_DIR}/memory_limit.lance' (FORMAT lance, max_rows_per_file 65536);
+
+query I
+SELECT current_setting('lance_memory_limit') = '';
+----
+true
+
+# Empty (the default), the limit is 1/8 of memory_limit. Each scan thread
+# reads ahead its equal share: 1GB / 8 / 4.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM '{TEST_DIR}/memory_limit.lance' WHERE id < 10;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Max Threads": "4"[\s\S]*"Lance Read Ahead Bytes": "31250000"[\s\S]*
+
+# A pushed aggregate's partitions share it the same way (1GB / 8 / 4).
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT g, sum(v) FROM '{TEST_DIR}/memory_limit.lance' GROUP BY g;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Exec Partitions": "4"[\s\S]*"Lance Read Ahead Bytes": "31250000"[\s\S]*
+
+statement ok
+SET lance_memory_limit = '64MB';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM '{TEST_DIR}/memory_limit.lance' WHERE id < 10;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Read Ahead Bytes": "16000000"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT g, sum(v) FROM '{TEST_DIR}/memory_limit.lance' GROUP BY g;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Read Ahead Bytes": "16000000"[\s\S]*
+
+# A scan thread reads ahead at least 1 MiB.
+statement ok
+SET lance_memory_limit = '1MB';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM '{TEST_DIR}/memory_limit.lance' WHERE id < 10;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Read Ahead Bytes": "1048576"[\s\S]*
+
+# The 1 MiB read-ahead per thread slows the scans down but returns the same
+# results.
+
+query II
+SELECT g, sum(v) FROM '{TEST_DIR}/memory_limit.lance' WHERE g IN (1, 99) GROUP BY g ORDER BY g;
+----
+1	6000.0
+99	594000.0
+
+# 'none' keeps Lance's own defaults (0: no read-ahead override).
+statement ok
+SET lance_memory_limit = 'none';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM '{TEST_DIR}/memory_limit.lance' WHERE id < 10;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Read Ahead Bytes": "0"[\s\S]*
+
+query II
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/memory_limit.lance' GROUP BY id);
+----
+600000	29700000
+
+statement error
+SET lance_memory_limit = 'lots';
+----
+Memory must have a number
+
+statement ok
+RESET lance_memory_limit;
+
+query I
+SELECT current_setting('lance_memory_limit') = '';
+----
+true

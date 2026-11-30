@@ -92,6 +92,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    read_ahead_bytes: u64,
 ) -> *mut c_void {
     match create_fts_stream_ir_inner(
         dataset,
@@ -104,6 +105,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
         filter_ir_len,
         filter_sql,
         prefilter,
+        read_ahead_bytes,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -179,8 +181,9 @@ fn create_fts_stream_ir_inner(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    read_ahead_bytes: u64,
 ) -> FfiResult<StreamHandle> {
-    let scan = fts_scanner(
+    let mut scan = fts_scanner(
         dataset,
         text_column,
         query,
@@ -193,6 +196,7 @@ fn create_fts_stream_ir_inner(
         prefilter,
         ErrorCode::FtsStreamCreate,
     )?;
+    crate::scanner::limit_read_ahead(&mut scan, read_ahead_bytes);
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let full_schema = projection::build_fts_schema(&handle.read_schema);
     let stream = LanceStream::from_scanner_with_schema(scan, full_schema).map_err(|err| {
@@ -318,6 +322,7 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     use_index: u8,
     alpha: f32,
     oversample_factor: u32,
+    read_ahead_bytes: u64,
 ) -> *mut c_void {
     match create_hybrid_stream_ir_inner(
         dataset,
@@ -340,6 +345,7 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         use_index,
         alpha,
         oversample_factor,
+        read_ahead_bytes,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -374,6 +380,7 @@ fn create_hybrid_stream_ir_inner(
     use_index: u8,
     alpha: f32,
     oversample_factor: u32,
+    read_ahead_bytes: u64,
 ) -> FfiResult<StreamHandle> {
     if query_len == 0 {
         return Err(FfiError::new(
@@ -415,6 +422,7 @@ fn create_hybrid_stream_ir_inner(
         alpha,
         oversample_factor,
         &requested_columns,
+        read_ahead_bytes,
     )?;
 
     Ok(StreamHandle::Batches(vec![rows].into_iter()))
@@ -460,11 +468,13 @@ fn create_hybrid_batch(
     alpha: f32,
     oversample_factor: u32,
     requested_columns: &[String],
+    read_ahead_bytes: u64,
 ) -> FfiResult<RecordBatch> {
     let query = validate_query_vector(handle, vector_column, query, distance_type.as_ref())?;
     let oversample = k.saturating_mul(oversample_factor.max(1) as usize).max(k);
 
     let mut vector_scan = handle.dataset.scan();
+    crate::scanner::limit_read_ahead(&mut vector_scan, read_ahead_bytes);
     vector_scan.prefilter(prefilter != 0);
     vector_scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     if let Some(expr) = filter.clone() {
@@ -534,6 +544,7 @@ fn create_hybrid_batch(
         .limit(Some(oversample_i64));
 
     let mut fts_scan = handle.dataset.scan();
+    crate::scanner::limit_read_ahead(&mut fts_scan, read_ahead_bytes);
     fts_scan.prefilter(prefilter != 0);
     fts_scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     if let Some(expr) = filter {

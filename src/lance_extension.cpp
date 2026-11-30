@@ -38,6 +38,13 @@ static void LoadInternal(ExtensionLoader &loader) {
   loader.RegisterFunction(GetLanceExecFunctions());
 }
 
+static void ValidateLanceMemoryLimit(ClientContext &, SetScope,
+                                     Value &parameter) {
+  if (!parameter.IsNull() && !parameter.ToString().empty()) {
+    DBConfig::ParseMemoryLimit(parameter.ToString());
+  }
+}
+
 void LanceExtension::Load(ExtensionLoader &loader) {
   LoadInternal(loader);
 
@@ -50,6 +57,14 @@ void LanceExtension::Load(ExtensionLoader &loader) {
                             "Enable deferred materialization for heavy columns "
                             "when filter pushdown fails",
                             LogicalType::BOOLEAN, Value::BOOLEAN(true));
+  config.AddExtensionOption(
+      "lance_memory_limit",
+      "Read-ahead target of one Lance scan, split evenly across its threads "
+      "(1 MiB to 2 GiB each); outside memory_limit, and the read a scan waits "
+      "for may exceed it. Empty (the default) is 1/8 of memory_limit; 'none' "
+      "leaves Lance's io_buffer_size unset, so Lance chooses it",
+      LogicalType::VARCHAR, Value(""), ValidateLanceMemoryLimit,
+      SetScope::GLOBAL);
   config.AddExtensionOption(
       "lance_namespace_query_table",
       "Route REST namespace table scans through the Lance Namespace "

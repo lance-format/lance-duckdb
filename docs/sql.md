@@ -69,14 +69,17 @@ attached directory namespace, but not on a name bound through `ATTACH` (`_rowid`
 `rowid` is the attached-table equivalent) or on tables read through a REST namespace `query_table`
 endpoint.
 
-### Aggregate memory
+### Memory
+
+DuckDB's `memory_limit` covers what DuckDB's operators hold: the rows a scan
+returns once they reach DuckDB, joins, sorts and aggregates, which spill to
+`temp_directory` under `max_temp_directory_size`.
 
 A pushed aggregate runs in two phases. Lance aggregates the rows of each scan
 partition, and DuckDB's own aggregate combines those partial results per group
 (it appears as a `HASH_GROUP_BY` above the Lance exec scan in `EXPLAIN`).
 DuckDB's aggregate holds the groups, so they stay within `memory_limit` and
-spill to `temp_directory` as in any DuckDB aggregate, following
-`max_temp_directory_size`.
+spill like any DuckDB aggregate.
 
 Lance's phase does not spill. Its state is charged to DuckDB's shared
 `memory_limit` budget and limited by the connection's `operator_memory_limit`
@@ -92,8 +95,43 @@ alone. It runs one partition per DuckDB thread.
 An aggregate whose input a join filters at runtime (DuckDB's join filter
 pushdown) is not pushed: DuckDB runs it with the filter applied.
 
-Scan batches and Lance caches are outside this accounting, so these settings
-are not a limit on total process memory.
+#### Read-ahead
+
+Lance reads ahead of DuckDB, buffering the I/O a scan will need next (Lance's
+`io_buffer_size`). `lance_memory_limit` sets that read-ahead for every Lance
+scan: table scans, the scans of pushed aggregates, and vector, full-text and
+hybrid search.
+
+```sql
+SET lance_memory_limit = '256MB';   -- the default '' is 1/8 of memory_limit
+SET lance_memory_limit = 'none';    -- leave io_buffer_size unset
+```
+
+With `'none'`, the extension leaves `io_buffer_size` unset and Lance chooses
+the read-ahead: depending on the scan path, from the object store or a fixed
+default, and `LANCE_DEFAULT_IO_BUFFER_SIZE` overrides either.
+
+What a caller can rely on:
+
+- A scan's threads share its limit evenly. Each thread's read-ahead target is
+  the limit divided by the scan's threads, at least 1 MiB and at most 2 GiB
+  (the extension's bounds), so a scan's target is at least 1 MiB per thread.
+- The target bounds what Lance reads ahead, not what a read can need: the read
+  DuckDB is waiting for is always admitted, even beyond the target, so a
+  thread can briefly hold its target plus one read in flight. A small target
+  makes a scan slower, never stalled.
+- Each scan running at the same time has its own target: two concurrent scans
+  can buffer twice the limit.
+- The read-ahead is outside DuckDB's buffer pool and not part of
+  `memory_limit`.
+- For table scans and the scans of pushed aggregates, `EXPLAIN ANALYZE`
+  reports each thread's configured target as `Lance Read Ahead Bytes`, not
+  the bytes buffered at a given time. Search scans use the same target but
+  don't report it.
+
+Lance's index and metadata caches, Arrow batches in transit and the scans of
+`UPDATE`, `DELETE` and `MERGE` are outside both settings, so neither is a limit
+on total process memory.
 
 ## JSON columns
 

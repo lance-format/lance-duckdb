@@ -37,6 +37,7 @@ struct LanceExecPartition {
     projection: Arc<[String]>,
     filter: Option<Expr>,
     fragments: Option<Vec<Fragment>>,
+    read_ahead_bytes: u64,
 }
 
 impl PartitionStream for LanceExecPartition {
@@ -68,11 +69,13 @@ impl PartitionStream for LanceExecPartition {
         let projection = self.projection.clone();
         let filter = self.filter.clone();
         let fragments = self.fragments.clone();
+        let read_ahead_bytes = self.read_ahead_bytes;
 
         builder.spawn_on(
             async move {
                 let mut scan = dataset.scan();
                 scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+                crate::scanner::limit_read_ahead(&mut scan, read_ahead_bytes);
                 scan.project(projection.as_ref())
                     .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                 if let Some(filter) = &filter {
@@ -159,6 +162,7 @@ fn split_fragments(
     projection: Arc<[String]>,
     filter: Option<Expr>,
     target_partitions: usize,
+    read_ahead_bytes: u64,
 ) -> Vec<Arc<LanceExecPartition>> {
     let all_fragments = dataset.fragments().as_ref().clone();
     let n = target_partitions.min(all_fragments.len());
@@ -169,6 +173,7 @@ fn split_fragments(
             projection: projection.clone(),
             filter: filter.clone(),
             fragments: None,
+            read_ahead_bytes,
         })];
     }
     let mut buckets: Vec<Vec<Fragment>> = vec![Vec::new(); n];
@@ -184,6 +189,7 @@ fn split_fragments(
                 projection: projection.clone(),
                 filter: filter.clone(),
                 fragments: Some(fragments),
+                read_ahead_bytes,
             })
         })
         .collect()
@@ -221,6 +227,7 @@ async fn build_exec_plan(
     exec_ir: &[u8],
     ctx: &SessionContext,
     threads: usize,
+    read_ahead_bytes: u64,
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     let exec_ir = parse_exec_ir_v1(exec_ir).map_err(|e| format!("exec_ir parse: {e}"))?;
 
@@ -247,6 +254,7 @@ async fn build_exec_plan(
         projection,
         filter,
         target_partitions,
+        read_ahead_bytes,
     );
 
     let provider = LanceExecTableProvider {
@@ -374,7 +382,7 @@ fn get_exec_schema_inner(
     let bytes = unsafe { slice_from_ptr(exec_ir, exec_ir_len, "exec_ir")? };
 
     let schema_res = runtime::block_on(async {
-        let plan = build_exec_plan(handle, bytes, &SessionContext::new(), 0).await?;
+        let plan = build_exec_plan(handle, bytes, &SessionContext::new(), 0, 0).await?;
         Ok::<_, String>(plan.schema())
     })
     .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?;
@@ -414,6 +422,9 @@ fn exec_session(pool: Arc<dyn MemoryPool>, threads: usize) -> DFResult<SessionCo
 pub struct LanceExecContext {
     pub threads: u32,
     pub memory_pool: LanceMemoryPoolCallbacks,
+    /// Each partition's read-ahead (see `limit_read_ahead`); 0 keeps Lance's
+    /// default.
+    pub read_ahead_bytes: u64,
 }
 
 /// A planned exec IR. Each output partition is a partial aggregation over one
@@ -466,6 +477,7 @@ fn create_exec_plan_inner(
         bytes,
         &ctx,
         exec_ctx.threads as usize,
+        exec_ctx.read_ahead_bytes,
     ))
     .map_err(|e| FfiError::new(ErrorCode::Exec, format!("runtime: {e}")))?
     .map_err(|e| FfiError::new(ErrorCode::Exec, format!("exec plan: {e}")))?;
@@ -606,7 +618,7 @@ mod tests {
 
     fn plan(handle: &DatasetHandle, pool_bytes: usize) -> (SessionContext, Arc<dyn ExecutionPlan>) {
         let ctx = exec_session(Arc::new(GreedyMemoryPool::new(pool_bytes)), 2).unwrap();
-        let plan = runtime::block_on(build_exec_plan(handle, &sum_count_by_g(), &ctx, 2))
+        let plan = runtime::block_on(build_exec_plan(handle, &sum_count_by_g(), &ctx, 2, 0))
             .unwrap()
             .unwrap();
         (ctx, plan)

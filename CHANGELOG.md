@@ -8,6 +8,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
+- `lance_memory_limit` sets the read-ahead target of Lance scans (Lance's `io_buffer_size`, previously left unset), shared evenly by a scan's threads with at least 1 MiB and at most 2 GiB each. It covers table scans, the scans of pushed aggregates and vector, full-text and hybrid search, and defaults to 1/8 of `memory_limit`; `'none'` leaves `io_buffer_size` unset, so Lance chooses it (from the object store or `LANCE_DEFAULT_IO_BUFFER_SIZE`). For table scans and pushed-aggregate scans, `EXPLAIN ANALYZE` reports the configured target as `Lance Read Ahead Bytes`, and a pushed aggregate's partitions as `Lance Exec Partitions`.
+
 - Attached Lance tables support DuckDB's `AT` clause: `AT (VERSION => n)` reads Lance version `n`, and `AT (TIMESTAMP => ts)` reads the newest version committed at or before `ts`. Previously both failed with `Catalog type does not support time travel`.
 - `array_has_any` / `array_has_all` (and their `list_has_any` / `list_has_all` aliases) on `LIST` columns are now pushed down to Lance, where a `LABEL_LIST` index turns them into an index query instead of a scan.
 - `lance_versions(...)` and `lance_tags(...)` list the versions and tags of a dataset path or an attached table.

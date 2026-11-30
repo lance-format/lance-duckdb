@@ -592,6 +592,8 @@ struct LanceScanGlobalState : public GlobalTableFunctionState {
   std::atomic<idx_t> record_batches{0};
   std::atomic<idx_t> record_batch_rows{0};
   std::atomic<idx_t> streams_opened{0};
+  // Each scan thread's read-ahead (lance_memory_limit); 0 is Lance's default.
+  std::atomic<uint64_t> read_ahead_bytes{0};
   std::atomic<idx_t> filter_pushdown_fallbacks{0};
 
   std::mutex metrics_mutex;
@@ -694,6 +696,9 @@ struct LanceScanLocalState : public ArrowScanLocalState {
   bool filter_pushed_down = false;
   bool metric_slot_held = false;
   SelectionVector filter_sel;
+  // This thread's share of lance_memory_limit as its streams' read-ahead;
+  // 0 keeps Lance's default. Set when it opens its first stream.
+  optional_idx read_ahead_bytes;
 
   ~LanceScanLocalState() override {
     if (stream) {
@@ -2160,6 +2165,17 @@ static bool LanceScanOpenStream(ClientContext &context,
   auto filter_ir_len = global_state.lance_filter_ir.size();
   local_state.filter_pushed_down =
       global_state.filter_pushed_down && filter_ir && filter_ir_len > 0;
+  // A namespace query_table scan reads on the server.
+  if (!local_state.read_ahead_bytes.IsValid() &&
+      !global_state.use_namespace_query) {
+    local_state.read_ahead_bytes =
+        LanceReadAheadShare(context, global_state.max_threads);
+    global_state.read_ahead_bytes.store(
+        local_state.read_ahead_bytes.GetIndex());
+  }
+  uint64_t read_ahead = local_state.read_ahead_bytes.IsValid()
+                            ? local_state.read_ahead_bytes.GetIndex()
+                            : 0;
 
   void *stream = nullptr;
   if (global_state.use_namespace_query) {
@@ -2220,7 +2236,7 @@ static bool LanceScanOpenStream(ClientContext &context,
     auto offset_i64 = NumericCast<int64_t>(global_state.pushed_offset);
     stream = lance_create_dataset_stream_ir(
         dataset, columns.data(), columns.size(), filter_ir, filter_ir_len,
-        limit_i64, offset_i64, local_state.scan_in_order ? 1 : 0);
+        limit_i64, offset_i64, local_state.scan_in_order ? 1 : 0, read_ahead);
     if (!stream && filter_ir) {
       if (global_state.limit_offset_pushed_down &&
           local_state.filter_pushed_down) {
@@ -2233,7 +2249,7 @@ static bool LanceScanOpenStream(ClientContext &context,
       local_state.filter_pushed_down = false;
       stream = lance_create_dataset_stream_ir(
           dataset, columns.data(), columns.size(), nullptr, 0, limit_i64,
-          offset_i64, local_state.scan_in_order ? 1 : 0);
+          offset_i64, local_state.scan_in_order ? 1 : 0, read_ahead);
     }
   } else {
     if (local_state.morsel_pos >= global_state.morsels.size()) {
@@ -2244,7 +2260,7 @@ static bool LanceScanOpenStream(ClientContext &context,
     stream = lance_create_fragment_stream_ir(
         dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
         columns.data(), columns.size(), filter_ir, filter_ir_len,
-        local_state.scan_in_order ? 1 : 0);
+        local_state.scan_in_order ? 1 : 0, read_ahead);
     if (!stream && filter_ir) {
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
@@ -2253,7 +2269,7 @@ static bool LanceScanOpenStream(ClientContext &context,
       stream = lance_create_fragment_stream_ir(
           dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
           columns.data(), columns.size(), nullptr, 0,
-          local_state.scan_in_order ? 1 : 0);
+          local_state.scan_in_order ? 1 : 0, read_ahead);
     }
   }
   if (!stream) {
@@ -2761,6 +2777,8 @@ static void LanceScanGetMetrics(TableFunctionGetMetricsInput &input) {
   result["Lance Max Threads"] = to_string(global_state.max_threads);
   result["Lance Streams Opened"] =
       to_string(global_state.streams_opened.load());
+  result["Lance Read Ahead Bytes"] =
+      to_string(global_state.read_ahead_bytes.load());
   result["Lance Filter Pushdown Fallbacks"] =
       to_string(global_state.filter_pushdown_fallbacks.load());
   result["Lance Record Batches"] =
@@ -4069,6 +4087,7 @@ struct LanceExecGlobalState : public GlobalTableFunctionState {
   void *plan = nullptr;
   idx_t partition_count = 0;
   std::atomic<idx_t> next_partition{0};
+  uint64_t read_ahead_bytes = 0;
 
   idx_t MaxThreads() const override {
     return MaxValue<idx_t>(partition_count, 1);
@@ -4169,6 +4188,9 @@ LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   LanceExecContext exec_ctx;
   exec_ctx.threads = NumericCast<uint32_t>(
       DBConfig::GetConfig(context).options.maximum_threads);
+  // Each partition's share of the scan's read-ahead.
+  exec_ctx.read_ahead_bytes =
+      LanceReadAheadShare(context, idx_t(exec_ctx.threads));
   auto memory_pool = make_uniq<LanceExecMemoryPool>(context);
   exec_ctx.memory_pool = {memory_pool.get(),
                           LanceExecMemoryPool::Grow,
@@ -4188,6 +4210,7 @@ LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     ThrowLanceExecError("Failed to plan Lance exec");
   }
   global.partition_count = lance_exec_plan_partition_count(global.plan);
+  global.read_ahead_bytes = exec_ctx.read_ahead_bytes;
   return state;
 }
 
@@ -4302,6 +4325,8 @@ static void LanceExecGetMetrics(TableFunctionGetMetricsInput &input) {
   result["Lance Record Batch Rows"] =
       to_string(global_state.record_batch_rows.load());
   result["Lance Rows Out"] = to_string(global_state.lines_read.load());
+  result["Lance Exec Partitions"] = to_string(global_state.partition_count);
+  result["Lance Read Ahead Bytes"] = to_string(global_state.read_ahead_bytes);
   input.operator_metrics.SetExtraInfo(std::move(result));
 }
 

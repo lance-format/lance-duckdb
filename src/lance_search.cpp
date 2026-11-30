@@ -979,6 +979,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
   for (auto &name : global.native_columns) {
     native_column_ptrs.push_back(name.c_str());
   }
+  auto read_ahead = LanceReadAheadShare(context.client, 1);
   result->stream = CreateLanceSearchStreamWithFallback(
       global, *result, bind_data.prefilter,
       [&](const uint8_t *ir, size_t ir_len) {
@@ -994,7 +995,8 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
             bind_data.namespace_filter.empty()
                 ? nullptr
                 : bind_data.namespace_filter.c_str(),
-            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0);
+            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0,
+            read_ahead);
       });
   if (!result->stream) {
     throw IOException("Failed to create Lance KNN stream" +
@@ -1444,6 +1446,9 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       for (auto &name : global.native_columns) {
         native_column_ptrs.push_back(name.c_str());
       }
+      // A hybrid search runs a vector and a full-text scan.
+      auto read_ahead = LanceReadAheadShare(
+          context, bind_data.mode == LanceSearchMode::Fts ? 1 : 2);
       local_state.stream = CreateLanceSearchStreamWithFallback(
           global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) -> void * {
@@ -1457,7 +1462,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
                   bind_data.namespace_filter.empty()
                       ? nullptr
                       : bind_data.namespace_filter.c_str(),
-                  bind_data.prefilter ? 1 : 0);
+                  bind_data.prefilter ? 1 : 0, read_ahead);
             }
             return lance_create_hybrid_stream_ir(
                 dataset, bind_data.vector_column.c_str(),
@@ -1473,7 +1478,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
                                            : native_column_ptrs.data(),
                 native_column_ptrs.size(), ir, ir_len,
                 bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0,
-                bind_data.alpha, bind_data.oversample_factor);
+                bind_data.alpha, bind_data.oversample_factor, read_ahead);
           });
       if (!local_state.stream) {
         throw IOException("Failed to create Lance search stream" +

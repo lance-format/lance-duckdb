@@ -17,6 +17,17 @@ use lance_core::ROW_ID;
 use lance_datafusion::projection::ProjectionPlan;
 use tokio::runtime::Handle;
 
+/// Caps the I/O a scan reads ahead of its consumer (Lance's `io_buffer_size`) at
+/// `bytes`, its share of `lance_memory_limit`. 0 keeps Lance's default, since
+/// Lance itself reads an `io_buffer_size` of 0 as no limit. The request a
+/// consumer waits on always proceeds, so a small budget slows a scan down but
+/// cannot stall it.
+pub(crate) fn limit_read_ahead(scan: &mut lance::dataset::scanner::Scanner, bytes: u64) {
+    if bytes > 0 {
+        scan.io_buffer_size(bytes);
+    }
+}
+
 pub(crate) fn nullable_output_schema(schema: SchemaRef) -> SchemaRef {
     Arc::new(ArrowSchema::new_with_metadata(
         schema
