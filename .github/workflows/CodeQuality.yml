@@ -4,6 +4,10 @@ on:
     paths-ignore:
       - "**.md"
   push:
+    branches:
+      - main
+      - v1.5-variegata
+      - v1.4-andium
     paths-ignore:
       - "**.md"
   workflow_dispatch:
