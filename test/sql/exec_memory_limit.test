@@ -58,28 +58,31 @@ FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
 600000	29700000
 
-# Reservations share the database budget with native DuckDB allocations.
+# Native allocations and the pushed aggregate share DuckDB's memory budget.
+# The 48MB budget fits either workload on its own. The native table leaves
+# too little room for the full aggregate while it is resident.
 statement ok
 SET threads = 1;
 
 statement ok
-SET memory_limit = '32MB';
+SET memory_limit = '48MB';
 
-query I
-SELECT count(*) FROM (SELECT id, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+query II
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
-600000
+600000	29700000
 
 statement ok
-CREATE TABLE native_memory AS SELECT i::BIGINT AS i FROM range(2000000) r(i);
+CREATE TABLE native_memory AS SELECT i::BIGINT AS i FROM range(4000000) r(i);
 
 statement error
-SELECT count(*) FROM (SELECT id, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
 Out of Memory Error
 
-# Releasing the native table needs room the exhausted 32MB budget cannot give,
-# so raise the limit for the DROP and restore it before re-running the aggregate.
+# Drop the table with room for catalog work, then restore the shared limit.
 statement ok
 SET memory_limit = '256MB';
 
@@ -87,12 +90,13 @@ statement ok
 DROP TABLE native_memory;
 
 statement ok
-SET memory_limit = '32MB';
+SET memory_limit = '48MB';
 
-query I
-SELECT count(*) FROM (SELECT id, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+query II
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
-600000
+600000	29700000
 
 statement ok
 SET memory_limit = '256MB';
