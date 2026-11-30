@@ -3825,6 +3825,20 @@ static void LanceLikePushdownOptimizer(OptimizerExtensionInput &,
   plan = LanceLikePushdown(std::move(plan));
 }
 
+// Lowers a Lance scan's estimate to `rows`, the rows it can return at most.
+// DuckDB's own estimate starts from the dataset's row count
+// (LanceScanCardinality) and applies the scan's filters, so a higher count
+// would only discard that selectivity. A filtered build side estimated at its
+// table's full size looks as large as its probe side, and DuckDB then does not
+// schedule the probe-side scan after the build that publishes the join's
+// runtime filter.
+static void LanceLowerEstimatedCardinality(LogicalGet &get, idx_t rows) {
+  if (get.has_estimated_cardinality && get.estimated_cardinality <= rows) {
+    return;
+  }
+  get.SetEstimatedCardinality(rows);
+}
+
 static unique_ptr<LogicalOperator>
 LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
   for (auto &child : op->children) {
@@ -3853,7 +3867,7 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
     if (rows < 0) {
       return op;
     }
-    get.SetEstimatedCardinality(NumericCast<idx_t>(rows));
+    LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));
     return op;
   }
 
@@ -3871,7 +3885,7 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
   if (rows < 0) {
     return op;
   }
-  get.SetEstimatedCardinality(NumericCast<idx_t>(rows));
+  LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));
   return op;
 }
 
