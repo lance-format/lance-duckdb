@@ -7,18 +7,41 @@ require lance
 statement ok
 ATTACH '{TEST_DIR}' AS tag_ns (TYPE LANCE);
 
-# Lance 14.0.3 re-encodes the local staging parent (lance-format/lance#11220).
-# Once the dependency includes the fix, expect CREATE to succeed and read the tag.
+# Tag a historical version under a local path that contains a tilde.
 statement ok
 COPY (SELECT 7 AS id) TO '{TEST_DIR}/warehouse~tags/t.lance' (FORMAT lance);
 
 statement ok
 ATTACH '{TEST_DIR}/warehouse~tags' AS encoded_ns (TYPE LANCE);
 
-statement error
+statement ok
+INSERT INTO encoded_ns.main.t VALUES (8);
+
+statement ok
 ALTER TABLE encoded_ns.main.t CREATE TAG 'release' AT VERSION 1;
+
+query I
+SELECT id FROM encoded_ns.main.t AT (VERSION => 'tag:release');
 ----
-cannot stage a tag under this local dataset path
+7
+
+query TI
+SELECT tag, version FROM lance_tags('encoded_ns.main.t');
+----
+release	1
+
+statement error
+ALTER TABLE encoded_ns.main.t DROP TAG 'RELEASE';
+----
+does not exist
+
+statement ok
+ALTER TABLE encoded_ns.main.t DROP TAG 'release';
+
+statement error
+SELECT * FROM encoded_ns.main.t AT (VERSION => 'tag:release');
+----
+does not exist
 
 query I
 SELECT count(*) FROM lance_tags('encoded_ns.main.t');
@@ -26,9 +49,16 @@ SELECT count(*) FROM lance_tags('encoded_ns.main.t');
 0
 
 query I
-SELECT id FROM encoded_ns.main.t;
+SELECT version FROM lance_versions('encoded_ns.main.t') ORDER BY version;
 ----
-7
+1
+2
+
+query II
+SELECT (SELECT id FROM encoded_ns.main.t AT (VERSION => 1)),
+       (SELECT sum(id) FROM encoded_ns.main.t);
+----
+7	15
 
 statement ok
 DETACH encoded_ns;

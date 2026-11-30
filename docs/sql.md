@@ -1113,8 +1113,3 @@ Run `CREATE TAG` and any cleanup that could remove its target version at
 different times, even when both connections use the same attachment. This
 includes automatic cleanup after ordinary writes. Cleanup reads the tag list
 once and can delete a version whose tag was created after that read.
-
-With Lance 14.0.3, `CREATE TAG` rejects local dataset paths whose components
-would change when Lance builds the staging path, such as `warehouse~tags/t.lance`.
-This restriction can be lifted after the extension picks up
-[Lance's local staging fix](https://github.com/lance-format/lance/pull/11220).
