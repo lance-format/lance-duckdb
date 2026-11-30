@@ -21,20 +21,19 @@ ALTER INDEX id_text ON ns.main.docs OPTIMIZE;
 ----
 name=id_text
 
-query I
-SELECT count(*) FROM lance_fts('{TEST_DIR}/named_optimize/docs.lance',
-    '{"match":{"column":"words","terms":"orchd","fuzziness":1}}');
+# Check index coverage directly because fuzzy FTS also scans unindexed rows.
+query TTTIT
+SHOW INDEXES ON ns.main.docs;
 ----
-0
+idx_text	Inverted	words	1	<REGEX>:.*
 
 statement ok
 ALTER INDEX idx_text ON ns.main.docs OPTIMIZE;
 
-query I
-SELECT id FROM lance_fts('{TEST_DIR}/named_optimize/docs.lance',
-    '{"match":{"column":"words","terms":"orchd","fuzziness":1}}');
+query TTTIT
+SHOW INDEXES ON ns.main.docs;
 ----
-2
+idx_text	Inverted	words	2	<REGEX>:.*
 
 statement ok
 ALTER INDEX idx_text ON ns.main.docs OPTIMIZE;
