@@ -768,11 +768,34 @@ static void CheckCreateTableOptions(const CreateTableInfo &create_info) {
   }
 }
 
-static void CheckLanceTableColumns(const ColumnList &columns) {
+// Rejects a schema Lance cannot write. REST namespaces change the catalog
+// before the writer opens (CREATE OR REPLACE drops the old table first), so
+// this runs on the exact Arrow schema the writer will receive, before that.
+static void CheckLanceWriteSchema(const ArrowSchema &schema) {
+  if (lance_validate_write_schema(&schema) != 0) {
+    throw InvalidInputException("Invalid Lance table schema%s",
+                                LanceFormatErrorSuffix());
+  }
+}
+
+static void CheckLanceTableColumns(ClientContext &context,
+                                   const ColumnList &columns) {
   // DuckDB excludes virtual generated columns from the physical column list.
   if (columns.LogicalColumnCount() != columns.PhysicalColumnCount()) {
     throw CatalogException("Lance tables do not support generated columns");
   }
+  vector<string> names;
+  vector<LogicalType> types;
+  for (auto &col : columns.Logical()) {
+    names.push_back(col.Name().GetIdentifierName());
+    types.push_back(col.Type());
+  }
+  ArrowSchemaWrapper schema_root;
+  memset(&schema_root.arrow_schema, 0, sizeof(schema_root.arrow_schema));
+  auto props = context.GetClientProperties();
+  ArrowConverter::ToArrowSchema(&schema_root.arrow_schema, types, names, props);
+  LanceNormalizeArrowListFieldNames(&schema_root.arrow_schema);
+  CheckLanceWriteSchema(schema_root.arrow_schema);
 }
 
 // The namespace is authoritative; these entries are an in-memory metadata
@@ -1222,7 +1245,7 @@ public:
           exists) {
         throw IOException("Lance table already exists: " + table_id_for_ops);
       }
-      CheckLanceTableColumns(create_info.columns);
+      CheckLanceTableColumns(context, create_info.columns);
       if (create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT &&
           exists) {
         string drop_error;
@@ -1278,7 +1301,7 @@ public:
           exists) {
         throw IOException("Lance dataset already exists: " + dataset_path);
       }
-      CheckLanceTableColumns(create_info.columns);
+      CheckLanceTableColumns(context, create_info.columns);
       option_keys = directory_ns->option_keys;
       option_values = directory_ns->option_values;
     }
@@ -2130,6 +2153,8 @@ public:
                                         state->column_types,
                                         state->column_names, props);
           LanceNormalizeArrowListFieldNames(&state->schema_root.arrow_schema);
+          // Reject before the overwrite below drops the REST table.
+          CheckLanceWriteSchema(state->schema_root.arrow_schema);
 
           unordered_map<string, Value> overrides;
           if (!state->bearer_token_override.empty()) {

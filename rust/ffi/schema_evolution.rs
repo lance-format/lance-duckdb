@@ -324,6 +324,8 @@ fn dataset_add_columns_inner(
     let mut ds = (*handle.dataset).clone();
 
     let output_schema = parse_arrow_schema(new_columns_schema, "new_columns_schema")?;
+    super::write::reject_variable_width_fixed_size_list(output_schema.fields())
+        .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if output_schema.fields().is_empty() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -644,6 +646,8 @@ fn dataset_alter_columns_cast_inner(
     let path = unsafe { cstr_to_str(path, "path")? }.to_string();
 
     let type_schema = parse_arrow_schema(new_type_schema, "new_type_schema")?;
+    super::write::reject_variable_width_fixed_size_list(type_schema.fields())
+        .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if type_schema.fields().len() != 1 {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
