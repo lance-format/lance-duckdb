@@ -146,19 +146,8 @@ fn mutate_tag_inner(
     }
     runtime::block_on(async {
         let store = handle.dataset.object_store(None).await?;
-        if version.is_none() {
-            if store.is_local() || store.scheme() == "file-object-store" {
-                check_local_tag_name(&store, &handle.dataset.refs.root()?.path, tag).await?;
-            }
-        } else if store.is_local() {
-            // Lance 14.0.3 re-encodes the full key when staging a local create.
-            // Remove this check after adopting lance-format/lance#11220.
-            let root = handle.dataset.refs.root()?.path;
-            if object_store::path::Path::from(root.as_ref()) != root {
-                return Err(lance::Error::invalid_input(
-                    "CREATE TAG cannot stage a tag under this local dataset path with Lance 14.0.3",
-                ));
-            }
+        if version.is_none() && (store.is_local() || store.scheme() == "file-object-store") {
+            check_local_tag_name(&store, &handle.dataset.refs.root()?.path, tag).await?;
         }
         Ok::<_, lance::Error>(())
     })
