@@ -189,6 +189,8 @@ pub(super) fn import_struct_batch(
     let mut arrow_schema = ArrowSchema::try_from(&ffi_schema).map_err(|err| {
         FfiError::new(ErrorCode::InvalidArgument, format!("schema import: {err}"))
     })?;
+    super::write::reject_variable_width_fixed_size_list(arrow_schema.fields())
+        .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if let Some(fields) = list_names_from.and_then(|stored| {
         super::write::align_list_field_names(arrow_schema.fields(), stored.fields())
     }) {

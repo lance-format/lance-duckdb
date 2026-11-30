@@ -608,6 +608,47 @@ fn stable_row_ids_request(value: i8) -> FfiResult<Option<bool>> {
     }
 }
 
+/// Rejects a fixed-size list of variable-width elements, such as `VARCHAR[2]`.
+///
+/// Lance 14 panics in `compute_stat` while encoding one (lance#9931), which
+/// aborts the process, so the schema is refused before a batch reaches the
+/// encoder.
+pub(super) fn reject_variable_width_fixed_size_list(fields: &Fields) -> Result<(), String> {
+    fields
+        .iter()
+        .try_for_each(|field| check_fixed_size_list(field.name(), field.data_type()))
+}
+
+fn check_fixed_size_list(path: &str, data_type: &DataType) -> Result<(), String> {
+    match data_type {
+        DataType::FixedSizeList(child, len) => {
+            if matches!(
+                child.data_type(),
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+            ) {
+                return Err(format!(
+                    "column '{path}' has type FixedSizeList({len} x {}), which Lance cannot \
+                     write yet; use a LIST column instead",
+                    child.data_type()
+                ));
+            }
+            check_fixed_size_list(path, child.data_type())
+        }
+        DataType::List(child) | DataType::LargeList(child) | DataType::Map(child, _) => {
+            check_fixed_size_list(path, child.data_type())
+        }
+        DataType::Struct(children) => children.iter().try_for_each(|child| {
+            check_fixed_size_list(&format!("{path}.{}", child.name()), child.data_type())
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Rewrites list child field names in `schema` to match `reference`.
 ///
 /// DuckDB's Arrow exporter names list children `l`; the C++ write paths rewrite
@@ -1126,6 +1167,8 @@ fn open_writer_inner(
             "schema must be a struct",
         ));
     };
+    reject_variable_width_fixed_size_list(fields)
+        .map_err(|message| FfiError::new(ErrorCode::DatasetWriteOpen, message))?;
     let mut schema: SchemaRef = std::sync::Arc::new(Schema::new(fields.clone()));
 
     let write_mode = WriteMode::try_from(mode).map_err(|err| {
@@ -1939,6 +1982,51 @@ pub unsafe extern "C" fn lance_free_transaction(transaction: *mut c_void) {
     }
     unsafe {
         let _ = UncommittedTransaction::from_raw(transaction);
+    }
+}
+
+#[cfg(test)]
+mod fixed_size_list_guard_tests {
+    use super::*;
+
+    fn fsl(child: DataType, len: i32) -> DataType {
+        DataType::FixedSizeList(Arc::new(Field::new("item", child, true)), len)
+    }
+
+    fn check(data_type: DataType) -> Result<(), String> {
+        reject_variable_width_fixed_size_list(&Fields::from(vec![Field::new("c", data_type, true)]))
+    }
+
+    #[test]
+    fn rejects_variable_width_elements_at_any_depth() {
+        for child in [DataType::Utf8, DataType::LargeBinary, DataType::Utf8View] {
+            assert!(check(fsl(child, 2)).is_err());
+        }
+        assert!(check(fsl(fsl(DataType::Utf8, 2), 2)).is_err());
+        let list = DataType::List(Arc::new(Field::new("item", fsl(DataType::Binary, 2), true)));
+        assert!(check(list).is_err());
+        let nested = DataType::Struct(Fields::from(vec![Field::new(
+            "v",
+            fsl(DataType::Utf8, 3),
+            true,
+        )]));
+        let err = check(nested).unwrap_err();
+        assert!(err.contains("'c.v'"), "{err}");
+    }
+
+    #[test]
+    fn keeps_fixed_width_elements() {
+        for child in [DataType::Float32, DataType::Int32, DataType::Boolean] {
+            assert!(check(fsl(child, 2)).is_ok());
+        }
+        let strings = DataType::Struct(Fields::from(vec![Field::new("s", DataType::Utf8, true)]));
+        assert!(check(fsl(strings, 2)).is_ok());
+        assert!(check(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Utf8,
+            true
+        ))))
+        .is_ok());
     }
 }
 

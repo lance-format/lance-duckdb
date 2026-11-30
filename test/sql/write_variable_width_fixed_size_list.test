@@ -1,0 +1,86 @@
+# name: test/sql/write_variable_width_fixed_size_list.test
+# description: A fixed-size list of variable-width elements is rejected with an error instead of aborting the process
+# group: [sql]
+
+require lance
+
+# Lance 14 panics while encoding VARCHAR[N] / BLOB[N] (lance#9931). Every write
+# path must refuse them before a batch reaches the encoder.
+
+statement ok
+ATTACH '{TEST_DIR}/fsl_ns' AS ns (TYPE LANCE);
+
+statement error
+COPY (SELECT ['a', 'b']::VARCHAR[2] AS c) TO '{TEST_DIR}/fsl_ns/bad_copy.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement error
+COPY (SELECT ['a'::BLOB, 'b'::BLOB]::BLOB[2] AS c) TO '{TEST_DIR}/fsl_ns/bad_blob.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement error
+CREATE TABLE ns.main.bad_ctas AS SELECT ['a', 'b']::VARCHAR[2] AS c;
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement error
+COPY (SELECT {'v': ['a', 'b']::VARCHAR[2]} AS s) TO '{TEST_DIR}/fsl_ns/bad_struct.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 's.v'.*cannot write yet.*
+
+statement error
+COPY (SELECT [['a', 'b']::VARCHAR[2]] AS l) TO '{TEST_DIR}/fsl_ns/bad_list.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'l'.*cannot write yet.*
+
+# A table cannot be declared with such a column either.
+
+statement error
+CREATE TABLE ns.main.declared (id INTEGER, c VARCHAR[2]);
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+# UPDATE and ADD COLUMN go through other writers and are guarded as well.
+
+statement ok
+CREATE TABLE ns.main.base AS SELECT i AS id FROM range(3) r(i);
+
+statement error
+ALTER TABLE ns.main.base ADD COLUMN c VARCHAR[2];
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+statement ok
+CREATE TABLE ns.main.lists AS SELECT 1 AS id, ['a', 'b'] AS c;
+
+statement error
+ALTER TABLE ns.main.lists ALTER COLUMN c TYPE VARCHAR[2];
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+# A rejected CREATE OR REPLACE must not replace the existing table.
+
+statement error
+CREATE OR REPLACE TABLE ns.main.lists (id INTEGER, c VARCHAR[2]);
+----
+<REGEX>:.*column 'c'.*cannot write yet.*
+
+# The failed ALTER and the failed REPLACE leave the table untouched.
+
+query IT
+SELECT id, c FROM ns.main.lists;
+----
+1	[a, b]
+
+# Fixed-width fixed-size lists and variable-width LISTs still round-trip.
+
+statement ok
+COPY (SELECT [1.5, 2.5]::FLOAT[2] AS f, [1, 2]::INTEGER[2] AS i, ['a', 'b'] AS l)
+TO '{TEST_DIR}/fsl_ns/ok.lance' (FORMAT lance, mode 'overwrite');
+
+query III
+SELECT f, i, l FROM ns.main.ok;
+----
+[1.5, 2.5]	[1, 2]	[a, b]

@@ -773,6 +773,15 @@ static void CheckLanceTableColumns(const ColumnList &columns) {
   if (columns.LogicalColumnCount() != columns.PhysicalColumnCount()) {
     throw CatalogException("Lance tables do not support generated columns");
   }
+  // Checked here so REPLACE on a REST namespace fails before dropping the
+  // existing table.
+  vector<string> names;
+  vector<LogicalType> types;
+  for (auto &col : columns.Logical()) {
+    names.push_back(col.Name().GetIdentifierName());
+    types.push_back(col.Type());
+  }
+  LanceCheckFixedSizeListTypes(names, types);
 }
 
 // The namespace is authoritative; these entries are an in-memory metadata
@@ -2122,6 +2131,10 @@ public:
               api_key_override, headers_tsv, table_name, writer_mode,
               data_storage_version, enable_stable_row_ids, column_names,
               column_types);
+
+          // Reject before the overwrite below drops the REST table.
+          LanceCheckFixedSizeListTypes(state->column_names,
+                                       state->column_types);
 
           auto props = context.GetClientProperties();
           memset(&state->schema_root.arrow_schema, 0,
