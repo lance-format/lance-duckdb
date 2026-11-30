@@ -1,5 +1,5 @@
 # name: test/sql/exec_memory_limit.test
-# description: Pushed aggregates participate in DuckDB memory admission
+# description: Pushed aggregates stay within DuckDB's memory budget: Lance emits partial groups early, and DuckDB's aggregate combines them and spills
 # group: [sql]
 
 require lance
@@ -14,14 +14,14 @@ statement ok
 COPY (SELECT i::BIGINT AS id, (i % 100)::BIGINT AS g, (i % 100)::DOUBLE AS v FROM range(600000) r(i))
 TO '{TEST_DIR}/exec_memory.lance' (FORMAT lance, max_rows_per_file 65536);
 
-# Planner assertions run before the limit is lowered to provoke a failure:
-# EXPLAIN itself allocates, and the next phase exhausts the budget on purpose.
+# Planner assertions run before the limit is lowered: EXPLAIN itself allocates.
+# DuckDB's aggregate combines the partial aggregates Lance returns.
 query II
 EXPLAIN (FORMAT JSON)
 SELECT count(*), sum(s)::BIGINT
 FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
-physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+physical_plan	<REGEX>:[\s\S]*"HASH_GROUP_BY"[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
 
 query II
 EXPLAIN (FORMAT JSON)
@@ -29,13 +29,15 @@ SELECT g, sum(v) FROM '{TEST_DIR}/exec_memory.lance' GROUP BY g;
 ----
 physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
 
+# High-cardinality groups that exceed the limit need DuckDB's aggregate to
+# spill. Without a temp directory it cannot, and the query fails as it does
+# without the pushdown (the end of this file covers spilling).
 statement ok
 SET temp_directory = '';
 
 statement ok
 SET memory_limit = '16MB';
 
-# High-cardinality state must not grow outside the native memory budget.
 statement error
 SELECT count(*), sum(s)::BIGINT
 FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
@@ -121,14 +123,15 @@ EXECUTE memory_query;
 ----
 600000	29700000
 
-# Connection-local limits are read at execution time too.
+# A connection's operator_memory_limit bounds Lance's partial aggregation,
+# which emits its groups early instead of failing.
 statement ok
 SET operator_memory_limit = '16MB';
 
-statement error
+query II
 EXECUTE memory_query;
 ----
-memory
+600000	29700000
 
 statement ok
 RESET operator_memory_limit;
@@ -144,7 +147,8 @@ EXECUTE memory_query;
 statement ok
 DEALLOCATE memory_query;
 
-# A configured temp directory must not enable an independent spill budget.
+# DuckDB's temp directory limits apply to the combined groups, and Lance writes
+# no spill files of its own: the directory holds only DuckDB's temp storage.
 statement ok
 SET threads = 1;
 
@@ -155,19 +159,36 @@ statement ok
 SET max_temp_directory_size = '0B';
 
 statement ok
-SET temp_file_encryption = true;
-
-statement ok
 SET memory_limit = '16MB';
 
-# Keep SUM in the outer result so Lance retains the sum state for each group.
+# Keep SUM in the outer result so the aggregate keeps a sum state per group.
+# The quota is DuckDB's own: its diagnostic names the setting.
 statement error
 SELECT count(*), sum(s)::BIGINT
 FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
 ----
-Out of Memory Error
+This limit was set by the 'max_temp_directory_size' setting
 
 query I
-SELECT count(*) FROM glob('{TEST_DIR}/exec_memory_tmp/*');
+SELECT count(*) FROM glob('{TEST_DIR}/exec_memory_tmp/*')
+WHERE NOT parse_filename(file) LIKE 'duckdb_temp_%';
 ----
 0
+
+# With room in the temp directory, DuckDB's aggregate spills the groups and the
+# query completes under the same 16MB limit.
+statement ok
+SET max_temp_directory_size = '1GB';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+----
+analyzed_plan	<REGEX>:[\s\S]*"peak_temp_dir_size": [1-9][0-9]*[\s\S]*
+
+query II
+SELECT count(*), sum(s)::BIGINT
+FROM (SELECT id, sum(v) AS s FROM '{TEST_DIR}/exec_memory.lance' GROUP BY id);
+----
+600000	29700000

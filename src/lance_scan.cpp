@@ -3362,15 +3362,14 @@ static void InlineLanceFilterProjection(unique_ptr<Expression> &expr,
 
 static unique_ptr<LogicalOperator>
 LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
-                  unique_ptr<LogicalOperator> op, bool preserve_avg = false) {
+                  unique_ptr<LogicalOperator> op, bool preserve_avg = false,
+                  bool under_join = false) {
   auto failfast = []() {
     return std::getenv("LANCE_EXEC_PUSHDOWN_FAILFAST") != nullptr;
   };
 
   auto try_rewrite =
-      [&](LogicalAggregate &agg_op, const LogicalOrder *order_op,
-          const LogicalProjection *post_projection,
-          const vector<LogicalType> &expected_types,
+      [&](LogicalAggregate &agg_op, const vector<LogicalType> &expected_types,
           idx_t estimated_cardinality) -> unique_ptr<LogicalOperator> {
     auto bail = [&](const string &msg) -> unique_ptr<LogicalOperator> {
       if (failfast()) {
@@ -3462,6 +3461,12 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
       return bail(
           "Lance exec pushdown: namespace query_table scans not supported");
     }
+    // A join filters this scan at runtime (JoinFilterPushdownOptimizer), often
+    // down to a few rows. The exec plan is fixed before the join's build side
+    // runs and could not apply that filter, so DuckDB keeps the aggregate.
+    if (scan_get.dynamic_filters) {
+      return bail("Lance exec pushdown: a join filters this scan at runtime");
+    }
 
     vector<string> filter_parts;
     string filter_ir_msg;
@@ -3546,50 +3551,22 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
     }
 
     string exec_ir;
-    vector<LanceExecIRFinish> finishes;
+    vector<LanceExecIRAggregate> aggregates;
     if (!TryEncodeLanceExecIRv1(scan_get, scan_bind, filter_ir_msg,
                                 extra_scan_col_ids, projection_stack, agg_op,
-                                order_op, post_projection, exec_ir, finishes)) {
+                                exec_ir, aggregates)) {
       if (failfast()) {
         throw IOException("Lance exec pushdown: ExecIR encode failed");
       }
       return nullptr;
     }
-    // Integer SUMs arrive as DECIMAL(38, 0), AVGs as their exact sum and
-    // count; DuckDB computes the results from them.
-    vector<LogicalType> exec_expected_types;
-    vector<unique_ptr<Expression>> output_expressions;
-    {
-      auto group_count = agg_op.groups.size();
-      idx_t next = 0;
-      for (idx_t i = 0; i < expected_types.size(); i++) {
-        auto column = exec_expected_types.size();
-        if (i < group_count || next == finishes.size() ||
-            finishes[next].aggregate_index != i - group_count) {
-          exec_expected_types.push_back(expected_types[i]);
-          output_expressions.push_back(
-              make_uniq<BoundReferenceExpression>(expected_types[i], column));
-          continue;
-        }
-        auto &finish = finishes[next++];
-        exec_expected_types.push_back(finish.sum_type);
-        unique_ptr<Expression> count;
-        if (finish.kind == LanceExecIRFinish::Kind::AVG) {
-          exec_expected_types.push_back(LogicalType::BIGINT);
-          count = make_uniq<BoundReferenceExpression>(LogicalType::BIGINT,
-                                                      column + 1);
-        }
-        auto result = BuildLanceExecFinish(
-            context, finish,
-            make_uniq<BoundReferenceExpression>(finish.sum_type, column),
-            std::move(count));
-        if (result->GetReturnType() != expected_types[i]) {
-          return bail("Lance exec pushdown: aggregate result type mismatch");
-        }
-        output_expressions.push_back(std::move(result));
-      }
-      if (finishes.empty()) {
-        output_expressions.clear();
+    // The exec plan returns the group keys, then the partial aggregates.
+    auto group_count = agg_op.groups.size();
+    vector<LogicalType> exec_expected_types(
+        expected_types.begin(), expected_types.begin() + group_count);
+    for (auto &aggregate : aggregates) {
+      for (auto &type : aggregate.partial_types) {
+        exec_expected_types.push_back(type);
       }
     }
 
@@ -3661,9 +3638,6 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
       }
     }
 
-    // The child LogicalGet is used for physical planning/execution only. We
-    // wrap it in LogicalLanceExec to preserve the original grouped aggregate
-    // column bindings (group_index/aggregate_index) for upstream operators.
     auto exec_get = make_uniq<LogicalGet>(
         optimizer.binder.GenerateTableIndex(),
         BoundTableFunction(LanceExecFunction()), std::move(exec_bind),
@@ -3679,55 +3653,99 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
     }
     exec_get->SetColumnIds(std::move(column_ids));
     exec_get->SetEstimatedCardinality(estimated_cardinality);
+    auto exec_index = exec_get->table_index;
+
+    // DuckDB's aggregate combines the partial aggregates per group, within
+    // memory_limit and spilling to the temp directory like any aggregate.
+    vector<unique_ptr<Expression>> combine_expressions;
+    vector<idx_t> combine_offsets;
+    auto column = group_count;
+    for (auto &aggregate : aggregates) {
+      vector<unique_ptr<Expression>> partials;
+      for (auto &type : aggregate.partial_types) {
+        partials.push_back(make_uniq<BoundColumnRefExpression>(
+            type, ColumnBinding(exec_index, ProjectionIndex(column++))));
+      }
+      combine_offsets.push_back(combine_expressions.size());
+      for (auto &combine :
+           BuildLanceExecCombine(context, aggregate, std::move(partials))) {
+        combine_expressions.push_back(std::move(combine));
+      }
+    }
+    auto combine_group_index = optimizer.binder.GenerateTableIndex();
+    auto combine_aggregate_index = optimizer.binder.GenerateTableIndex();
+    auto combine = make_uniq<LogicalAggregate>(combine_group_index,
+                                               combine_aggregate_index,
+                                               std::move(combine_expressions));
+    if (group_count > 0) {
+      GroupingSet grouping_set;
+      for (idx_t i = 0; i < group_count; i++) {
+        combine->groups.push_back(make_uniq<BoundColumnRefExpression>(
+            exec_types[i], ColumnBinding(exec_index, ProjectionIndex(i))));
+        grouping_set.insert(ProjectionIndex(i));
+      }
+      combine->grouping_sets.push_back(std::move(grouping_set));
+    }
+    combine->children.push_back(std::move(exec_get));
+    combine->ResolveOperatorTypes();
+    combine->SetEstimatedCardinality(estimated_cardinality);
+
+    // The results, under the bindings of the aggregate this replaces.
+    vector<unique_ptr<Expression>> outputs;
+    for (idx_t i = 0; i < group_count; i++) {
+      outputs.push_back(make_uniq<BoundColumnRefExpression>(
+          exec_types[i],
+          ColumnBinding(combine_group_index, ProjectionIndex(i))));
+    }
+    for (idx_t i = 0; i < aggregates.size(); i++) {
+      vector<unique_ptr<Expression>> combined;
+      for (idx_t j = 0; j < aggregates[i].partial_types.size(); j++) {
+        auto offset = combine_offsets[i] + j;
+        combined.push_back(make_uniq<BoundColumnRefExpression>(
+            combine->expressions[offset]->GetReturnType(),
+            ColumnBinding(combine_aggregate_index, ProjectionIndex(offset))));
+      }
+      auto &result_type = expected_types[group_count + i];
+      auto result = BuildLanceExecFinish(context, aggregates[i],
+                                         std::move(combined), result_type);
+      if (result->GetReturnType() != result_type) {
+        return bail("Lance exec pushdown: aggregate result type mismatch");
+      }
+      outputs.push_back(std::move(result));
+    }
 
     auto exec = make_uniq<LogicalLanceExec>(
-        agg_op.group_index, agg_op.aggregate_index, agg_op.groups.size(),
-        expected_types, std::move(exec_get), std::move(output_expressions));
+        agg_op.group_index, agg_op.aggregate_index, group_count, expected_types,
+        std::move(combine), std::move(outputs));
     exec->SetEstimatedCardinality(estimated_cardinality);
     return std::move(exec);
   };
 
-  if (op->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
-    auto &order = op->Cast<LogicalOrder>();
-    if (op->children.size() == 1 && op->children[0]) {
-      auto *child = op->children[0].get();
-      const LogicalProjection *post_projection = nullptr;
-      if (child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-        post_projection = &child->Cast<LogicalProjection>();
-        if (child->children.size() != 1 || !child->children[0]) {
-          return op;
-        }
-        child = child->children[0].get();
-      }
-      if (child &&
-          child->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-          !order.HasProjectionMap()) {
-        auto &agg = child->Cast<LogicalAggregate>();
-        // Parents refer to the ORDER's columns, which are the projection's
-        // when there is one.
-        auto bindings = op->GetColumnBindings();
-        if (auto rewritten =
-                try_rewrite(agg, &order, post_projection, op->types,
-                            child->estimated_cardinality)) {
-          static_cast<LogicalLanceExec &>(*rewritten)
-              .SetColumnBindings(std::move(bindings));
-          return rewritten;
-        }
-      }
-    }
+  // An aggregate pushed by the earlier pass; its child is DuckDB's combining
+  // aggregate over the exec plan, not a Lance scan.
+  if (dynamic_cast<LogicalLanceExec *>(op.get())) {
+    return op;
   }
-
+  // The earlier pass runs before JoinFilterPushdownOptimizer, so an aggregate
+  // under a join is left to the later pass, which sees the join's filters.
+  auto child_under_join =
+      under_join || op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+      op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+      op->type == LogicalOperatorType::LOGICAL_ASOF_JOIN ||
+      op->type == LogicalOperatorType::LOGICAL_ANY_JOIN;
+  if (preserve_avg && under_join) {
+    return op;
+  }
   for (auto &child : op->children) {
-    child =
-        LanceExecPushdown(context, optimizer, std::move(child), preserve_avg);
+    child = LanceExecPushdown(context, optimizer, std::move(child),
+                              preserve_avg, child_under_join);
   }
 
   if (op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
     return op;
   }
   auto &agg = op->Cast<LogicalAggregate>();
-  if (auto rewritten = try_rewrite(agg, nullptr, nullptr, op->types,
-                                   op->estimated_cardinality)) {
+  if (auto rewritten = try_rewrite(agg, op->types, op->estimated_cardinality)) {
     return rewritten;
   }
   return op;
@@ -3959,12 +3977,16 @@ public:
     self.reservation.Resize(self.reservation.size - bytes);
   }
 
-  static int32_t TryGrow(void *pool, size_t bytes, char *error,
-                         size_t capacity) noexcept {
+  static int32_t TryGrow(void *pool, size_t bytes, uint8_t can_spill,
+                         char *error, size_t capacity) noexcept {
     auto &self = *static_cast<LanceExecMemoryPool *>(pool);
     try {
       std::lock_guard<std::mutex> guard(self.lock);
-      auto limit = self.Limit();
+      // A consumer that releases memory when refused (the partial aggregation
+      // emits its groups early) gets the share DuckDB's TemporaryMemoryManager
+      // guarantees an operator, leaving the rest of the budget to DuckDB's
+      // combining aggregate. Other consumers keep the operator limit.
+      auto limit = can_spill ? self.PartialLimit() : self.Limit();
       if (self.reservation.size > limit ||
           bytes > limit - self.reservation.size) {
         std::snprintf(
@@ -4012,6 +4034,14 @@ private:
     return MinValue(operator_limit, manager.GetMaxMemory());
   }
 
+  // memory_limit / MINIMUM_RESERVATION_MEMORY_LIMIT_DIVISOR in DuckDB's
+  // TemporaryMemoryManager.
+  static constexpr idx_t PARTIAL_LIMIT_DIVISOR = 16;
+
+  idx_t PartialLimit() const {
+    return MinValue(Limit(), manager.GetMaxMemory() / PARTIAL_LIMIT_DIVISOR);
+  }
+
   // Keep the database manager alive until Rust drops its last reservation,
   // including asynchronous cleanup after the DuckDB client is destroyed.
   shared_ptr<DatabaseInstance> db;
@@ -4021,14 +4051,28 @@ private:
   TempBufferPoolReservation reservation;
 };
 
+// The exec plan's output partitions are independent partial aggregations, one
+// per scan partition, so DuckDB threads read them concurrently.
 struct LanceExecGlobalState : public GlobalTableFunctionState {
+  ~LanceExecGlobalState() override {
+    if (plan) {
+      lance_free_exec_plan(plan);
+    }
+  }
+
   std::atomic<idx_t> lines_read{0};
   std::atomic<idx_t> record_batches{0};
   std::atomic<idx_t> record_batch_rows{0};
 
   vector<idx_t> projection_ids;
 
-  idx_t MaxThreads() const override { return 1; }
+  void *plan = nullptr;
+  idx_t partition_count = 0;
+  std::atomic<idx_t> next_partition{0};
+
+  idx_t MaxThreads() const override {
+    return MaxValue<idx_t>(partition_count, 1);
+  }
 };
 
 [[noreturn]] static void ThrowLanceExecError(const string &message) {
@@ -4116,27 +4160,16 @@ static unique_ptr<FunctionData> LanceExecBind(ClientContext &context,
 }
 
 static unique_ptr<GlobalTableFunctionState>
-LanceExecInitGlobal(ClientContext &, TableFunctionInitInput &input) {
+LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+  auto &bind_data = input.bind_data->Cast<LanceExecBindData>();
   auto state = make_uniq_base<GlobalTableFunctionState, LanceExecGlobalState>();
   auto &global = state->Cast<LanceExecGlobalState>();
   global.projection_ids = input.projection_ids;
-  return state;
-}
 
-static unique_ptr<LocalTableFunctionState>
-LanceExecLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
-                   GlobalTableFunctionState *global_state) {
-  auto &bind_data = input.bind_data->Cast<LanceExecBindData>();
-  auto &global = global_state->Cast<LanceExecGlobalState>();
-
-  auto chunk = make_uniq<ArrowArrayWrapper>();
-  auto result =
-      make_uniq<LanceExecLocalState>(std::move(chunk), context.client);
-  result->global_state = &global;
   LanceExecContext exec_ctx;
   exec_ctx.threads = NumericCast<uint32_t>(
-      DBConfig::GetConfig(context.client).options.maximum_threads);
-  auto memory_pool = make_uniq<LanceExecMemoryPool>(context.client);
+      DBConfig::GetConfig(context).options.maximum_threads);
+  auto memory_pool = make_uniq<LanceExecMemoryPool>(context);
   exec_ctx.memory_pool = {memory_pool.get(),
                           LanceExecMemoryPool::Grow,
                           LanceExecMemoryPool::Shrink,
@@ -4145,31 +4178,54 @@ LanceExecLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
                           LanceExecMemoryPool::MemoryLimit,
                           LanceExecMemoryPool::Release};
   memory_pool.release(); // The FFI call takes ownership even on failure.
-  result->stream = lance_create_dataset_exec_stream_ir(
+  global.plan = lance_create_exec_plan(
       bind_data.dataset,
       bind_data.exec_ir.empty()
           ? nullptr
           : reinterpret_cast<const uint8_t *>(bind_data.exec_ir.data()),
       bind_data.exec_ir.size(), &exec_ctx);
-  if (!result->stream) {
-    ThrowLanceExecError("Failed to create Lance exec stream");
+  if (!global.plan) {
+    ThrowLanceExecError("Failed to plan Lance exec");
   }
+  global.partition_count = lance_exec_plan_partition_count(global.plan);
+  return state;
+}
+
+static unique_ptr<LocalTableFunctionState>
+LanceExecLocalInit(ExecutionContext &context, TableFunctionInitInput &,
+                   GlobalTableFunctionState *global_state) {
+  auto chunk = make_uniq<ArrowArrayWrapper>();
+  auto result =
+      make_uniq<LanceExecLocalState>(std::move(chunk), context.client);
+  result->global_state = &global_state->Cast<LanceExecGlobalState>();
   return std::move(result);
 }
 
+// Reads the next batch of this thread's partition, claiming the next unread
+// partition when it has none or its partition is exhausted.
 static bool LanceExecLoadNextBatch(LanceExecLocalState &local_state) {
-  if (!local_state.stream) {
-    return false;
-  }
+  auto &global = *local_state.global_state;
   void *batch = nullptr;
-  auto rc = lance_stream_next(local_state.stream, &batch);
-  if (rc == 1) {
+  while (true) {
+    if (!local_state.stream) {
+      auto partition = global.next_partition.fetch_add(1);
+      if (partition >= global.partition_count) {
+        return false;
+      }
+      local_state.stream = lance_exec_plan_execute(global.plan, partition);
+      if (!local_state.stream) {
+        ThrowLanceExecError("Failed to create Lance exec stream");
+      }
+    }
+    auto rc = lance_stream_next(local_state.stream, &batch);
+    if (rc == 0) {
+      break;
+    }
+    if (rc != 1) {
+      ThrowLanceExecError("Failed to read next Lance RecordBatch");
+    }
     lance_close_stream(local_state.stream);
     local_state.stream = nullptr;
-    return false;
-  }
-  if (rc != 0) {
-    ThrowLanceExecError("Failed to read next Lance RecordBatch");
   }
 
   LanceArrowBatch exported(batch);
@@ -4274,6 +4330,8 @@ static TableFunction LanceExecFunction() {
   function.deserialize = LanceScanDeserialize;
   function.to_string = LanceExecToString;
   function.get_metrics = LanceExecGetMetrics;
+  // Partial aggregates in no order, which only DuckDB's aggregate reads.
+  function.order_preservation_type = OrderPreservationType::NO_ORDER;
   return function;
 }
 

@@ -17,17 +17,20 @@ typedef struct LanceDebugCounters {
   uint64_t commit_count;
 } LanceDebugCounters;
 
-// The exec stream takes ownership of `pool`, including on creation failure.
+// The exec plan takes ownership of `pool`, including on creation failure.
 // Callbacks are thread-safe and must not throw. release runs after the last
-// DataFusion reservation is dropped, which can outlive the outer stream.
+// DataFusion reservation is dropped, which can outlive the plan and its
+// streams.
 typedef struct LanceMemoryPoolCallbacks {
   void *pool;
   void (*grow)(void *pool, size_t bytes);
   void (*shrink)(void *pool, size_t bytes);
   // 0: admitted, 1: out of memory, 2: other error. Failure leaves the
   // reservation unchanged and writes a NUL-terminated message into error
-  // (capacity > 0).
-  int32_t (*try_grow)(void *pool, size_t bytes, char *error, size_t capacity);
+  // (capacity > 0). can_spill: the consumer handles a refusal by releasing
+  // memory (DataFusion's partial aggregation emits its groups early).
+  int32_t (*try_grow)(void *pool, size_t bytes, uint8_t can_spill, char *error,
+                      size_t capacity);
   size_t (*reserved)(void *pool);
   size_t (*memory_limit)(void *pool);
   void (*release)(void *pool);
@@ -187,9 +190,14 @@ void lance_close_stream(void *stream);
 
 void *lance_get_exec_schema(void *dataset, const uint8_t *exec_ir,
                             size_t exec_ir_len);
-void *lance_create_dataset_exec_stream_ir(void *dataset, const uint8_t *exec_ir,
-                                          size_t exec_ir_len,
-                                          const LanceExecContext *exec_ctx);
+// A planned exec IR, whose output partitions can be read concurrently.
+void *lance_create_exec_plan(void *dataset, const uint8_t *exec_ir,
+                             size_t exec_ir_len,
+                             const LanceExecContext *exec_ctx);
+size_t lance_exec_plan_partition_count(void *plan);
+// A stream over one output partition; it may outlive the plan.
+void *lance_exec_plan_execute(void *plan, size_t partition);
+void lance_free_exec_plan(void *plan);
 
 int32_t lance_last_error_code();
 const char *lance_last_error_message();

@@ -1,0 +1,257 @@
+# name: test/sql/exec_pushdown_partial.test
+# description: Pushed aggregates return partial aggregates that DuckDB combines, with DuckDB's results
+# group: [sql]
+
+require lance
+
+statement ok
+SET threads = 4;
+
+# 64 fragments, so a group arrives in several parts: one per scan partition,
+# and more when Lance emits groups early. v and d are NULL in group 7, x in
+# every tenth row. v is a multiple of 0.25, so its sums are exact.
+statement ok
+COPY (
+  SELECT i::BIGINT AS id,
+         (i % 50)::BIGINT AS g,
+         (i % 3)::VARCHAR AS s,
+         CASE WHEN i % 50 = 7 THEN NULL ELSE (i % 100)::DOUBLE / 4 END AS v,
+         CASE WHEN i % 50 = 7 THEN NULL ELSE ((i % 1000) / 100)::DECIMAL(10, 2) END AS d,
+         CASE WHEN i % 10 = 0 THEN NULL ELSE (i % 1000)::BIGINT END AS x,
+         DATE '2024-01-01' + (i % 365)::INTEGER AS day
+  FROM range(200000) r(i)
+) TO '{TEST_DIR}/exec_partial.lance' (FORMAT lance, max_rows_per_file 3125);
+
+statement ok
+CREATE TABLE native AS SELECT * FROM '{TEST_DIR}/exec_partial.lance';
+
+# Lance computes the partial aggregates, DuckDB's aggregate combines them.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT g, s, sum(x), sum(v), sum(d), count(x), count(*), min(x), max(s), min(day), max(day),
+       avg(x), avg(d), avg(v)
+FROM '{TEST_DIR}/exec_partial.lance' GROUP BY g, s;
+----
+physical_plan	<REGEX>:[\s\S]*"HASH_GROUP_BY"[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+
+statement ok
+CREATE TABLE pushed AS
+SELECT g, s, sum(x), sum(v), sum(d), count(x), count(*), min(x), max(s), min(day), max(day),
+       avg(x), avg(d), avg(v)
+FROM '{TEST_DIR}/exec_partial.lance' GROUP BY g, s;
+
+statement ok
+CREATE TABLE expected AS
+SELECT g, s, sum(x), sum(v), sum(d), count(x), count(*), min(x), max(s), min(day), max(day),
+       avg(x), avg(d), avg(v)
+FROM native GROUP BY g, s;
+
+query I
+SELECT count(*) FROM pushed;
+----
+150
+
+query I
+SELECT count(*) FROM ((FROM pushed EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM pushed));
+----
+0
+
+# The result types are DuckDB's.
+query I
+SELECT count(*) FROM (
+  SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'pushed'
+  EXCEPT
+  SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'expected'
+);
+----
+0
+
+# When a join filters the aggregate's input at runtime (DuckDB's join filter
+# pushdown), DuckDB keeps the aggregate, so that the filter applies: the exec
+# plan is fixed before the join's build side runs.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT p.id, c.n FROM (SELECT * FROM '{TEST_DIR}/exec_partial.lance' LIMIT 5) p
+JOIN (SELECT id, count(*) n FROM '{TEST_DIR}/exec_partial.lance' GROUP BY id) c USING (id);
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
+
+query II
+SELECT count(*), sum(c.n) FROM (SELECT * FROM '{TEST_DIR}/exec_partial.lance' LIMIT 5) p
+JOIN (SELECT id, count(*) n FROM '{TEST_DIR}/exec_partial.lance' GROUP BY id) c USING (id);
+----
+5	5
+
+# The same for AVG over DOUBLE, which an earlier pass pushes before DuckDB's
+# join filter pushdown runs: under a join, that pass leaves it to the later one.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT p.id, c.a FROM (SELECT * FROM '{TEST_DIR}/exec_partial.lance' LIMIT 5) p
+JOIN (SELECT id, avg(v) a FROM '{TEST_DIR}/exec_partial.lance' GROUP BY id) c USING (id);
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
+
+# Exact integer and DECIMAL SUM and AVG per group when a group's rows arrive in
+# many parts: 4 partitions, and early emission under a small
+# operator_memory_limit. Groups divisible by 97 have only NULL in big, groups
+# divisible by 89 only NULL in dec, and big's sums exceed BIGINT (HUGEINT).
+statement ok
+COPY (
+  SELECT (i % 5000)::BIGINT AS k,
+         CASE WHEN i % 5000 % 97 = 0 THEN NULL ELSE 3000000000000000000 + i END::BIGINT AS big,
+         CASE WHEN i % 5000 % 89 = 0 THEN NULL ELSE ((i % 100000) / 100)::DECIMAL(10, 2) END AS dec,
+         (i % 7)::INTEGER AS small
+  FROM range(400000) r(i)
+) TO '{TEST_DIR}/exec_exact.lance' (FORMAT lance, max_rows_per_file 4000);
+
+statement ok
+CREATE TABLE exact_native AS SELECT * FROM '{TEST_DIR}/exec_exact.lance';
+
+statement ok
+SET operator_memory_limit = '256KB';
+
+# More partial rows than groups: each group arrives in several parts.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT k, sum(big), sum(dec), avg(big), avg(dec), sum(small), avg(small), count(big)
+FROM '{TEST_DIR}/exec_exact.lance' GROUP BY k;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*"Lance Rows Out": "[1-9][0-9]{4,}"[\s\S]*
+
+statement ok
+CREATE TABLE exact_pushed AS
+SELECT k, sum(big) sb, sum(dec) sd, avg(big) ab, avg(dec) ad, sum(small) ss, avg(small) asm, count(big) cb
+FROM '{TEST_DIR}/exec_exact.lance' GROUP BY k;
+
+statement ok
+RESET operator_memory_limit;
+
+statement ok
+CREATE TABLE exact_expected AS
+SELECT k, sum(big) sb, sum(dec) sd, avg(big) ab, avg(dec) ad, sum(small) ss, avg(small) asm, count(big) cb
+FROM exact_native GROUP BY k;
+
+query I
+SELECT count(*) FROM ((FROM exact_pushed EXCEPT ALL FROM exact_expected) UNION ALL (FROM exact_expected EXCEPT ALL FROM exact_pushed));
+----
+0
+
+query IIIIII
+SELECT count(*), count(*) FILTER (WHERE sb IS NULL AND ab IS NULL AND cb = 0),
+       count(*) FILTER (WHERE sd IS NULL AND ad IS NULL), max(sb) > 9223372036854775807::HUGEINT,
+       typeof(max(sb)), typeof(max(sd))
+FROM exact_pushed;
+----
+5000	52	57	true	HUGEINT	DECIMAL(38,2)
+
+statement ok
+DROP TABLE exact_native;
+
+statement ok
+DROP TABLE exact_pushed;
+
+statement ok
+DROP TABLE exact_expected;
+
+# Ungrouped aggregates combine the partitions' parts the same way.
+query IIIIIIII
+SELECT count(*), count(x), sum(x), sum(v), sum(d), min(day), max(x), avg(x)
+FROM '{TEST_DIR}/exec_partial.lance';
+----
+200000	180000	90000000	2443000.0	979720.00	2024-01-01	999	500.0
+
+# No rows: COUNT is 0, the other aggregates NULL.
+query IIIIIII
+SELECT count(*), count(x), sum(x), sum(v), min(x), avg(x), avg(v)
+FROM '{TEST_DIR}/exec_partial.lance' WHERE id < 0;
+----
+0	0	NULL	NULL	NULL	NULL	NULL
+
+query IIII
+SELECT g, count(*), sum(x), avg(v)
+FROM '{TEST_DIR}/exec_partial.lance' WHERE id < 0 GROUP BY g;
+----
+
+statement ok
+DROP TABLE native;
+
+statement ok
+DROP TABLE pushed;
+
+statement ok
+DROP TABLE expected;
+
+# 200,000 groups under a limit they exceed: Lance emits groups early and
+# DuckDB's aggregate spills them, with the same result.
+statement ok
+SET temp_directory = '{TEST_DIR}/exec_partial_tmp';
+
+statement ok
+SET memory_limit = '24MB';
+
+query IIII
+SELECT count(*), sum(n), sum(sx), sum(sv)
+FROM (SELECT id, count(*) AS n, sum(x) AS sx, sum(v) AS sv FROM '{TEST_DIR}/exec_partial.lance' GROUP BY id);
+----
+200000	200000	90000000	2443000.0
+
+# The AVG finalize is registered for plan serialization only.
+statement error
+SELECT __lance_avg_finalize(10::DECIMAL(38, 0), 4);
+----
+internal to Lance aggregate pushdown
+
+# A consumer that cannot release memory when refused (an ungrouped MIN holding
+# one large value) keeps the operator limit rather than the partial share.
+statement ok
+SET memory_limit = '1GB';
+
+statement ok
+COPY (SELECT repeat('x', 6000000) AS w FROM range(2)) TO '{TEST_DIR}/exec_wide_min.lance' (FORMAT lance);
+
+statement ok
+SET memory_limit = '64MB';
+
+query I
+SELECT length(min(w)) FROM '{TEST_DIR}/exec_wide_min.lance';
+----
+6000000
+
+# A single group whose state exceeds the partial share: each batch's 6 MB MIN
+# state is refused, and Lance hands the one group to DuckDB before the next
+# batch. 8 fragments of one row on one thread: one partial row per batch.
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '1GB';
+
+statement ok
+COPY (SELECT 1::BIGINT AS k, repeat(chr(98 + i::INTEGER), 6000000) AS w FROM range(8) r(i))
+TO '{TEST_DIR}/exec_wide_group.lance' (FORMAT lance, max_rows_per_file 1);
+
+statement ok
+SET memory_limit = '64MB';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT k, length(min(w)) FROM '{TEST_DIR}/exec_wide_group.lance' GROUP BY k;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*"Lance Rows Out": "8"[\s\S]*
+
+query III
+SELECT k, length(min(w)), left(min(w), 1) FROM '{TEST_DIR}/exec_wide_group.lance' GROUP BY k;
+----
+1	6000000	b
+
+# DuckDB's own aggregate at the same budget.
+statement ok
+SET disabled_optimizers = 'extension';
+
+query III
+SELECT k, length(min(w)), left(min(w), 1) FROM '{TEST_DIR}/exec_wide_group.lance' GROUP BY k;
+----
+1	6000000	b
+
+statement ok
+RESET disabled_optimizers;

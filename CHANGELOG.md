@@ -18,6 +18,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- Pushed aggregates (`GROUP BY` over a Lance dataset) no longer fail with an out-of-memory error when their groups exceed `memory_limit`. Lance now returns partial aggregates per scan partition, handing groups over early under memory pressure, and DuckDB's aggregate combines them and spills to `temp_directory` like any aggregate. Lance's part also runs one partition per DuckDB thread instead of one per CPU core. `ORDER BY` over a pushed aggregate now runs in DuckDB, which can spill and use top-N for `ORDER BY ... LIMIT`. An aggregate whose input a join filters at runtime stays in DuckDB, so that the join's filter applies. Lance's grouped partial state is limited to 1/16 of `memory_limit`, leaving room for DuckDB's aggregate.
+
 - List child fields written by `COPY`, `INSERT`, `CREATE TABLE`, CTAS and `ALTER TABLE` are now named `item` (Arrow's convention) instead of DuckDB's `l`. Lance persists the name, and DataFusion's array-function coercion casts any column that disagrees, which hid list columns from Lance's scalar-index planner. Appends to datasets written before this change keep their existing field names.
 
 ### Changed

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/function/function_set.hpp"
 
 #include <cstdint>
 #include <string>
@@ -10,31 +11,39 @@ namespace duckdb {
 class ClientContext;
 class LogicalAggregate;
 class LogicalGet;
-class LogicalOrder;
-class LogicalProjection;
 struct LanceScanBindData;
 
-// An aggregate whose result the exec plan cannot compute with DuckDB's type
-// and rounding. Lance returns exact intermediate columns instead, and DuckDB
-// finishes them (BuildLanceExecFinish).
-struct LanceExecIRFinish {
+// One aggregate of a pushed LogicalAggregate. The exec plan computes it over
+// parts of the input: per group, one row for each part (a DataFusion
+// partition, or the groups emitted early under memory pressure). DuckDB
+// combines the rows of a group with its own aggregate, which holds the groups
+// within memory_limit and spills them to the temp directory, and finishes the
+// result (BuildLanceExecCombine, BuildLanceExecFinish).
+struct LanceExecIRAggregate {
   enum class Kind : uint8_t {
+    // SUM over DOUBLE or DECIMAL(p <= 18), MIN, MAX: one column of the result
+    // type, combined with the same function.
+    SUM,
+    MIN,
+    MAX,
+    // COUNT, COUNT(*): one BIGINT column, combined with SUM.
+    COUNT,
     // SUM over SMALLINT, INTEGER or BIGINT. Lance sums in DECIMAL(38, 0)
-    // (DataFusion's integer SUM wraps on overflow), one column.
+    // (DataFusion's integer SUM wraps on overflow), one column, and DuckDB
+    // returns the combined sum as a HUGEINT.
     INTEGER_SUM,
-    // AVG over SMALLINT, INTEGER, BIGINT or DECIMAL(p <= 18) that DuckDB keeps
-    // as AVG. DataFusion's avg rounds a DECIMAL(p, s) mean to s + 4 digits
-    // and sums integers in Float64, so Lance returns the exact sum and the
-    // count, two columns, and DuckDB divides them as AVG's finalize does.
+    // AVG: two columns, the sum and the count. Over SMALLINT, INTEGER, BIGINT
+    // or DECIMAL(p <= 18) the sum is exact, in DECIMAL(38, s): DataFusion's avg
+    // rounds a DECIMAL(p, s) mean to s + 4 digits and sums integers in Float64.
+    // DuckDB divides the combined sum and count as its AVG's finalize does.
     AVG,
   };
   Kind kind;
-  // Index into LogicalAggregate::expressions.
-  idx_t aggregate_index;
-  // The type of the aggregate's argument.
+  // The type of the aggregate's argument; INVALID for COUNT(*).
   LogicalType input_type;
-  // DECIMAL(38, s): the type of the sum column the exec plan returns.
-  LogicalType sum_type;
+  // The exec plan's columns for this aggregate: one, or the sum and the count
+  // of an AVG.
+  vector<LogicalType> partial_types;
 };
 
 // ExecIR is an internal, versioned binary message used by the optimizer
@@ -42,32 +51,39 @@ struct LanceExecIRFinish {
 //
 // Magic: "LEX1"
 //
-// Version 3 scope:
+// Version 5 scope:
 // - scan_projection (by physical column name)
 // - filter_ir bytes (reuses existing FilterIR message)
 // - group keys: ColumnRef only, no FLOAT/DOUBLE keys
 // - aggregates: sum/min/max/avg/count/count(*) (no DISTINCT, FILTER, ORDER
 // BY-in-agg, no SUM/AVG over DECIMAL(p > 18), whose sum can overflow, and
 // integer SUM/AVG only over plain columns, since DataFusion's integer
-// arithmetic wraps). `out_finishes` lists the aggregates encoded as exact
-// intermediates; an AVG takes two output columns.
-// - ORDER BY on output columns (group keys / aggregates other than AVGs in
-// `out_finishes`)
+// arithmetic wraps). The plan returns partial aggregates (see
+// LanceExecIRAggregate); an AVG is encoded as a SUM and a COUNT.
 // - expressions: ColumnRef, Constant, Binary(+,-,*,/), Cast(type_hint, expr)
 //
+// `out_aggregates` describes the aggregates of `aggregate`, in order.
 bool TryEncodeLanceExecIRv1(
     const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
     const string &filter_ir_msg, const vector<idx_t> &extra_scan_col_ids,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
-    const LogicalAggregate &aggregate, const LogicalOrder *order,
-    const LogicalProjection *post_projection, string &out_exec_ir,
-    vector<LanceExecIRFinish> &out_finishes);
+    const LogicalAggregate &aggregate, string &out_exec_ir,
+    vector<LanceExecIRAggregate> &out_aggregates);
 
-// The aggregate result DuckDB computes from the exec plan's columns: `sum`
-// (`finish.sum_type`) and, for an AVG, `count` (BIGINT).
-unique_ptr<Expression> BuildLanceExecFinish(ClientContext &context,
-                                            const LanceExecIRFinish &finish,
-                                            unique_ptr<Expression> sum,
-                                            unique_ptr<Expression> count);
+// The DuckDB aggregates that combine the partial columns of `aggregate`, one
+// per column. `partials` refers to those columns.
+vector<unique_ptr<Expression>>
+BuildLanceExecCombine(ClientContext &context,
+                      const LanceExecIRAggregate &aggregate,
+                      vector<unique_ptr<Expression>> partials);
+
+// The internal functions that finish pushed aggregates, registered so that
+// plans holding them can be deserialized.
+ScalarFunctionSet GetLanceExecFunctions();
+
+// The aggregate's result, of `result_type`, from its combined columns.
+unique_ptr<Expression> BuildLanceExecFinish(
+    ClientContext &context, const LanceExecIRAggregate &aggregate,
+    vector<unique_ptr<Expression>> combined, const LogicalType &result_type);
 
 } // namespace duckdb
