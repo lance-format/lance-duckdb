@@ -526,6 +526,7 @@ fn merge_finish_uncommitted_inner(
             new_fragments,
             fields_modified,
             compacted_sstables: Vec::new(),
+            mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap: Vec::new(),
             update_mode: Some(UpdateMode::RewriteColumns),
             inserted_rows_filter: None,

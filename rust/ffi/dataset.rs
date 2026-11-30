@@ -1439,6 +1439,7 @@ mod tests {
             version,
             timestamp: chrono::DateTime::from_timestamp(seconds, nanos).unwrap(),
             metadata: Default::default(),
+            manifest_size: None,
         };
         let versions = vec![version(1, 0, 0), version(2, 1, 999), version(3, 2, 0)];
 
