@@ -14,6 +14,8 @@ test-env LANCE_S3_DATASET_PREFIX test_data.lance
 
 test-env LANCE_S3_SEARCH_DATASET_PREFIX search_test_data.lance
 
+test-env LANCE_S3_MULTIVECTOR_DATASET_PREFIX search_multivector_test_data.lance
+
 test-env LANCE_S3_ACCESS_KEY_ID minioadmin
 
 test-env LANCE_S3_SECRET_ACCESS_KEY minioadmin
@@ -49,6 +51,24 @@ SELECT id FROM lance_vector_search(
   [0, 0, 0, 0]::FLOAT[4], version = 1, k = 1);
 ----
 1
+
+statement ok
+COPY (
+  SELECT id, tokens::FLOAT[2][] AS emb
+  FROM (VALUES (12, [[1, 0], [0, 1]]), (23, [[1, 0], [1, 0]]),
+               (34, [[-1, 0], [0, -1]])) docs(id, tokens)
+) TO 's3://{LANCE_S3_BUCKET}/{LANCE_S3_MULTIVECTOR_DATASET_PREFIX}' (FORMAT lance, mode 'overwrite');
+
+query IR
+SELECT id, _distance
+FROM lance_vector_search(
+  's3://{LANCE_S3_BUCKET}/{LANCE_S3_MULTIVECTOR_DATASET_PREFIX}', 'emb',
+  [[1, 0], [0, 1]]::FLOAT[][], k = 3, use_index = false)
+ORDER BY _distance;
+----
+12	0.0
+23	2.0
+34	4.0
 
 query I
 SELECT count(*) FROM lance_fts(
