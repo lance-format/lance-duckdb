@@ -703,6 +703,7 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
   }
   idx_t i = 1;
   idx_t start = i;
+  idx_t bracket_depth = 0;
   bool in_str = false;
   for (; i < s.size(); i++) {
     auto c = s[i];
@@ -721,7 +722,18 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
     if (in_str) {
       continue;
     }
-    if (c == ',') {
+    if (c == '[') {
+      bracket_depth++;
+      continue;
+    }
+    if (c == ']') {
+      if (bracket_depth == 0) {
+        return false;
+      }
+      bracket_depth--;
+      continue;
+    }
+    if (c == ',' && bracket_depth == 0) {
       auto part = TrimCopy(s.substr(start, i - start));
       if (!part.empty()) {
         out_items.push_back(part);
@@ -729,7 +741,7 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
       start = i + 1;
       continue;
     }
-    if (c == ')') {
+    if (c == ')' && bracket_depth == 0) {
       auto part = TrimCopy(s.substr(start, i - start));
       if (!part.empty()) {
         out_items.push_back(part);
@@ -764,6 +776,38 @@ static bool IsNumberLiteral(const string &s) {
     return false;
   }
   return saw_digit;
+}
+
+static bool TryBuildJsonNumberArray(const string &value, string &out_json) {
+  out_json.clear();
+  if (value.size() < 2 || value.front() != '[' || value.back() != ']') {
+    return false;
+  }
+  auto body = value.substr(1, value.size() - 2);
+  if (TrimCopy(body).empty()) {
+    out_json = "[]";
+    return true;
+  }
+
+  string json = "[";
+  idx_t start = 0;
+  for (idx_t i = 0; i <= body.size(); i++) {
+    if (i != body.size() && body[i] != ',') {
+      continue;
+    }
+    auto item = TrimCopy(body.substr(start, i - start));
+    if (!IsNumberLiteral(item)) {
+      return false;
+    }
+    if (start != 0) {
+      json += ",";
+    }
+    json += item;
+    start = i + 1;
+  }
+  json += "]";
+  out_json = json;
+  return true;
 }
 
 static string EscapeJsonString(const string &s) {
@@ -859,8 +903,20 @@ static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
       continue;
     }
 
+    if (!val.empty() && val.front() == '[') {
+      string array_json;
+      if (!TryBuildJsonNumberArray(val, array_json)) {
+        out_error = "WITH array values must be numeric lists such as [0, 1]";
+        return false;
+      }
+      json += array_json;
+      continue;
+    }
+
     auto v_lower = StringUtil::Lower(val);
-    if (v_lower == "true" || v_lower == "false") {
+    if (v_lower == "null") {
+      json += "null";
+    } else if (v_lower == "true" || v_lower == "false") {
       json += v_lower;
     } else if (IsNumberLiteral(val)) {
       json += val;
