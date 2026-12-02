@@ -21,6 +21,7 @@
 #include "duckdb/planner/filter/in_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
@@ -652,30 +653,46 @@ static bool LancePushdownExpression(ClientContext &, const LogicalGet &,
          cmp.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
 }
 
-static optional_idx BindSearchVersion(const TableFunctionBindInput &input) {
+static unique_ptr<BoundAtClause>
+BindSearchVersion(const TableFunctionBindInput &input) {
   auto it = input.named_parameters.find("version");
   if (it == input.named_parameters.end()) {
-    return optional_idx();
+    return nullptr;
   }
   const auto &value = it->second;
+  if (value.type().id() == LogicalTypeId::VARCHAR) {
+    auto at = make_uniq<BoundAtClause>(Identifier("VERSION"), value);
+    if (LanceTableEntry::NamedAtReference(*at)) {
+      return at;
+    }
+  }
   if (!value.IsNull() && !value.type().IsNumeric() &&
       value.type().id() != LogicalTypeId::BIGNUM) {
-    throw BinderException("Search version requires a positive integer");
+    throw BinderException(
+        "Search version requires a positive integer, tag:<name>, "
+        "branch:<name> or branch:<name>:<version>");
   }
-  return LanceParseNumericVersion(value, "Search version");
+  auto version = LanceParseNumericVersion(value, "Search version");
+  return make_uniq<BoundAtClause>(Identifier("VERSION"),
+                                  Value::UBIGINT(version));
 }
 
 static shared_ptr<LanceDatasetCacheEntry>
 OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
-                  optional_idx version, string &display_uri, bool &cache_hit) {
-  if (!version.IsValid() || target.table) {
+                  optional_ptr<BoundAtClause> at, string &display_uri,
+                  bool &cache_hit) {
+  if (!at || target.table) {
     return target.GetOrOpenCached(context, display_uri, &cache_hit);
   }
   display_uri = target.path;
+  if (auto reference = LanceTableEntry::NamedAtReference(*at)) {
+    return LanceGetNamedSnapshotForPath(context, target.path, *reference);
+  }
+  auto version = at->GetValue().GetValue<uint64_t>();
   auto *dataset = LanceOpenDatasetAtVersion(context, target.path, version);
   if (!dataset) {
     throw IOException("Failed to open version %llu of Lance dataset %s%s",
-                      version.GetIndex(), target.path,
+                      static_cast<unsigned long long>(version), target.path,
                       LanceFormatErrorSuffix());
   }
   return make_shared_ptr<LanceDatasetCacheEntry>(dataset, target.path);
@@ -786,21 +803,21 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
   auto version = BindSearchVersion(input);
   auto target = ResolveLanceDataset(context, input.inputs[0],
                                     LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_vector_search", version);
+                                    "lance_vector_search", version.get());
   auto table = target.table;
   if (table && result->query.token_width) {
     throw InvalidInputException("lance_vector_search multi-vector queries "
                                 "require a dataset path or URI");
   }
   if (table && table->IsNamespaceBacked()) {
-    if (result->query.is_uint8 && !version.IsValid()) {
+    if (result->query.is_uint8 && !version) {
       throw InvalidInputException(
           "lance_vector_search UINT8 query vectors require a dataset path, "
           "URI or directory-attached table with an explicit version");
     }
     result->vector_column = RequireNamespaceSearchColumn(
         *table, result->vector_column, "lance_vector_search", "vector_column");
-    if (!version.IsValid() && !table->HasBlobColumns()) {
+    if (!version && !table->HasBlobColumns()) {
       result->namespace_backed = true;
       result->namespace_config = table->NamespaceConfig();
       result->target = target.Reference();
@@ -820,8 +837,9 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
         "namespace-backed tables");
   }
 
-  result->dataset_entry = OpenSearchDataset(
-      context, target, version, result->file_path, result->dataset_cache_hit);
+  result->dataset_entry =
+      OpenSearchDataset(context, target, version.get(), result->file_path,
+                        result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
 
@@ -1604,14 +1622,14 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
   auto version = BindSearchVersion(input);
   auto target = ResolveLanceDataset(context, input.inputs[0],
                                     LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_fts", version);
+                                    "lance_fts", version.get());
   auto table = target.table;
   if (table && table->IsNamespaceBacked()) {
     if (!structured_query) {
       result->text_column = RequireNamespaceSearchColumn(
           *table, result->text_column, "lance_fts", "text_column");
     }
-    if (!version.IsValid() && !table->HasBlobColumns()) {
+    if (!version && !table->HasBlobColumns()) {
       result->namespace_backed = true;
       result->namespace_config = table->NamespaceConfig();
       result->target = target.Reference();
@@ -1630,8 +1648,9 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
         "tables");
   }
 
-  result->dataset_entry = OpenSearchDataset(
-      context, target, version, result->file_path, result->dataset_cache_hit);
+  result->dataset_entry =
+      OpenSearchDataset(context, target, version.get(), result->file_path,
+                        result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
 
@@ -1708,15 +1727,16 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
   auto version = BindSearchVersion(input);
   auto target = ResolveLanceDataset(context, input.inputs[0],
                                     LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_hybrid_search", version);
-  if (!version.IsValid() && target.table && target.table->IsNamespaceBacked() &&
+                                    "lance_hybrid_search", version.get());
+  if (!version && target.table && target.table->IsNamespaceBacked() &&
       result->vector_query.is_uint8) {
     throw InvalidInputException(
         "lance_hybrid_search UINT8 query vectors require a dataset path, "
         "URI or directory-attached table with an explicit version");
   }
-  result->dataset_entry = OpenSearchDataset(
-      context, target, version, result->file_path, result->dataset_cache_hit);
+  result->dataset_entry =
+      OpenSearchDataset(context, target, version.get(), result->file_path,
+                        result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   result->structured_query = structured_query;

@@ -30,6 +30,10 @@ LanceBuildResolvedPathDatasetCacheKey(const string &open_path,
                                       const vector<string> &option_keys,
                                       const vector<string> &option_values);
 
+string LanceBuildSnapshotDatasetCacheKey(const string &locator,
+                                         const vector<string> &option_keys,
+                                         const vector<string> &option_values);
+
 string LanceBuildPathDatasetCacheKey(ClientContext &context,
                                      const string &path);
 
@@ -50,6 +54,10 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryInNamespace(
 shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryForTable(
     ClientContext &context, const LanceTableEntry &table,
     string &out_display_uri, bool *out_cache_hit = nullptr);
+
+shared_ptr<LanceDatasetCacheEntry>
+LanceGetNamedSnapshotForPath(ClientContext &context, const string &path,
+                             const string &reference);
 
 shared_ptr<LanceDatasetCacheEntry>
 LanceGetNamedSnapshotForTable(ClientContext &context,

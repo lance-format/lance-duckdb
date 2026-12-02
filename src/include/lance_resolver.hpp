@@ -4,6 +4,7 @@
 
 namespace duckdb {
 
+class BoundAtClause;
 class LanceTableEntry;
 class LanceDatasetCacheEntry;
 struct LanceResolvedDataset;
@@ -37,10 +38,9 @@ struct LanceResolvedDataset {
                                                      bool *cache_hit) const;
 };
 
-LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
-                                         const Value &input,
-                                         LanceResolvePolicy policy,
-                                         const string &function_name,
-                                         optional_idx search_version = {});
+LanceResolvedDataset
+ResolveLanceDataset(ClientContext &context, const Value &input,
+                    LanceResolvePolicy policy, const string &function_name,
+                    optional_ptr<BoundAtClause> search_version = nullptr);
 
 } // namespace duckdb

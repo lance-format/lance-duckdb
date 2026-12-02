@@ -4,6 +4,7 @@
 #include "lance_ffi.hpp"
 #include "lance_session_state.hpp"
 #include "lance_source_resolver.hpp"
+#include "lance_storage.hpp"
 #include "lance_table_entry.hpp"
 
 #include "duckdb/common/types/hash.hpp"
@@ -257,6 +258,26 @@ LanceBuildResolvedPathDatasetCacheKey(const string &open_path,
     AppendCacheKeyPart(key, option_values[i]);
   }
   return key;
+}
+
+string LanceBuildSnapshotDatasetCacheKey(const string &locator,
+                                         const vector<string> &option_keys,
+                                         const vector<string> &option_values) {
+  vector<const char *> key_ptrs, value_ptrs;
+  BuildStorageOptionPointerArrays(option_keys, option_values, key_ptrs,
+                                  value_ptrs);
+  // An ordinary scan may retain the caller's s3a:// or s3n:// display URI.
+  auto open_path = LanceNormalizeS3Scheme(locator);
+  std::unique_ptr<const char, decltype(&lance_free_string)> identity(
+      lance_snapshot_identity(open_path.c_str(), key_ptrs.data(),
+                              value_ptrs.data(), key_ptrs.size()),
+      lance_free_string);
+  if (!identity) {
+    throw IOException("Failed to identify Lance dataset%s",
+                      LanceFormatErrorSuffix());
+  }
+  return LanceBuildResolvedPathDatasetCacheKey(identity.get(), option_keys,
+                                               option_values);
 }
 
 string LanceBuildPathDatasetCacheKey(ClientContext &context,
@@ -515,17 +536,10 @@ static shared_ptr<LanceDatasetCacheEntry> GetOrOpenDatasetCacheEntry(
   return result;
 }
 
-shared_ptr<LanceDatasetCacheEntry>
-LanceGetOrOpenDatasetEntry(ClientContext &context, const string &path,
-                           bool *out_cache_hit) {
-  string open_path;
-  vector<string> option_keys;
-  vector<string> option_values;
-  ResolveLanceStorageOptions(context, path, open_path, option_keys,
-                             option_values);
-  auto cache_key = LanceBuildResolvedPathDatasetCacheKey(open_path, option_keys,
-                                                         option_values);
-
+static shared_ptr<LanceDatasetCacheEntry> GetOrOpenPathDataset(
+    ClientContext &context, const string &open_path, const string &display_uri,
+    const vector<string> &option_keys, const vector<string> &option_values,
+    const string &cache_key, bool *out_cache_hit) {
   return GetOrOpenDatasetCacheEntry(
       context, cache_key,
       [&]() {
@@ -538,9 +552,22 @@ LanceGetOrOpenDatasetEntry(ClientContext &context, const string &path,
         if (!dataset) {
           return shared_ptr<LanceDatasetCacheEntry>();
         }
-        return make_shared_ptr<LanceDatasetCacheEntry>(dataset, path);
+        return make_shared_ptr<LanceDatasetCacheEntry>(dataset, display_uri);
       },
       out_cache_hit);
+}
+
+shared_ptr<LanceDatasetCacheEntry>
+LanceGetOrOpenDatasetEntry(ClientContext &context, const string &path,
+                           bool *out_cache_hit) {
+  string open_path;
+  vector<string> option_keys, option_values;
+  ResolveLanceStorageOptions(context, path, open_path, option_keys,
+                             option_values);
+  auto key = LanceBuildResolvedPathDatasetCacheKey(open_path, option_keys,
+                                                   option_values);
+  return GetOrOpenPathDataset(context, open_path, path, option_keys,
+                              option_values, key, out_cache_hit);
 }
 
 shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryInNamespace(
@@ -715,27 +742,63 @@ static void *CheckoutNamedSnapshot(void *source, const string &reference,
   return snapshot;
 }
 
+template <class OpenSource>
+static shared_ptr<LanceDatasetCacheEntry>
+GetNamedSnapshot(ClientContext &context, string key, const string &reference,
+                 OpenSource open_source) {
+  AppendCacheKeyPart(key, reference);
+  auto state = GetOrCreateLanceDatasetCacheState(context);
+  if (auto pinned =
+          state->GetSnapshot(context.transaction.GetActiveQuery(), key)) {
+    return pinned;
+  }
+  auto source = open_source();
+  auto *snapshot =
+      CheckoutNamedSnapshot(source->Handle(), reference, source->DisplayUri());
+  auto pinned =
+      make_shared_ptr<LanceDatasetCacheEntry>(snapshot, source->DisplayUri());
+  state->PinSnapshot(key, pinned);
+  return pinned;
+}
+
+shared_ptr<LanceDatasetCacheEntry>
+LanceGetNamedSnapshotForPath(ClientContext &context, const string &path,
+                             const string &reference) {
+  string open_path;
+  vector<string> keys, values;
+  ResolveLanceStorageOptions(context, path, open_path, keys, values);
+  // Keep credentials from the requested URI when resolving a local alias.
+  open_path = LanceStatementSnapshotPath(context, open_path);
+  auto snapshot_key =
+      LanceBuildSnapshotDatasetCacheKey(open_path, keys, values);
+  return GetNamedSnapshot(context, snapshot_key, reference, [&] {
+    auto source_key =
+        LanceBuildResolvedPathDatasetCacheKey(open_path, keys, values);
+    auto source = GetOrOpenPathDataset(context, open_path, open_path, keys,
+                                       values, source_key, nullptr);
+    if (!source) {
+      throw IOException("Failed to open Lance dataset: " + path +
+                        LanceFormatErrorSuffix());
+    }
+    return source;
+  });
+}
+
 shared_ptr<LanceDatasetCacheEntry>
 LanceGetNamedSnapshotForTable(ClientContext &context,
                               const LanceTableEntry &table,
                               const string &reference) {
-  auto key = LanceBuildDatasetCacheKeyForTable(context, table);
-  AppendCacheKeyPart(key, reference);
-  auto state = GetOrCreateLanceDatasetCacheState(context);
-  auto pinned = state->GetSnapshot(context.transaction.GetActiveQuery(), key);
-  if (pinned) {
-    return pinned;
-  }
-  string uri;
-  auto source = LanceGetOrOpenDatasetEntryForTable(context, table, uri);
-  if (!source) {
-    throw IOException("Failed to open Lance dataset: " + uri +
-                      LanceFormatErrorSuffix());
-  }
-  auto *snapshot = CheckoutNamedSnapshot(source->Handle(), reference, uri);
-  pinned = make_shared_ptr<LanceDatasetCacheEntry>(snapshot, uri);
-  state->PinSnapshot(key, pinned);
-  return pinned;
+  return GetNamedSnapshot(
+      context, LanceBuildDatasetCacheKeyForTable(context, table), reference,
+      [&] {
+        string uri;
+        auto source = LanceGetOrOpenDatasetEntryForTable(context, table, uri);
+        if (!source) {
+          throw IOException("Failed to open Lance dataset: " + uri +
+                            LanceFormatErrorSuffix());
+        }
+        return source;
+      });
 }
 
 shared_ptr<LanceDatasetCacheEntry> LanceGetDirectorySnapshot(
@@ -793,10 +856,11 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetDirectorySnapshot(
     if (pinned) {
       return pinned;
     }
-    auto *dataset = CheckoutNamedSnapshot(source->Handle(), *reference,
-                                          source->DisplayUri());
-    pinned =
-        make_shared_ptr<LanceDatasetCacheEntry>(dataset, source->DisplayUri());
+    auto snapshot_key = LanceBuildSnapshotDatasetCacheKey(
+        LanceStatementSnapshotPath(context, source->DisplayUri()),
+        table.option_keys, table.option_values);
+    pinned = GetNamedSnapshot(context, snapshot_key, *reference,
+                              [&] { return source; });
   } else {
     pinned = open();
     if (!pinned) {

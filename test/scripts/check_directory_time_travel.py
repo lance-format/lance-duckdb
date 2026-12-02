@@ -3,6 +3,7 @@
 import argparse
 import ctypes as c
 import os
+import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -92,6 +93,25 @@ def main():
     with binding_connections(parser.parse_args().library) as (sql, writer, register_change):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            # The native fixture has independent main and dev histories ending at version 3.
+            # Overwrite each copy's next snapshot with searchable columns and distinct rows.
+            branched = root / "search_fixture.lance"
+            shutil.copytree(Path(__file__).resolve().parents[1] / "data" / "branch_tag_fixture.lance", branched)
+            for target, marker in ((branched, 11), (branched / "tree" / "dev", 91)):
+                locator = str(target).replace("'", "''")
+                sql(
+                    f"COPY (SELECT {marker} AS id, [0,0]::FLOAT[2] AS vec) TO '{locator}' (FORMAT lance, mode 'overwrite')"
+                )
+            escaped_root = str(root).replace("'", "''")
+            sql(f"ATTACH '{escaped_root}' AS history (TYPE lance)")
+            for branch, marker in (("main", 11), ("dev", 91)):
+                ref = f"branch:{branch}:4"
+                assert sql(f"SELECT id FROM history.search_fixture AT (VERSION => '{ref}')", 1) == [marker]
+                for locator in (f"{escaped_root}/search_fixture.lance", "history.main.search_fixture"):
+                    assert sql(
+                        f"SELECT id FROM lance_vector_search('{locator}', 'vec', [0,0], k=1, version='{ref}')", 1
+                    ) == [marker]
+
             original_cwd = Path.cwd()
             current, staged = root / "current", root / "next"
             for name, marker in [("first", 11), ("second", 91)]:
@@ -144,6 +164,74 @@ def main():
             )
             assert counts == [1, 1], counts
             assert sql("SELECT count(*) FROM b.t AT (VERSION => 'tag:release')", 1) == [2]
+
+            # Move a tag between a direct path search and an attached scan, in both bind orders.
+            sql("INSERT INTO physical.vectors VALUES (92, [1,0]::FLOAT[2])", client=writer)
+            sql("ALTER TABLE physical.vectors CREATE TAG 'release' AT VERSION 1", client=writer)
+
+            def set_vector_tag(version):
+                sql("ALTER TABLE physical.vectors DROP TAG 'release'", client=writer)
+                sql(f"ALTER TABLE physical.vectors CREATE TAG 'release' AT VERSION {version}", client=writer)
+
+            register_change("advance_tag", lambda: set_vector_tag(2))
+            register_change("rewind_tag", lambda: set_vector_tag(1))
+            search = f"lance_vector_search('{escaped}/current/vectors.lance', 'vec', [0,0]::FLOAT[2], k=2, version="
+            counts = sql(
+                f"SELECT (SELECT count(*) FROM {search}'tag:release')), "
+                "(SELECT count(*) FROM physical.vectors AT (VERSION => CASE WHEN advance_tag()=1 THEN 'tag:release' END))",
+                2,
+            )
+            assert counts == [1, 1], counts
+            counts = sql(
+                "SELECT (SELECT count(*) FROM b.vectors AT (VERSION => 'tag:release')), "
+                f"(SELECT count(*) FROM {search}CASE WHEN rewind_tag()=1 THEN 'tag:release' END))",
+                2,
+            )
+            assert counts == [2, 2], counts
+            assert sql(f"SELECT count(*) FROM {search}'tag:release')", 1) == [1]
+
+            link = root / "vector-alias.lance"
+            next_link = root / "next-vector-alias.lance"
+            link.symlink_to(root / "first" / "vectors.lance", target_is_directory=True)
+            next_link.symlink_to(root / "second" / "vectors.lance", target_is_directory=True)
+            register_change("replace_vector_alias", lambda: os.replace(next_link, link))
+            search_alias = f"lance_vector_search('{escaped}/vector-alias.lance', 'vec', [0,0]::FLOAT[2], k=1, version="
+            ids = sql(
+                f"SELECT (SELECT id FROM {search_alias}'branch:main')), "
+                f"(SELECT id FROM {search_alias}CASE WHEN replace_vector_alias()=1 THEN 'branch:main' END))",
+                2,
+            )
+            assert ids == [11, 11], ids
+            assert sql(f"SELECT id FROM {search_alias}'branch:main')", 1) == [91]
+
+            # A cached source opened through a moving alias must retain its physical identity.
+            old_path = f"{escaped}/first/vectors.lance"
+            new_path = f"{escaped}/second/vectors.lance"
+            sql(f"ATTACH '{escaped}/first' AS original_vectors (TYPE lance)")
+            triple = sql(
+                f"SELECT (SELECT id FROM lance_vector_search('{old_path}', 'vec', [0,0]::FLOAT[2], k=1, version='branch:main')), "
+                "(SELECT min(id) FROM original_vectors.vectors AT (VERSION => 'branch:main')), "
+                f"(SELECT id FROM lance_vector_search('{new_path}', 'vec', [0,0]::FLOAT[2], k=1, version='branch:main'))",
+                3,
+            )
+            assert triple == [11, 11, 91], triple
+
+            direct = f"lance_vector_search('{escaped}/current/vectors.lance', 'vec', [0,0], k=1, version="
+            staged.symlink_to(root / "first", target_is_directory=True)
+            ids = sql(
+                "SELECT (SELECT min(id) FROM b.vectors AT (VERSION => 'branch:main')), "
+                f"(SELECT id FROM {direct}CASE WHEN switch_root()=1 THEN 'branch:main' END))",
+                2,
+            )
+            assert ids == [91, 91], ids
+            staged.symlink_to(root / "second", target_is_directory=True)
+            ids = sql(
+                f"SELECT (SELECT id FROM {direct}'branch:main')), "
+                "(SELECT min(id) FROM b.vectors AT (VERSION => CASE WHEN switch_root()=1 THEN 'branch:main' END))",
+                2,
+            )
+            assert ids == [11, 11], ids
+            assert sql(f"SELECT id FROM {direct}'branch:main')", 1) == [91]
 
             for next_read in (
                 "query_table(CASE WHEN append_row()=1 THEN 'physical.t' END)",
@@ -319,6 +407,21 @@ def main():
                 assert "Ambiguous" in str(exc), exc
             else:
                 raise AssertionError(f"{attachment} must reject ambiguous table names")
+
+        root = "shared-memory://search-alias/root"
+        sql(f"ATTACH '{root}' AS vectors (TYPE lance)")
+        sql("CREATE TABLE vectors.docs AS SELECT 11 AS id, [0,0]::FLOAT[2] AS vec", client=writer)
+        register_change("append_vector", lambda: sql("INSERT INTO vectors.docs VALUES (12,[1,0])", client=writer))
+        alias = "shared-memory://search-alias/other/../root/docs.lance"
+        counts = sql(
+            f"SELECT (SELECT count(*) FROM lance_vector_search('{root}/docs.lance','vec',[0,0],k=2,version='branch:main')), "
+            f"(SELECT count(*) FROM lance_vector_search('{alias}','vec',[0,0],k=2,version=CASE WHEN append_vector()=1 THEN 'branch:main' END))",
+            2,
+        )
+        assert counts == [1, 1], counts
+        assert sql(f"SELECT count(*) FROM lance_vector_search('{alias}','vec',[0,0],k=2,version='branch:main')", 1) == [
+            2
+        ]
 
         # Distinct resolved storage options keep separate bindings for the same root.
         root = "shared-memory://named-options/root"
