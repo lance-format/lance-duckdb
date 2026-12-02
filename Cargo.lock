@@ -4042,6 +4042,7 @@ dependencies = [
  "datafusion-sql",
  "filepath",
  "futures",
+ "humantime",
  "lance",
  "lance-arrow",
  "lance-core",

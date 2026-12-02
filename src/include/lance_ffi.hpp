@@ -234,8 +234,8 @@ int32_t lance_dataset_alter_columns_cast(void *dataset, const char *path,
 
 int32_t lance_dataset_update_table_metadata(void *dataset, const char *key,
                                             const char *value);
-int32_t lance_dataset_update_config(void *dataset, const char *key,
-                                    const char *value);
+int32_t lance_dataset_set_auto_cleanup(void *dataset, const char *options_json,
+                                       const char **out_metrics);
 int32_t lance_dataset_update_schema_metadata(void *dataset, const char *key,
                                              const char *value);
 int32_t lance_dataset_update_field_metadata(void *dataset,
