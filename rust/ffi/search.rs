@@ -17,7 +17,7 @@ use crate::runtime;
 use crate::scanner::LanceStream;
 
 use super::projection;
-use super::query_vector::{query_array, validate_query_vector};
+use super::query_vector::{validate_query_vector, LanceKnnQuery};
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
     apply_scanner_filter, cstr_to_str, nonzero_u64_to_i64, nonzero_u64_to_usize,
@@ -300,9 +300,7 @@ fn get_hybrid_schema_inner(dataset: *mut c_void) -> FfiResult<SchemaHandle> {
 pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     dataset: *mut c_void,
     vector_column: *const c_char,
-    query_values: *const c_void,
-    query_len: usize,
-    query_element_type: u8,
+    query: LanceKnnQuery,
     text_column: *const c_char,
     text_query: *const c_char,
     k: u64,
@@ -322,9 +320,7 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     match create_hybrid_stream_ir_inner(
         dataset,
         vector_column,
-        query_values,
-        query_len,
-        query_element_type,
+        query,
         text_column,
         text_query,
         k,
@@ -356,9 +352,7 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
 fn create_hybrid_stream_ir_inner(
     dataset: *mut c_void,
     vector_column: *const c_char,
-    query_values: *const c_void,
-    query_len: usize,
-    query_element_type: u8,
+    query: LanceKnnQuery,
     text_column: *const c_char,
     text_query: *const c_char,
     k: u64,
@@ -375,16 +369,10 @@ fn create_hybrid_stream_ir_inner(
     alpha: f32,
     oversample_factor: u32,
 ) -> FfiResult<StreamHandle> {
-    if query_len == 0 {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "query vector must be non-empty",
-        ));
-    }
+    let query = unsafe { query.into_array()? };
     let vector_column = unsafe { cstr_to_str(vector_column, "vector_column")? };
     let text_column = unsafe { optional_cstr_to_str(text_column, "text_column")? };
     let text_query = unsafe { cstr_to_str(text_query, "text_query")? };
-    let query = unsafe { query_array(query_values, query_len, query_element_type)? };
     let requested_columns = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
     let filter = unsafe {
         parse_optional_filter_ir(
