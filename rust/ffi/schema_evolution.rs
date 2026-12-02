@@ -9,7 +9,7 @@ use arrow::compute;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Duration, Utc};
-use lance::dataset::cleanup::CleanupPolicyBuilder;
+use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, RemovalStats};
 use lance::dataset::optimize::{compact_files, CompactionOptions};
 use lance::dataset::{BatchUDF, ColumnAlteration, NewColumnTransform};
 use lance::index::DatasetIndexExt;
@@ -111,18 +111,43 @@ struct CompactFilesOptionsInput {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct CleanupOldVersionsOptionsInput {
-    #[serde(deserialize_with = "deserialize_cleanup_age")]
+    #[serde(deserialize_with = "present")]
     older_than_seconds: Option<i64>,
     delete_unverified: bool,
     error_if_tagged_old_versions: bool,
     retain_n_versions: Option<u64>,
+    #[serde(deserialize_with = "present")]
+    versions: Option<Vec<u64>>,
+    #[serde(deserialize_with = "present")]
+    delete_rate_limit: Option<u64>,
+    #[serde(deserialize_with = "present")]
+    delete_concurrency: Option<usize>,
+    dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct CleanupOldVersionsMetricsOutput {
     bytes_removed: u64,
     old_versions: u64,
+    data_files_removed: u64,
+    transaction_files_removed: u64,
+    index_files_removed: u64,
+    deletion_files_removed: u64,
     failed_deletes: u64,
+}
+
+impl From<RemovalStats> for CleanupOldVersionsMetricsOutput {
+    fn from(stats: RemovalStats) -> Self {
+        Self {
+            bytes_removed: stats.bytes_removed,
+            old_versions: stats.old_versions,
+            data_files_removed: stats.data_files_removed,
+            transaction_files_removed: stats.transaction_files_removed,
+            index_files_removed: stats.index_files_removed,
+            deletion_files_removed: stats.deletion_files_removed,
+            failed_deletes: stats.failed_deletes,
+        }
+    }
 }
 
 impl Default for CleanupOldVersionsOptionsInput {
@@ -132,6 +157,10 @@ impl Default for CleanupOldVersionsOptionsInput {
             delete_unverified: false,
             error_if_tagged_old_versions: true,
             retain_n_versions: None,
+            versions: None,
+            delete_rate_limit: None,
+            delete_concurrency: None,
+            dry_run: false,
         }
     }
 }
@@ -161,11 +190,11 @@ impl CleanupOldVersionsOptionsInput {
     }
 }
 
-// An omitted age selects the retention default. Explicit JSON null is invalid.
-fn deserialize_cleanup_age<'de, D: serde::Deserializer<'de>>(
+// Explicit null must not silently discard a selector or a throttle.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<i64>, D::Error> {
-    i64::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn parse_compaction_options_json(options_json: *const c_char) -> FfiResult<CompactionOptions> {
@@ -726,13 +755,139 @@ fn dataset_update_table_metadata_inner(
     }
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct AutoCleanupOptions {
+    interval: u64,
+    older_than: String,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    retain_versions: Option<usize>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    delete_rate_limit: Option<u64>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    delete_concurrency: Option<usize>,
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn lance_dataset_update_config(
+pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
     dataset: *mut c_void,
-    key: *const c_char,
-    value: *const c_char,
+    options_json: *const c_char,
+    out_metrics: *mut *const c_char,
 ) -> i32 {
-    match dataset_update_config_inner(dataset, key, value) {
+    let result = (|| -> FfiResult<()> {
+        let mut ds = (*unsafe { super::util::dataset_handle(dataset)? }.dataset).clone();
+        // A native retention-rule scheduler shares the delete budgets with this
+        // policy. Removing its budgets would leave scheduled cleanup unthrottled.
+        if ds
+            .config()
+            .contains_key("lance.auto_cleanup.policy_interval")
+        {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "AUTO_CLEANUP is managed by a native retention policy; change that policy in Lance",
+            ));
+        }
+        let mut config = AutoCleanupOptions::default();
+        let enabled = !options_json.is_null();
+        if enabled {
+            let json = unsafe { cstr_to_str(options_json, "AUTO_CLEANUP options")? };
+            config = serde_json::from_str(json).map_err(|e| {
+                FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("AUTO_CLEANUP options: {e}"),
+                )
+            })?;
+            if config.older_than.is_empty() {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "AUTO_CLEANUP requires interval and older_than",
+                ));
+            }
+            if config.interval == 0 {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "AUTO_CLEANUP interval must be > 0",
+                ));
+            }
+            if config.retain_versions == Some(0) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "AUTO_CLEANUP retain_versions must be > 0",
+                ));
+            }
+            let invalid = |e: lance::Error| {
+                FfiError::new(ErrorCode::InvalidArgument, format!("AUTO_CLEANUP: {e}"))
+            };
+            let age = humantime::parse_duration(&config.older_than).map_err(|e| {
+                FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("AUTO_CLEANUP older_than: {e}"),
+                )
+            })?;
+            Duration::from_std(age)
+                .ok()
+                .and_then(|age| Utc::now().checked_sub_signed(age))
+                .ok_or_else(|| {
+                    FfiError::new(
+                        ErrorCode::InvalidArgument,
+                        "AUTO_CLEANUP older_than is too large",
+                    )
+                })?;
+            let mut operation = ds.cleanup(CleanupPolicyBuilder::default().build());
+            if let Some(rate) = config.delete_rate_limit {
+                operation = operation.with_delete_rate_limit(rate).map_err(invalid)?;
+            }
+            if let Some(concurrency) = config.delete_concurrency {
+                operation
+                    .with_delete_concurrency(concurrency)
+                    .map_err(invalid)?;
+            }
+        }
+        let updates = [
+            ("interval", enabled.then(|| config.interval.to_string())),
+            // Include the observed absence in the update's conflict set.
+            ("policy_interval", None),
+            ("older_than", enabled.then(|| config.older_than.clone())),
+            (
+                "retain_versions",
+                config.retain_versions.map(|v| v.to_string()),
+            ),
+            (
+                "delete_rate_limit",
+                config.delete_rate_limit.map(|v| v.to_string()),
+            ),
+            (
+                "delete_concurrency",
+                config.delete_concurrency.map(|v| v.to_string()),
+            ),
+        ]
+        .map(|(key, value)| (format!("lance.auto_cleanup.{key}"), value));
+        // Commit retention and delete limits together: the commit can trigger cleanup.
+        runtime::block_on(async { ds.update_config(updates).await })
+            .map_err(|e| FfiError::new(ErrorCode::Runtime, format!("runtime: {e}")))?
+            .map_err(|e| {
+                FfiError::new(
+                    ErrorCode::DatasetUpdateConfig,
+                    format!("dataset update_config: {e}"),
+                )
+            })?;
+        #[derive(Serialize)]
+        struct Metrics<'a> {
+            enabled: bool,
+            #[serde(flatten)]
+            options: Option<&'a AutoCleanupOptions>,
+        }
+        write_metrics_json(
+            &Metrics {
+                enabled,
+                options: enabled.then_some(&config),
+            },
+            out_metrics,
+            "AUTO_CLEANUP metrics",
+            ErrorCode::DatasetUpdateConfig,
+        )
+    })();
+    match result {
         Ok(()) => {
             clear_last_error();
             0
@@ -741,35 +896,6 @@ pub unsafe extern "C" fn lance_dataset_update_config(
             set_last_error(err.code, err.message);
             -1
         }
-    }
-}
-
-fn dataset_update_config_inner(
-    dataset: *mut c_void,
-    key: *const c_char,
-    value: *const c_char,
-) -> FfiResult<()> {
-    let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let key = unsafe { cstr_to_str(key, "key")? }.to_string();
-    let value = if value.is_null() {
-        None
-    } else {
-        Some(
-            unsafe { CStr::from_ptr(value) }
-                .to_str()
-                .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("value utf8: {err}")))?,
-        )
-    };
-
-    let mut ds = (*handle.dataset).clone();
-    let updates = [(key.as_str(), value)];
-    match runtime::block_on(async { ds.update_config(updates).await }) {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => Err(FfiError::new(
-            ErrorCode::DatasetUpdateConfig,
-            format!("dataset update_config: {err}"),
-        )),
-        Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     }
 }
 
@@ -1005,57 +1131,76 @@ fn dataset_cleanup_old_versions_with_options_struct(
     options: CleanupOldVersionsOptionsInput,
     out_metrics_json: *mut *const c_char,
 ) -> FfiResult<()> {
-    let cutoff = options.cutoff(Utc::now())?;
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    let ds = &handle.dataset;
+    let mut builder = CleanupPolicyBuilder::default()
+        .delete_unverified(options.delete_unverified)
+        .error_if_tagged_old_versions(options.error_if_tagged_old_versions);
+    if options.older_than_seconds.is_some() || options.versions.is_none() {
+        builder = builder.before_timestamp(options.cutoff(Utc::now())?);
+    }
     if options.retain_n_versions == Some(0) {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
             "retain_n_versions must be > 0",
         ));
     }
-
-    let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let ds = (*handle.dataset).clone();
-    let mut builder = CleanupPolicyBuilder::default()
-        .before_timestamp(cutoff)
-        .delete_unverified(options.delete_unverified)
-        .error_if_tagged_old_versions(options.error_if_tagged_old_versions);
-
-    if let Some(retain_n_versions) = options.retain_n_versions {
-        let retain_n_versions = usize::try_from(retain_n_versions).map_err(|err| {
-            FfiError::new(
-                ErrorCode::InvalidArgument,
-                format!("retain_n_versions too large: {err}"),
-            )
-        })?;
-        builder = match runtime::block_on(builder.retain_n_versions(&ds, retain_n_versions)) {
-            Ok(Ok(updated)) => updated,
-            Ok(Err(err)) => {
-                return Err(FfiError::new(
-                    ErrorCode::DatasetCleanupOldVersions,
-                    format!("cleanup_old_versions retain_n_versions: {err}"),
-                ))
-            }
-            Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-        };
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum CleanupResult {
+        Removed(CleanupOldVersionsMetricsOutput),
+        Preview(serde_json::Value),
     }
-
-    let policy = builder.build();
-    match runtime::block_on(ds.cleanup_with_policy(policy)) {
-        Ok(Ok(stats)) => {
-            let metrics = CleanupOldVersionsMetricsOutput {
-                bytes_removed: stats.bytes_removed,
-                old_versions: stats.old_versions,
-                // Lance keeps going past files it cannot delete; report them so
-                // a partial cleanup is not mistaken for a complete one.
-                failed_deletes: stats.failed_deletes,
-            };
-            write_metrics_json(
-                &metrics,
-                out_metrics_json,
-                "cleanup_old_versions metrics_json",
-                ErrorCode::DatasetCleanupOldVersions,
-            )
+    let result = runtime::block_on(async {
+        if let Some(versions) = options.versions {
+            builder = builder.versions(versions)?;
         }
+        if let Some(n) = options.retain_n_versions {
+            let n = usize::try_from(n)
+                .map_err(|_| lance::Error::invalid_input("retain_n_versions is too large"))?;
+            builder = builder.retain_n_versions(ds, n).await?;
+        }
+        let mut cleanup = ds.cleanup(builder.build());
+        if let Some(rate) = options.delete_rate_limit {
+            cleanup = cleanup.with_delete_rate_limit(rate)?;
+        }
+        if let Some(concurrency) = options.delete_concurrency {
+            cleanup = cleanup.with_delete_concurrency(concurrency)?;
+        }
+        if !options.dry_run {
+            return Ok::<_, lance::Error>(CleanupResult::Removed(cleanup.execute().await?.into()));
+        }
+        let preview = cleanup.explain().await?;
+        let files = preview.candidate_files.into_iter().map(|file| {
+            let kind = match file.kind {
+                CleanupFileKind::Manifest => "manifest",
+                CleanupFileKind::Data => "data",
+                CleanupFileKind::Transaction => "transaction",
+                CleanupFileKind::Index => "index",
+                CleanupFileKind::Deletion => "deletion",
+                CleanupFileKind::TemporaryManifest => "temporary_manifest",
+            };
+            serde_json::json!({"path": file.path, "kind": kind, "unverified": file.unverified, "size_bytes": file.size_bytes})
+        }).collect::<Vec<_>>();
+        let branches = preview.referenced_branches.into_iter().map(|branch| {
+            serde_json::json!({"name": branch.name, "referenced_version": branch.referenced_version,
+                                "cleanup_candidate": branch.cleanup_candidate})
+        }).collect::<Vec<_>>();
+        Ok(CleanupResult::Preview(serde_json::json!({
+            "dry_run": true, "read_version": preview.read_version,
+            "stats": CleanupOldVersionsMetricsOutput::from(preview.stats),
+            "candidate_files": files, "candidate_files_truncated": preview.candidate_files_truncated,
+            "candidate_file_limit": preview.candidate_file_limit,
+            "referenced_branches": branches, "warnings": preview.warnings
+        })))
+    });
+    match result {
+        Ok(Ok(metrics)) => write_metrics_json(
+            &metrics,
+            out_metrics_json,
+            "cleanup_old_versions metrics_json",
+            ErrorCode::DatasetCleanupOldVersions,
+        ),
         Ok(Err(err)) => Err(FfiError::new(
             ErrorCode::DatasetCleanupOldVersions,
             format!("dataset cleanup_old_versions: {err}"),
@@ -1282,6 +1427,47 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::ffi::CString;
+
+    #[test]
+    fn sql_auto_cleanup_preserves_a_native_retention_schedule() {
+        use crate::ffi::types::DatasetHandle;
+        use arrow_array::{Int32Array, RecordBatchIterator};
+
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let uri = dir.path_str();
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1])) as _)]).unwrap();
+        let schema = batch.schema();
+        let batches = RecordBatchIterator::new([Ok(batch)].into_iter(), schema);
+        let mut ds = runtime::block_on(Dataset::write(batches, uri.as_str(), None))
+            .unwrap()
+            .unwrap();
+        runtime::block_on(async {
+            ds.update_config([
+                ("lance.auto_cleanup.policy_interval", "50"),
+                ("lance.auto_cleanup.keep_one.per_interval", "1day"),
+                ("lance.auto_cleanup.delete_rate_limit", "17"),
+                ("lance.auto_cleanup.delete_concurrency", "1"),
+            ])
+            .await
+        })
+        .unwrap()
+        .unwrap();
+        let version = ds.version_id();
+        let config = ds.config().clone();
+        let mut handle = DatasetHandle::new(Arc::new(ds));
+        let ptr = (&mut handle as *mut DatasetHandle).cast();
+        let settings = CString::new(r#"{"interval":1,"older_than":"1h"}"#).unwrap();
+        for options in [settings.as_ptr(), ptr::null()] {
+            assert_eq!(
+                unsafe { lance_dataset_set_auto_cleanup(ptr, options, ptr::null_mut()) },
+                -1
+            );
+        }
+        let reopened = runtime::block_on(Dataset::open(&uri)).unwrap().unwrap();
+        assert_eq!(reopened.version_id(), version);
+        assert_eq!(reopened.config(), &config);
+    }
 
     #[test]
     fn cleanup_cutoff_defaults_to_fourteen_days_only_without_selectors() {

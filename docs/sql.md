@@ -1010,7 +1010,7 @@ Returns:
 
 ### `VACUUM LANCE`
 
-When both `older_than_seconds` and `retain_n_versions` are omitted, cleanup retains
+When `versions`, `older_than_seconds` and `retain_n_versions` are omitted, cleanup retains
 versions from the last 14 days. This also applies when only the safety flags are
 supplied. Set `older_than_seconds = 0` to use the current time as the cutoff, or
 set `retain_n_versions` alone to keep the most recent versions by count. When both
@@ -1018,6 +1018,24 @@ selectors are supplied, a version must fall outside both retention windows to be
 eligible for removal. Lance always keeps the current version. If a tagged version
 would expire, cleanup fails by default. Set `error_if_tagged_old_versions = false`
 to preserve that version and continue cleaning up the others.
+
+Use `versions = [1, 3]` to select specific historical versions. Lance intersects
+the list with any explicit age and count limits and protects branch dependencies.
+An empty list is an error. Lance can also reclaim unreferenced files under its
+normal orphan-file rules. Use `dry_run = true` to preview a cleanup:
+
+```sql
+VACUUM LANCE 'path/to/dataset.lance' WITH (versions = [1, 3], dry_run = true);
+```
+
+The preview returns `dry_run`, `read_version`, `stats`, `candidate_files`,
+`candidate_file_limit`, `candidate_files_truncated`, `referenced_branches` and
+`warnings` in `MetricsJSON`. Statistics cover all candidates. Lance includes
+up to 1,000 file details. A subsequent cleanup evaluates the dataset again.
+
+`delete_rate_limit` bounds deleted paths per second, including paths in a bulk
+request. `delete_concurrency` bounds concurrent delete operations. Both take
+positive integers and apply across cascaded branches.
 
 ```sql
 VACUUM LANCE 'path/to/dataset.lance' WITH (
@@ -1031,7 +1049,9 @@ VACUUM LANCE 'path/to/dataset.lance' WITH (
 Returns:
 - `Operation` (`cleanup`)
 - `Target`
-- `MetricsJSON` (`bytes_removed`, `old_versions`, `failed_deletes`)
+- `MetricsJSON` for an executed cleanup includes `bytes_removed`, `old_versions`,
+  `failed_deletes`, `data_files_removed`, `transaction_files_removed`,
+  `index_files_removed` and `deletion_files_removed`.
 
 Notes:
 - Cleanup is best-effort: a file that cannot be deleted is counted in `failed_deletes` and left in place for a later run instead of failing the statement.
@@ -1073,7 +1093,8 @@ Returns:
 
 ```sql
 ALTER TABLE 'path/to/dataset.lance'
-SET AUTO_CLEANUP WITH (interval = 1, older_than = '1h', retain_versions = 3);
+SET AUTO_CLEANUP WITH (interval = 1, older_than = '1h', retain_versions = 3,
+                       delete_rate_limit = 1000, delete_concurrency = 4);
 
 ALTER TABLE 'path/to/dataset.lance' UNSET AUTO_CLEANUP;
 
@@ -1085,6 +1106,13 @@ SHOW MAINTENANCE ON 'path/to/dataset.lance';
 - `interval` (if configured)
 - `older_than` (if configured)
 - `retain_versions` (if configured)
+- `delete_rate_limit` and `delete_concurrency` (if configured)
+
+`SET AUTO_CLEANUP` replaces these settings together. Omitted optional settings
+revert to Lance's defaults. `UNSET AUTO_CLEANUP` removes these settings together.
+For a table using Lance's native retention rules, `SHOW MAINTENANCE` displays
+its `policy_interval`. Change that policy in Lance. SQL rejects `SET` and
+`UNSET` on these tables and preserves the policy's delete limits.
 
 ## Versions and tags
 

@@ -57,6 +57,12 @@ compact	<REGEX>:.*	<REGEX>:\{.*\}
 # ---------------------------------------------------------------------------
 
 query TTT
+VACUUM LANCE maintenance_rest_ns.main.{LANCE_NAMESPACE_MAINT_TABLE}
+WITH (versions = [1], dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"read_version":[0-9]+.*
+
+query TTT
 VACUUM LANCE maintenance_rest_ns.main.{LANCE_NAMESPACE_MAINT_TABLE} WITH (
   older_than_seconds = 0,
   delete_unverified = false,
@@ -79,8 +85,7 @@ SHOW MAINTENANCE ON maintenance_rest_ns.main.{LANCE_NAMESPACE_MAINT_TABLE};
 enabled	false
 
 # ---------------------------------------------------------------------------
-# ALTER TABLE ... SET/UNSET AUTO_CLEANUP — exercises LanceSetAutoCleanupFunc.
-# Round-trip set + unset so we leave the table in a clean state.
+# Round-trip the scheduled policy and delete budgets through the namespace.
 # ---------------------------------------------------------------------------
 
 query TTT
@@ -88,7 +93,9 @@ ALTER TABLE maintenance_rest_ns.main.{LANCE_NAMESPACE_MAINT_TABLE}
 SET AUTO_CLEANUP WITH (
   interval = 1,
   older_than = '1s',
-  retain_versions = 2
+  retain_versions = 2,
+  delete_rate_limit = 1000,
+  delete_concurrency = 1
 );
 ----
 set_auto_cleanup	<REGEX>:.*	<REGEX>:\{.*"enabled":true.*"interval":1.*"older_than":"1s".*"retain_versions":2.*\}
@@ -100,6 +107,8 @@ enabled	true
 interval	1
 older_than	1s
 retain_versions	2
+delete_rate_limit	1000
+delete_concurrency	1
 
 query TTT
 ALTER TABLE maintenance_rest_ns.main.{LANCE_NAMESPACE_MAINT_TABLE} UNSET AUTO_CLEANUP;

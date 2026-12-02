@@ -74,3 +74,104 @@ ALTER TABLE '{TEST_DIR}/maintenance_auto_cleanup.lance'
 SET AUTO_CLEANUP WITH (interval = 1, older_than = '1s', retain_versions = 0);
 ----
 AUTO_CLEANUP retain_versions must be > 0
+
+# Publish the complete policy in one manifest, including on a fresh attachment.
+statement ok
+ATTACH '{TEST_DIR}/automatic_vacuum' AS auto_ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE auto_ns.t AS SELECT 1 AS i;
+
+statement ok
+SET debug_verify_serializer = true;
+
+query TTT
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (
+  INTERVAL = 1, older_than = '1d', retain_versions = 2, delete_rate_limit = 1000, delete_concurrency = 1
+);
+----
+set_auto_cleanup	{TEST_DIR}/automatic_vacuum/t.lance	<REGEX>:.*"delete_rate_limit":1000,"delete_concurrency":1.*
+
+statement ok
+DETACH auto_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/automatic_vacuum' AS auto_ns (TYPE LANCE);
+
+query TT
+SHOW MAINTENANCE ON auto_ns.t;
+----
+enabled	true
+interval	1
+older_than	1d
+retain_versions	2
+delete_rate_limit	1000
+delete_concurrency	1
+
+statement error
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 37, older_than = 'bad age', delete_rate_limit = 1);
+----
+older_than
+
+statement error
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 37, older_than = '1000000 years');
+----
+older_than is too large
+
+statement error
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 37, older_than = '1h', delete_concurrency = 9223372036854775807);
+----
+concurrency
+
+query I
+SELECT max(version) FROM lance_versions('auto_ns.main.t');
+----
+2
+
+statement ok
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 15, older_than = '1h');
+
+query TT
+SHOW MAINTENANCE ON auto_ns.t;
+----
+enabled	true
+interval	15
+older_than	1h
+
+statement ok
+ALTER TABLE auto_ns.t UNSET AUTO_CLEANUP;
+
+query TT
+SHOW MAINTENANCE ON auto_ns.t;
+----
+enabled	false
+
+query I
+SELECT max(version) FROM lance_versions('auto_ns.main.t');
+----
+4
+
+statement ok
+ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (
+  interval = 1, older_than = '0s', retain_versions = 2, delete_rate_limit = 1000, delete_concurrency = 1
+);
+
+statement ok
+INSERT INTO auto_ns.t VALUES (2);
+
+statement ok
+INSERT INTO auto_ns.t VALUES (3);
+
+query I
+SELECT version FROM lance_versions('auto_ns.main.t') ORDER BY version;
+----
+6
+7
+
+query I
+SELECT sum(i) FROM auto_ns.t;
+----
+6
+
+statement ok
+RESET debug_verify_serializer;

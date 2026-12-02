@@ -1,0 +1,107 @@
+# name: test/sql/maintenance_vacuum_controls.test
+# description: Preview and selectively clean historical versions without widening retention
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/vacuum_controls' AS vac (TYPE LANCE);
+
+statement ok
+CREATE TABLE vac.t AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO vac.t VALUES (2);
+
+statement ok
+INSERT INTO vac.t VALUES (3);
+
+statement ok
+INSERT INTO vac.t VALUES (4);
+
+statement ok
+ALTER TABLE vac.t CREATE TAG 'release' AT VERSION 2;
+
+query TTT
+VACUUM LANCE vac.t WITH (versions = [1, 1, 4], dry_run = true);
+----
+cleanup	{TEST_DIR}/vacuum_controls/t.lance	<REGEX>:.*"candidate_files":\[\{.*"kind":"manifest".*"dry_run":true.*"read_version":4.*"old_versions":1[,}].*
+
+query I
+SELECT version FROM lance_versions('vac.main.t') ORDER BY version;
+----
+1
+2
+3
+4
+
+statement error
+VACUUM LANCE vac.t WITH (versions = [1, 2]);
+----
+tagged version(s) have been marked for cleanup
+
+statement error
+VACUUM LANCE vac.t WITH (versions = [], older_than_seconds = 0);
+----
+versions must not be empty
+
+statement error
+VACUUM LANCE vac.t WITH (versions = [1, NULL], older_than_seconds = 0);
+----
+versions must be a list of unsigned integers
+
+statement error
+VACUUM LANCE vac.t WITH (versions = NULL, older_than_seconds = 0);
+----
+versions must be a list of unsigned integers
+
+statement error
+VACUUM LANCE vac.t WITH (versions = [1,], older_than_seconds = 0);
+----
+parse
+
+statement error
+VACUUM LANCE vac.t WITH (older_than_seconds = 0, delete_rate_limit = 0);
+----
+delete_rate_limit
+
+statement error
+VACUUM LANCE vac.t WITH (older_than_seconds = 0, delete_concurrency = 0);
+----
+delete_concurrency
+
+query TTT
+VACUUM LANCE vac.t WITH (versions = [1, 3], older_than_seconds = 1209600, retain_n_versions = 2);
+----
+cleanup	{TEST_DIR}/vacuum_controls/t.lance	<REGEX>:.*"old_versions":0[,}].*
+
+query TTT
+VACUUM LANCE '{TEST_DIR}/vacuum_controls/t.lance' WITH (
+  versions = [1, 2, 3, 4], retain_n_versions = 2, error_if_tagged_old_versions = false,
+  delete_rate_limit = 1000, delete_concurrency = 1
+);
+----
+cleanup	{TEST_DIR}/vacuum_controls/t.lance	<REGEX>:.*"old_versions":1,"data_files_removed":0,"transaction_files_removed":[1-9][0-9]*,"index_files_removed":0,"deletion_files_removed":0,"failed_deletes":0.*
+
+statement ok
+DETACH vac;
+
+statement ok
+ATTACH '{TEST_DIR}/vacuum_controls' AS vac (TYPE LANCE);
+
+query I
+SELECT version FROM lance_versions('vac.main.t') ORDER BY version;
+----
+2
+3
+4
+
+query I
+SELECT count(*) FROM vac.t AT (VERSION => 'tag:release');
+----
+2
+
+query I
+SELECT count(*) FROM vac.t;
+----
+4
