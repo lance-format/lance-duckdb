@@ -1,0 +1,138 @@
+# name: test/sql/blob_v2_maintenance.test
+# description: Blob v2 payloads and indexes survive compaction and version cleanup
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT from_hex('AA00FF')) TO '{TEST_DIR}/blob_maintenance.bin' (FORMAT BLOB);
+
+statement ok
+CREATE VIEW blob_input AS
+SELECT id, [id::FLOAT, 1::FLOAT]::FLOAT[2] AS vec,
+       CASE id % 4
+         WHEN 0 THEN NULL::BLOB
+         WHEN 1 THEN lance_blob_ref('file://{TEMP_DIR_ABSOLUTE}/blob_maintenance.bin')
+         WHEN 2 THEN lance_blob_ingest('file://{TEMP_DIR_ABSOLUTE}/blob_maintenance.bin')
+         WHEN 3 THEN CASE WHEN id = 3 THEN repeat('p', 128 * 1024)::BLOB
+                          ELSE repeat('d', 5 * 1024 * 1024)::BLOB END
+       END AS payload
+FROM range(8) r(id);
+
+statement ok
+COPY (SELECT * FROM blob_input WHERE id < 4)
+TO '{TEST_DIR}/blob_maintenance.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+COPY (SELECT * FROM blob_input WHERE id >= 4)
+TO '{TEST_DIR}/blob_maintenance.lance' (FORMAT lance, mode 'append');
+
+statement ok
+ATTACH '{TEST_DIR}' AS blob_ns (TYPE LANCE);
+
+statement ok
+DELETE FROM blob_ns.main.blob_maintenance WHERE id = 5;
+
+statement ok
+CREATE INDEX blob_id ON blob_ns.main.blob_maintenance (id) USING BTREE;
+
+statement ok
+CREATE INDEX blob_vec ON blob_ns.main.blob_maintenance (vec) USING IVF_FLAT
+WITH (num_partitions = 1, metric_type = 'l2');
+
+query TTT
+OPTIMIZE blob_ns.main.blob_maintenance WITH (
+  target_rows_per_fragment = 1024, materialize_deletions = true, defer_index_remap = false
+);
+----
+compact	{TEST_DIR}/blob_maintenance.lance	<REGEX>:.*"fragments_removed":2[,}].*
+
+query I
+SELECT count(DISTINCT (_rowaddr >> 32)) FROM '{TEST_DIR}/blob_maintenance.lance';
+----
+1
+
+# A reference must still follow the source. An ingested value must keep the original bytes.
+statement ok
+COPY (SELECT from_hex('BB00FF')) TO '{TEST_DIR}/blob_maintenance.bin' (FORMAT BLOB);
+
+# Include managed bytes on both sides of Lance's packed/dedicated blob threshold.
+statement ok
+CREATE MACRO expected_blob(id) AS CASE
+  WHEN id = 1 THEN from_hex('BB00FF')
+  WHEN id IN (2, 6) THEN from_hex('AA00FF')
+  WHEN id = 3 THEN repeat('p', 128 * 1024)::BLOB
+  WHEN id = 7 THEN repeat('d', 5 * 1024 * 1024)::BLOB
+  ELSE NULL::BLOB END;
+
+query TI
+SELECT list(id ORDER BY id), count(*) FILTER (WHERE payload IS DISTINCT FROM expected_blob(id))
+FROM blob_ns.main.blob_maintenance;
+----
+[0, 1, 2, 3, 4, 6, 7]	0
+
+query TTTIT rowsort
+SHOW INDEXES ON blob_ns.main.blob_maintenance;
+----
+blob_id	BTree	id	7	<REGEX>:.*
+blob_vec	IVF_FLAT	vec	7	<REGEX>:.*
+
+query I
+SELECT id FROM lance_vector_search('blob_ns.main.blob_maintenance', 'vec', [6, 1]::FLOAT[2], k = 1, use_index = true);
+----
+6
+
+query TTT
+VACUUM LANCE blob_ns.main.blob_maintenance WITH (older_than_seconds = 0, retain_n_versions = 1);
+----
+cleanup	{TEST_DIR}/blob_maintenance.lance	<REGEX>:.*"bytes_removed":[1-9][0-9]*[,}].*
+
+query I
+SELECT count(*) FROM lance_versions('{TEST_DIR}/blob_maintenance.lance');
+----
+1
+
+query T
+SELECT hex(content) FROM read_blob('{TEST_DIR}/blob_maintenance.bin');
+----
+BB00FF
+
+statement ok
+DETACH blob_ns;
+
+statement ok
+ATTACH '{TEST_DIR}' AS blob_ns (TYPE LANCE);
+
+query TI
+SELECT list(id ORDER BY id), count(*) FILTER (WHERE payload IS DISTINCT FROM expected_blob(id))
+FROM blob_ns.main.blob_maintenance;
+----
+[0, 1, 2, 3, 4, 6, 7]	0
+
+query TTTIT rowsort
+SHOW INDEXES ON blob_ns.main.blob_maintenance;
+----
+blob_id	BTree	id	7	<REGEX>:.*
+blob_vec	IVF_FLAT	vec	7	<REGEX>:.*
+
+query TT
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('blob_ns.main.blob_maintenance', 'vec', [6, 1]::FLOAT[2],
+                                   k = 1, use_index = true, explain_verbose = true);
+----
+physical_plan	<REGEX>:[\s\S]*ANNSubIndex: name=blob_vec[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT id, hex(payload) FROM blob_ns.main.blob_maintenance WHERE id = 6;
+----
+physical_plan	<REGEX>:[\s\S]*ScalarIndexQuery[\s\S]*
+
+query IT
+SELECT id, hex(payload) FROM blob_ns.main.blob_maintenance WHERE id = 6;
+----
+6	AA00FF
+
+query I
+SELECT id FROM lance_vector_search('blob_ns.main.blob_maintenance', 'vec', [6, 1]::FLOAT[2], k = 1, use_index = true);
+----
+6

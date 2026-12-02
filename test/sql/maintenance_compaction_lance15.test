@@ -301,4 +301,9 @@ compact_files options validate
 statement error
 OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (excluded_fragment_ids=[0, 'x']);
 ----
-WITH array values must be numeric lists
+OPTIMIZE excluded_fragment_ids must be a list of unsigned integers
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (compaction_mode=NULL);
+----
+compact_files option compaction_mode

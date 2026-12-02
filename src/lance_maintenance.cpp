@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -24,12 +25,6 @@
 
 namespace duckdb {
 
-static constexpr const char *LANCE_AUTO_CLEANUP_INTERVAL_KEY =
-    "lance.auto_cleanup.interval";
-static constexpr const char *LANCE_AUTO_CLEANUP_OLDER_THAN_KEY =
-    "lance.auto_cleanup.older_than";
-static constexpr const char *LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY =
-    "lance.auto_cleanup.retain_versions";
 static string EscapeJsonString(const string &s);
 
 static vector<pair<string, string>> ParseTsvRows(const char *ptr) {
@@ -59,6 +54,7 @@ enum class LanceMaintenanceOp : uint8_t {
   COMPACT = 1,
   CLEANUP = 2,
   OPTIMIZE_INDEX = 3,
+  AUTO_CLEANUP = 4,
 };
 
 struct LanceMaintenanceBindData final : public FunctionData {
@@ -155,7 +151,7 @@ static unique_ptr<FunctionData>
 LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
                      vector<LogicalType> &return_types,
                      vector<Identifier> &names, LanceMaintenanceOp op,
-                     idx_t expected_inputs) {
+                     idx_t expected_inputs, string options_json = {}) {
   if (input.inputs.size() != expected_inputs) {
     throw BinderException("invalid argument count");
   }
@@ -165,13 +161,16 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
                                          "__lance_maintenance")
                          .Reference();
 
-  string options_json;
   string index_name;
   switch (op) {
   case LanceMaintenanceOp::COMPACT:
   case LanceMaintenanceOp::CLEANUP:
-    if (!input.inputs[1].IsNull()) {
+  case LanceMaintenanceOp::AUTO_CLEANUP:
+    if (expected_inputs == 2 && !input.inputs[1].IsNull()) {
       options_json = input.inputs[1].GetValue<string>();
+      if (op == LanceMaintenanceOp::AUTO_CLEANUP && options_json.empty()) {
+        throw BinderException("AUTO_CLEANUP requires interval and older_than");
+      }
     }
     break;
   case LanceMaintenanceOp::OPTIMIZE_INDEX:
@@ -279,6 +278,10 @@ static void LanceMaintenanceFunc(ClientContext &context,
         &metrics_ptr);
     op_name = "cleanup";
     break;
+  case LanceMaintenanceOp::AUTO_CLEANUP:
+    rc = lance_dataset_set_auto_cleanup(dataset, options_ptr, &metrics_ptr);
+    op_name = options_ptr ? "set_auto_cleanup" : "unset_auto_cleanup";
+    break;
   case LanceMaintenanceOp::OPTIMIZE_INDEX:
     rc = lance_dataset_optimize_index_with_options(
         dataset,
@@ -310,38 +313,6 @@ static void LanceMaintenanceFunc(ClientContext &context,
   output.data[2].Append(Value(metrics_json));
 }
 
-struct LanceAutoCleanupSetBindData final : public FunctionData {
-  LanceAutoCleanupSetBindData(LanceDatasetReference dataset_ref_p, bool unset_p,
-                              int64_t interval_p, string older_than_p,
-                              bool has_retain_versions_p,
-                              int64_t retain_versions_p)
-      : dataset_ref(std::move(dataset_ref_p)), unset(unset_p),
-        interval(interval_p), older_than(std::move(older_than_p)),
-        has_retain_versions(has_retain_versions_p),
-        retain_versions(retain_versions_p) {}
-
-  LanceDatasetReference dataset_ref;
-  bool unset = false;
-  int64_t interval = 0;
-  string older_than;
-  bool has_retain_versions = false;
-  int64_t retain_versions = 0;
-
-  unique_ptr<FunctionData> Copy() const override {
-    return make_uniq<LanceAutoCleanupSetBindData>(
-        dataset_ref, unset, interval, older_than, has_retain_versions,
-        retain_versions);
-  }
-
-  bool Equals(const FunctionData &other_p) const override {
-    auto &other = other_p.Cast<LanceAutoCleanupSetBindData>();
-    return dataset_ref == other.dataset_ref && unset == other.unset &&
-           interval == other.interval && older_than == other.older_than &&
-           has_retain_versions == other.has_retain_versions &&
-           retain_versions == other.retain_versions;
-  }
-};
-
 struct LanceAutoCleanupShowBindData final : public FunctionData {
   LanceAutoCleanupShowBindData(LanceDatasetReference dataset_ref_p)
       : dataset_ref(std::move(dataset_ref_p)) {}
@@ -370,62 +341,25 @@ static unique_ptr<FunctionData>
 LanceSetAutoCleanupBind(ClientContext &context, TableFunctionBindInput &input,
                         vector<LogicalType> &return_types,
                         vector<Identifier> &names) {
-  if (input.inputs.size() != 5) {
-    throw BinderException(
-        "__lance_set_auto_cleanup requires (dataset, interval, older_than, "
-        "retain_versions, unset)");
-  }
-
-  auto dataset_ref = ResolveLanceDataset(context, input.inputs[0],
-                                         LanceResolvePolicy::FALLBACK_TO_PATH,
-                                         "__lance_set_auto_cleanup")
-                         .Reference();
-
-  bool unset = false;
-  if (!input.inputs[4].IsNull()) {
-    unset =
-        input.inputs[4].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
-  }
-
-  int64_t interval = 0;
-  string older_than;
-  bool has_retain_versions = false;
-  int64_t retain_versions = 0;
-  if (!unset) {
-    if (input.inputs[1].IsNull()) {
-      throw BinderException("auto cleanup interval must be provided");
-    }
-    interval =
-        input.inputs[1].DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-    if (interval <= 0) {
-      throw BinderException("auto cleanup interval must be > 0");
-    }
-
-    if (input.inputs[2].IsNull()) {
-      throw BinderException("auto cleanup older_than must be provided");
-    }
-    older_than = input.inputs[2].GetValue<string>();
-    if (older_than.empty()) {
-      throw BinderException("auto cleanup older_than cannot be empty");
-    }
-
-    if (!input.inputs[3].IsNull()) {
-      retain_versions = input.inputs[3]
-                            .DefaultCastAs(LogicalType::BIGINT)
-                            .GetValue<int64_t>();
-      if (retain_versions <= 0) {
-        throw BinderException("auto cleanup retain_versions must be > 0");
+  string json;
+  const auto &args = input.inputs;
+  if (args.size() == 5) {
+    // The positional helper predates the SQL option map.
+    if (args[4].IsNull() || !args[4].GetValue<bool>()) {
+      if (args[1].IsNull() || args[2].IsNull()) {
+        throw BinderException("AUTO_CLEANUP requires interval and older_than");
       }
-      has_retain_versions = true;
+      json = "{\"interval\":" + args[1].ToString() + ",\"older_than\":\"" +
+             EscapeJsonString(args[2].GetValue<string>()) + "\"";
+      if (!args[3].IsNull()) {
+        json += ",\"retain_versions\":" + args[3].ToString();
+      }
+      json += "}";
     }
   }
-
-  return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,
-                  LogicalType::VARCHAR};
-  names = {"Operation", "Target", "MetricsJSON"};
-  return make_uniq<LanceAutoCleanupSetBindData>(
-      std::move(dataset_ref), unset, interval, std::move(older_than),
-      has_retain_versions, retain_versions);
+  return LanceMaintenanceBind(context, input, return_types, names,
+                              LanceMaintenanceOp::AUTO_CLEANUP,
+                              args.size() == 5 ? 5 : 2, std::move(json));
 }
 
 static unique_ptr<FunctionData>
@@ -444,87 +378,6 @@ LanceShowAutoCleanupBind(ClientContext &context, TableFunctionBindInput &input,
   return make_uniq<LanceAutoCleanupShowBindData>(std::move(dataset_ref));
 }
 
-static void UpdateDatasetConfigOrThrow(void *dataset, const string &dataset_uri,
-                                       const char *key, const char *value) {
-  auto rc = lance_dataset_update_config(dataset, key, value);
-  if (rc != 0) {
-    throw IOException("Failed to update Lance maintenance config on dataset: " +
-                      dataset_uri + LanceFormatErrorSuffix());
-  }
-}
-
-static void LanceSetAutoCleanupFunc(ClientContext &context,
-                                    TableFunctionInput &data,
-                                    DataChunk &output) {
-  auto &gstate = data.global_state->Cast<LanceMaintenanceGlobalState>();
-  if (gstate.finished) {
-    return;
-  }
-  gstate.finished = true;
-
-  auto &bind_data = data.bind_data->Cast<LanceAutoCleanupSetBindData>();
-  string display_uri;
-  auto target = bind_data.dataset_ref.Resolve(context);
-  void *dataset = target.Open(context, display_uri);
-  if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
-  }
-
-  string op_name;
-  string metrics_json;
-  try {
-    if (bind_data.unset) {
-      UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                 LANCE_AUTO_CLEANUP_INTERVAL_KEY, nullptr);
-      UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                 LANCE_AUTO_CLEANUP_OLDER_THAN_KEY, nullptr);
-      UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                 LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY,
-                                 nullptr);
-      op_name = "unset_auto_cleanup";
-      metrics_json = "{\"enabled\":false}";
-    } else {
-      auto interval = to_string(bind_data.interval);
-      UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                 LANCE_AUTO_CLEANUP_INTERVAL_KEY,
-                                 interval.c_str());
-      UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                 LANCE_AUTO_CLEANUP_OLDER_THAN_KEY,
-                                 bind_data.older_than.c_str());
-
-      if (bind_data.has_retain_versions) {
-        auto retain_versions = to_string(bind_data.retain_versions);
-        UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                   LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY,
-                                   retain_versions.c_str());
-      } else {
-        UpdateDatasetConfigOrThrow(dataset, display_uri,
-                                   LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY,
-                                   nullptr);
-      }
-
-      op_name = "set_auto_cleanup";
-      metrics_json = "{\"enabled\":true,\"interval\":" + interval +
-                     ",\"older_than\":\"" +
-                     EscapeJsonString(bind_data.older_than) + "\"";
-      if (bind_data.has_retain_versions) {
-        metrics_json +=
-            ",\"retain_versions\":" + to_string(bind_data.retain_versions);
-      }
-      metrics_json += "}";
-    }
-  } catch (...) {
-    lance_close_dataset(dataset);
-    throw;
-  }
-  lance_close_dataset(dataset);
-
-  output.data[0].Append(Value(op_name));
-  output.data[1].Append(Value(display_uri));
-  output.data[2].Append(Value(metrics_json));
-}
-
 static unique_ptr<GlobalTableFunctionState>
 LanceShowAutoCleanupInitGlobal(ClientContext &context,
                                TableFunctionInitInput &input) {
@@ -540,30 +393,19 @@ LanceShowAutoCleanupInitGlobal(ClientContext &context,
   vector<pair<string, string>> rows;
   try {
     auto all_configs = ParseTsvRows(lance_dataset_list_config(dataset));
-    unordered_map<string, string> filtered;
-    for (auto &kv : all_configs) {
-      if (kv.first == LANCE_AUTO_CLEANUP_INTERVAL_KEY ||
-          kv.first == LANCE_AUTO_CLEANUP_OLDER_THAN_KEY ||
-          kv.first == LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY) {
-        filtered[kv.first] = kv.second;
-      }
-    }
-
-    auto enabled =
-        filtered.find(LANCE_AUTO_CLEANUP_INTERVAL_KEY) != filtered.end() &&
-        filtered.find(LANCE_AUTO_CLEANUP_OLDER_THAN_KEY) != filtered.end();
+    unordered_map<string, string> configs(all_configs.begin(),
+                                          all_configs.end());
+    const string prefix = "lance.auto_cleanup.";
+    auto enabled = configs.count(prefix + "interval") ||
+                   configs.count(prefix + "policy_interval");
     rows.emplace_back("enabled", enabled ? "true" : "false");
-    if (filtered.find(LANCE_AUTO_CLEANUP_INTERVAL_KEY) != filtered.end()) {
-      rows.emplace_back("interval", filtered[LANCE_AUTO_CLEANUP_INTERVAL_KEY]);
-    }
-    if (filtered.find(LANCE_AUTO_CLEANUP_OLDER_THAN_KEY) != filtered.end()) {
-      rows.emplace_back("older_than",
-                        filtered[LANCE_AUTO_CLEANUP_OLDER_THAN_KEY]);
-    }
-    if (filtered.find(LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY) !=
-        filtered.end()) {
-      rows.emplace_back("retain_versions",
-                        filtered[LANCE_AUTO_CLEANUP_RETAIN_VERSIONS_KEY]);
+    for (auto key :
+         {"interval", "older_than", "retain_versions", "delete_rate_limit",
+          "delete_concurrency", "policy_interval"}) {
+      auto entry = configs.find(prefix + key);
+      if (entry != configs.end()) {
+        rows.emplace_back(key, entry->second);
+      }
     }
   } catch (...) {
     lance_close_dataset(dataset);
@@ -591,12 +433,15 @@ static void LanceShowAutoCleanupFunc(ClientContext &, TableFunctionInput &data,
   gstate.offset += count;
 }
 
-static TableFunction LanceInternalSetAutoCleanupTableFunction() {
-  return TableFunction("__lance_set_auto_cleanup",
-                       {LogicalType::VARCHAR, LogicalType::BIGINT,
-                        LogicalType::VARCHAR, LogicalType::BIGINT,
-                        LogicalType::BOOLEAN},
-                       LanceSetAutoCleanupFunc, LanceSetAutoCleanupBind,
+static TableFunction
+LanceInternalSetAutoCleanupTableFunction(bool positional = false) {
+  vector<LogicalType> types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+  if (positional) {
+    types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR,
+             LogicalType::BIGINT, LogicalType::BOOLEAN};
+  }
+  return TableFunction("__lance_set_auto_cleanup", std::move(types),
+                       LanceMaintenanceFunc, LanceSetAutoCleanupBind,
                        LanceMaintenanceInitGlobal);
 }
 
@@ -694,7 +539,7 @@ static bool TryParseSqlStringLiteral(const string &sql, string &out_value,
 }
 
 static bool TryParseParenList(const string &sql, vector<string> &out_items,
-                              idx_t &out_consumed) {
+                              idx_t &out_consumed, bool allow_lists) {
   out_items.clear();
   out_consumed = 0;
   auto s = TrimCopy(sql);
@@ -703,8 +548,8 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
   }
   idx_t i = 1;
   idx_t start = i;
-  idx_t bracket_depth = 0;
   bool in_str = false;
+  bool in_list = false;
   for (; i < s.size(); i++) {
     auto c = s[i];
     if (c == '\'') {
@@ -722,18 +567,18 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
     if (in_str) {
       continue;
     }
-    if (c == '[') {
-      bracket_depth++;
+    if (allow_lists && c == '[' && !in_list) {
+      in_list = true;
       continue;
     }
-    if (c == ']') {
-      if (bracket_depth == 0) {
-        return false;
-      }
-      bracket_depth--;
+    if (allow_lists && c == ']' && in_list) {
+      in_list = false;
       continue;
     }
-    if (c == ',' && bracket_depth == 0) {
+    if (in_list) {
+      continue;
+    }
+    if (c == ',') {
       auto part = TrimCopy(s.substr(start, i - start));
       if (!part.empty()) {
         out_items.push_back(part);
@@ -741,7 +586,7 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
       start = i + 1;
       continue;
     }
-    if (c == ')' && bracket_depth == 0) {
+    if (c == ')') {
       auto part = TrimCopy(s.substr(start, i - start));
       if (!part.empty()) {
         out_items.push_back(part);
@@ -778,38 +623,6 @@ static bool IsNumberLiteral(const string &s) {
   return saw_digit;
 }
 
-static bool TryBuildJsonNumberArray(const string &value, string &out_json) {
-  out_json.clear();
-  if (value.size() < 2 || value.front() != '[' || value.back() != ']') {
-    return false;
-  }
-  auto body = value.substr(1, value.size() - 2);
-  if (TrimCopy(body).empty()) {
-    out_json = "[]";
-    return true;
-  }
-
-  string json = "[";
-  idx_t start = 0;
-  for (idx_t i = 0; i <= body.size(); i++) {
-    if (i != body.size() && body[i] != ',') {
-      continue;
-    }
-    auto item = TrimCopy(body.substr(start, i - start));
-    if (!IsNumberLiteral(item)) {
-      return false;
-    }
-    if (start != 0) {
-      json += ",";
-    }
-    json += item;
-    start = i + 1;
-  }
-  json += "]";
-  out_json = json;
-  return true;
-}
-
 static string EscapeJsonString(const string &s) {
   string out;
   out.reserve(s.size() + 8);
@@ -838,9 +651,12 @@ static string EscapeJsonString(const string &s) {
   return out;
 }
 
-static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
-                                              string &out_options_json,
-                                              string &out_error) {
+enum class MaintenanceOptions { GENERAL, COMPACT, VACUUM, AUTO_CLEANUP };
+static bool TryParseIntegerLiteral(const string &value, int64_t &out);
+
+static bool TryBuildOptionsJsonFromWithClause(
+    const string &with_clause_sql, string &out_options_json, string &out_error,
+    MaintenanceOptions kind = MaintenanceOptions::GENERAL) {
   out_error.clear();
   out_options_json.clear();
 
@@ -856,7 +672,9 @@ static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
 
   vector<string> kvs;
   idx_t consumed = 0;
-  if (!TryParseParenList(rest, kvs, consumed)) {
+  const bool allow_lists =
+      kind == MaintenanceOptions::VACUUM || kind == MaintenanceOptions::COMPACT;
+  if (!TryParseParenList(rest, kvs, consumed, allow_lists)) {
     out_error = "WITH clause must be a parenthesized key=value list";
     return false;
   }
@@ -876,6 +694,10 @@ static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
     }
     auto key = TrimCopy(kv.substr(0, eq_pos));
     auto val = TrimCopy(kv.substr(eq_pos + 1));
+    if (kind == MaintenanceOptions::VACUUM ||
+        kind == MaintenanceOptions::AUTO_CLEANUP) {
+      key = StringUtil::Lower(key);
+    }
     if (key.empty()) {
       out_error = "WITH (...) entry key cannot be empty";
       return false;
@@ -888,6 +710,39 @@ static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
     json += "\"";
     json += EscapeJsonString(key);
     json += "\":";
+
+    const bool vacuum_versions =
+        kind == MaintenanceOptions::VACUUM && key == "versions";
+    if (vacuum_versions || (kind == MaintenanceOptions::COMPACT &&
+                            key == "excluded_fragment_ids")) {
+      if (val.size() < 2 || val.front() != '[' || val.back() != ']' ||
+          val.substr(1, val.size() - 2)
+                  .find_first_not_of("0123456789, \t\n\r") != string::npos) {
+        out_error = vacuum_versions
+                        ? "VACUUM versions must be a list of unsigned integers"
+                        : "OPTIMIZE excluded_fragment_ids must be a list of "
+                          "unsigned integers";
+        return false;
+      }
+      json += val;
+      continue;
+    }
+    if (kind == MaintenanceOptions::AUTO_CLEANUP) {
+      if (key != "older_than") {
+        int64_t number;
+        if (!TryParseIntegerLiteral(val, number) || number <= 0) {
+          out_error = "AUTO_CLEANUP " + key + " must be > 0";
+          return false;
+        }
+        json += to_string(number);
+        continue;
+      }
+      if (!StartsWithQuotedString(val)) {
+        out_error =
+            "AUTO_CLEANUP older_than must be a single-quoted string literal";
+        return false;
+      }
+    }
 
     if (StartsWithQuotedString(val)) {
       string lit;
@@ -903,18 +758,9 @@ static bool TryBuildOptionsJsonFromWithClause(const string &with_clause_sql,
       continue;
     }
 
-    if (!val.empty() && val.front() == '[') {
-      string array_json;
-      if (!TryBuildJsonNumberArray(val, array_json)) {
-        out_error = "WITH array values must be numeric lists such as [0, 1]";
-        return false;
-      }
-      json += array_json;
-      continue;
-    }
-
     auto v_lower = StringUtil::Lower(val);
-    if (v_lower == "null") {
+    if (kind == MaintenanceOptions::COMPACT &&
+        key == "max_overlays_per_fragment" && v_lower == "null") {
       json += "null";
     } else if (v_lower == "true" || v_lower == "false") {
       json += v_lower;
@@ -964,116 +810,6 @@ static bool TryParseIntegerLiteral(const string &value, int64_t &out) {
   }
 }
 
-static bool TryParseAutoCleanupSetOptions(const string &with_clause_sql,
-                                          int64_t &out_interval,
-                                          string &out_older_than,
-                                          bool &out_has_retain_versions,
-                                          int64_t &out_retain_versions,
-                                          string &out_error) {
-  out_interval = 0;
-  out_older_than.clear();
-  out_has_retain_versions = false;
-  out_retain_versions = 0;
-  out_error.clear();
-
-  auto rest = TrimCopy(with_clause_sql);
-  if (rest.empty()) {
-    out_error = "SET AUTO_CLEANUP requires WITH (...)";
-    return false;
-  }
-
-  auto lower = StringUtil::Lower(rest);
-  if (HasKeywordPrefix(lower, "with")) {
-    rest = TrimCopy(rest.substr(strlen("with")));
-  }
-
-  vector<string> kvs;
-  idx_t consumed = 0;
-  if (!TryParseParenList(rest, kvs, consumed)) {
-    out_error = "WITH clause must be a parenthesized key=value list";
-    return false;
-  }
-  auto trailing = TrimCopy(rest.substr(consumed));
-  if (!trailing.empty()) {
-    out_error = "unexpected trailing tokens after WITH (...)";
-    return false;
-  }
-
-  bool has_interval = false;
-  bool has_older_than = false;
-  for (auto &kv : kvs) {
-    auto eq_pos = kv.find('=');
-    if (eq_pos == string::npos) {
-      out_error = "WITH (...) entries must be key=value";
-      return false;
-    }
-
-    auto key = StringUtil::Lower(TrimCopy(kv.substr(0, eq_pos)));
-    auto value = TrimCopy(kv.substr(eq_pos + 1));
-    if (key.empty()) {
-      out_error = "WITH (...) entry key cannot be empty";
-      return false;
-    }
-
-    if (key == "interval") {
-      int64_t interval = 0;
-      if (!TryParseIntegerLiteral(value, interval)) {
-        out_error = "AUTO_CLEANUP interval must be an integer";
-        return false;
-      }
-      if (interval <= 0) {
-        out_error = "AUTO_CLEANUP interval must be > 0";
-        return false;
-      }
-      out_interval = interval;
-      has_interval = true;
-      continue;
-    }
-
-    if (key == "older_than") {
-      string older_than;
-      idx_t lit_consumed = 0;
-      if (!TryParseSqlStringLiteral(value, older_than, lit_consumed) ||
-          !TrimCopy(value.substr(lit_consumed)).empty()) {
-        out_error =
-            "AUTO_CLEANUP older_than must be a single-quoted string literal";
-        return false;
-      }
-      if (older_than.empty()) {
-        out_error = "AUTO_CLEANUP older_than cannot be empty";
-        return false;
-      }
-      out_older_than = older_than;
-      has_older_than = true;
-      continue;
-    }
-
-    if (key == "retain_versions") {
-      int64_t retain_versions = 0;
-      if (!TryParseIntegerLiteral(value, retain_versions)) {
-        out_error = "AUTO_CLEANUP retain_versions must be an integer";
-        return false;
-      }
-      if (retain_versions <= 0) {
-        out_error = "AUTO_CLEANUP retain_versions must be > 0";
-        return false;
-      }
-      out_retain_versions = retain_versions;
-      out_has_retain_versions = true;
-      continue;
-    }
-
-    out_error = "unsupported AUTO_CLEANUP option: " + key;
-    return false;
-  }
-
-  if (!has_interval || !has_older_than) {
-    out_error = "AUTO_CLEANUP requires interval and older_than";
-    return false;
-  }
-  return true;
-}
-
 static bool TryParseIdentifier(const string &sql, string &out_ident,
                                idx_t &out_consumed, bool table_name = false) {
   out_ident.clear();
@@ -1112,10 +848,6 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
   string target_sql;
   string options_json;
   string index_name;
-  int64_t auto_cleanup_interval = 0;
-  string auto_cleanup_older_than;
-  bool auto_cleanup_has_retain_versions = false;
-  int64_t auto_cleanup_retain_versions = 0;
 
   unique_ptr<ParserExtensionParseData> Copy() const override {
     auto out = make_uniq<LanceMaintenanceParseData>(kind);
@@ -1126,10 +858,6 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
     out->target_sql = target_sql;
     out->options_json = options_json;
     out->index_name = index_name;
-    out->auto_cleanup_interval = auto_cleanup_interval;
-    out->auto_cleanup_older_than = auto_cleanup_older_than;
-    out->auto_cleanup_has_retain_versions = auto_cleanup_has_retain_versions;
-    out->auto_cleanup_retain_versions = auto_cleanup_retain_versions;
     return std::move(out);
   }
 
@@ -1215,7 +943,8 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     }
 
     string options_json;
-    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error)) {
+    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error,
+                                           MaintenanceOptions::COMPACT)) {
       return ParserExtensionParseResult(parse_error);
     }
 
@@ -1244,7 +973,8 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     }
 
     string options_json;
-    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error)) {
+    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error,
+                                           MaintenanceOptions::VACUUM)) {
       return ParserExtensionParseResult(parse_error);
     }
 
@@ -1381,24 +1111,20 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
             "ALTER TABLE ... SET AUTO_CLEANUP is required");
       }
 
-      int64_t interval = 0;
-      string older_than;
-      bool has_retain_versions = false;
-      int64_t retain_versions = 0;
-      if (!TryParseAutoCleanupSetOptions(rest, interval, older_than,
-                                         has_retain_versions, retain_versions,
-                                         parse_error)) {
-        return ParserExtensionParseResult(parse_error);
-      }
       auto out = make_uniq<LanceMaintenanceParseData>(
           LanceMaintenanceStmtKind::SET_AUTO_CLEANUP);
+      if (!TryBuildOptionsJsonFromWithClause(
+              rest, out->options_json, parse_error,
+              MaintenanceOptions::AUTO_CLEANUP)) {
+        return ParserExtensionParseResult(parse_error);
+      }
+      if (out->options_json.empty()) {
+        return ParserExtensionParseResult(
+            "AUTO_CLEANUP requires interval and older_than");
+      }
       out->target_is_path = target_is_path;
       out->dataset_uri = dataset_uri;
       out->target_sql = target_sql;
-      out->auto_cleanup_interval = interval;
-      out->auto_cleanup_older_than = older_than;
-      out->auto_cleanup_has_retain_versions = has_retain_versions;
-      out->auto_cleanup_retain_versions = retain_versions;
       return ParserExtensionParseResult(std::move(out));
     }
 
@@ -1522,20 +1248,13 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
   case LanceMaintenanceStmtKind::SET_AUTO_CLEANUP:
-    result.function = LanceInternalSetAutoCleanupTableFunction();
-    result.parameters = {
-        Value(target), Value::BIGINT(parse_data->auto_cleanup_interval),
-        Value(parse_data->auto_cleanup_older_than),
-        parse_data->auto_cleanup_has_retain_versions
-            ? Value::BIGINT(parse_data->auto_cleanup_retain_versions)
-            : Value(),
-        Value::BOOLEAN(false)};
-    result.return_type = StatementReturnType::QUERY_RESULT;
-    break;
   case LanceMaintenanceStmtKind::UNSET_AUTO_CLEANUP:
     result.function = LanceInternalSetAutoCleanupTableFunction();
-    result.parameters = {Value(target), Value(), Value(), Value(),
-                         Value::BOOLEAN(true)};
+    result.parameters = {Value(target),
+                         parse_data->kind ==
+                                 LanceMaintenanceStmtKind::UNSET_AUTO_CLEANUP
+                             ? Value(LogicalType::VARCHAR)
+                             : Value(parse_data->options_json)};
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
   case LanceMaintenanceStmtKind::SHOW_AUTO_CLEANUP:
@@ -1553,7 +1272,10 @@ void RegisterLanceMaintenance(ExtensionLoader &loader) {
   loader.RegisterFunction(LanceInternalCompactTableFunction());
   loader.RegisterFunction(LanceInternalCleanupTableFunction());
   loader.RegisterFunction(LanceInternalOptimizeIndexTableFunction());
-  loader.RegisterFunction(LanceInternalSetAutoCleanupTableFunction());
+  TableFunctionSet auto_cleanup("__lance_set_auto_cleanup");
+  auto_cleanup.AddFunction(LanceInternalSetAutoCleanupTableFunction());
+  auto_cleanup.AddFunction(LanceInternalSetAutoCleanupTableFunction(true));
+  loader.RegisterFunction(std::move(auto_cleanup));
   loader.RegisterFunction(LanceInternalShowAutoCleanupTableFunction());
 }
 
