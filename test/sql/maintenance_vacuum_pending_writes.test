@@ -1,5 +1,5 @@
 # name: test/sql/maintenance_vacuum_pending_writes.test
-# description: VACUUM LANCE refuses delete_unverified while Lance writes are uncommitted
+# description: Pending writes permit cleanup previews and block destructive delete_unverified
 # group: [sql]
 
 require lance
@@ -19,6 +19,11 @@ BEGIN;
 
 statement ok con1
 INSERT INTO vac_ns.main.t VALUES (10);
+
+query TTT con1
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true, dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"read_version":1[,}].*
 
 statement error con2
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
@@ -42,6 +47,11 @@ BEGIN;
 
 statement ok
 INSERT INTO vac_ns.main.t VALUES (20);
+
+query TTT
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true, dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"read_version":2[,}].*
 
 statement error
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);

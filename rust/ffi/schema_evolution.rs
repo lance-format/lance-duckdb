@@ -1106,7 +1106,7 @@ pub unsafe extern "C" fn lance_dataset_cleanup_old_versions_with_options(
         // (lance-format/lance#8944), so it would delete the files of writes still
         // pending in an open transaction, whose commit then publishes a table
         // that cannot be read.
-        if options.delete_unverified && has_uncommitted_writes != 0 {
+        if !options.dry_run && options.delete_unverified && has_uncommitted_writes != 0 {
             return Err(FfiError::new(
                 ErrorCode::InvalidArgument,
                 "delete_unverified cannot run while a transaction has uncommitted Lance writes",

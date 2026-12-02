@@ -1031,7 +1031,9 @@ VACUUM LANCE 'path/to/dataset.lance' WITH (versions = [1, 3], dry_run = true);
 The preview returns `dry_run`, `read_version`, `stats`, `candidate_files`,
 `candidate_file_limit`, `candidate_files_truncated`, `referenced_branches` and
 `warnings` in `MetricsJSON`. Statistics cover all candidates. Lance includes
-up to 1,000 file details. A subsequent cleanup evaluates the dataset again.
+up to 1,000 file details. The preview describes the snapshot identified by
+`read_version`. A later cleanup builds its plan from the dataset state at
+execution time. See [Lance 15.0.0 cleanup preview and execution](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance/src/dataset/cleanup.rs#L780-L815).
 
 `delete_rate_limit` bounds deleted paths per second, including paths in a bulk
 request. `delete_concurrency` bounds concurrent delete operations. Both take
@@ -1055,7 +1057,7 @@ Returns:
 
 Notes:
 - Cleanup is best-effort: a file that cannot be deleted is counted in `failed_deletes` and left in place for a later run instead of failing the statement.
-- `delete_unverified = true` removes unreferenced data and index files regardless of age, including those of writes that have not committed, so use it only when nothing else is writing to the dataset. It is rejected while a transaction in this database holds Lance writes it has not committed, though a write or `COMMIT` that is still running is not detected. The rejection aborts the transaction it runs in, so a following `COMMIT` rolls that transaction back.
+- Executing cleanup with `delete_unverified = true` removes unreferenced data and index files regardless of age, including those of writes that have not committed. Run it only when nothing else is writing to the dataset. The extension rejects execution while a transaction in this database holds uncommitted Lance writes, though a write or `COMMIT` that is still running is not detected. The rejection aborts the transaction it runs in, so a following `COMMIT` rolls that transaction back. A read-only preview with `dry_run = true` is allowed while writes are pending.
 
 ### `ALTER INDEX ... OPTIMIZE` and `ALTER TABLE ... OPTIMIZE INDEXES`
 
