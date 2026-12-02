@@ -10,7 +10,10 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Duration, Utc};
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, RemovalStats};
-use lance::dataset::optimize::{compact_files, CompactionOptions};
+use lance::dataset::optimize::{
+    compact_files, CompactionMode, CompactionOptions, CompactionScope, IndexRemapMode,
+    SourceBudgetMode,
+};
 use lance::dataset::{BatchUDF, ColumnAlteration, NewColumnTransform};
 use lance::index::DatasetIndexExt;
 use lance::Dataset;
@@ -101,11 +104,35 @@ struct CompactFilesOptionsInput {
     target_rows_per_fragment: Option<usize>,
     max_rows_per_group: Option<usize>,
     max_bytes_per_file: Option<usize>,
+    min_bytes_per_file: Option<usize>,
     materialize_deletions: Option<bool>,
     materialize_deletions_threshold: Option<f32>,
     num_threads: Option<usize>,
     batch_size: Option<usize>,
+    io_buffer_size: Option<u64>,
     defer_index_remap: Option<bool>,
+    index_remap_mode: Option<String>,
+    compaction_mode: Option<String>,
+    binary_copy_read_batch_bytes: Option<usize>,
+    max_source_fragments: Option<usize>,
+    max_source_rows: Option<usize>,
+    max_source_bytes: Option<u64>,
+    source_budget_mode: Option<String>,
+    excluded_fragment_ids: Option<Vec<u32>>,
+    // Omission keeps Lance's default threshold. Explicit null disables the trigger.
+    #[serde(deserialize_with = "present")]
+    max_overlays_per_fragment: Option<Option<usize>>,
+    data_storage_version: Option<String>,
+    max_data_files_per_fragment: Option<usize>,
+    scope: Option<String>,
+    data_cache_bytes: Option<u64>,
+}
+
+fn compaction_option_error(option: &str, error: impl std::fmt::Display) -> FfiError {
+    FfiError::new(
+        ErrorCode::InvalidArgument,
+        format!("compact_files option {option}: {error}"),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +252,9 @@ fn parse_compaction_options_json(options_json: *const c_char) -> FfiResult<Compa
     if let Some(v) = zero_as_unset(input.max_bytes_per_file) {
         options.max_bytes_per_file = Some(v);
     }
+    if let Some(v) = input.min_bytes_per_file {
+        options.min_bytes_per_file = Some(v);
+    }
     if let Some(v) = input.materialize_deletions {
         options.materialize_deletions = v;
     }
@@ -237,8 +267,59 @@ fn parse_compaction_options_json(options_json: *const c_char) -> FfiResult<Compa
     if let Some(v) = zero_as_unset(input.batch_size) {
         options.batch_size = Some(v);
     }
+    if let Some(v) = input.io_buffer_size {
+        options.io_buffer_size = Some(v);
+    }
     if let Some(v) = input.defer_index_remap {
         options.defer_index_remap = v;
+    }
+    if let Some(v) = input.index_remap_mode {
+        options.index_remap_mode = IndexRemapMode::try_from(v.as_str())
+            .map_err(|err| compaction_option_error("index_remap_mode", err))?;
+    }
+    if let Some(v) = input.compaction_mode {
+        options.compaction_mode = Some(
+            CompactionMode::try_from(v.as_str())
+                .map_err(|err| compaction_option_error("compaction_mode", err))?,
+        );
+    }
+    if let Some(v) = input.binary_copy_read_batch_bytes {
+        options.binary_copy_read_batch_bytes = Some(v);
+    }
+    if let Some(v) = input.max_source_fragments {
+        options.max_source_fragments = Some(v);
+    }
+    if let Some(v) = input.max_source_rows {
+        options.max_source_rows = Some(v);
+    }
+    if let Some(v) = input.max_source_bytes {
+        options.max_source_bytes = Some(v);
+    }
+    if let Some(v) = input.source_budget_mode {
+        options.source_budget_mode = SourceBudgetMode::try_from(v.as_str())
+            .map_err(|err| compaction_option_error("source_budget_mode", err))?;
+    }
+    if let Some(v) = input.excluded_fragment_ids {
+        options.excluded_fragment_ids = v;
+    }
+    if let Some(v) = input.max_overlays_per_fragment {
+        options.max_overlays_per_fragment = v;
+    }
+    if let Some(v) = input.data_storage_version {
+        options.data_storage_version = Some(
+            v.parse()
+                .map_err(|err| compaction_option_error("data_storage_version", err))?,
+        );
+    }
+    if let Some(v) = input.max_data_files_per_fragment {
+        options.max_data_files_per_fragment = Some(v);
+    }
+    if let Some(v) = input.scope {
+        options.scope = CompactionScope::try_from(v.as_str())
+            .map_err(|err| compaction_option_error("scope", err))?;
+    }
+    if let Some(v) = input.data_cache_bytes {
+        options.data_cache_bytes = Some(v);
     }
     options.validate().map_err(|err| {
         FfiError::new(
@@ -1486,9 +1567,13 @@ mod tests {
         assert_eq!(cutoff(r#"{"retain_n_versions":2}"#), now);
     }
 
-    fn compaction_options_from_json(json: &str) -> CompactionOptions {
+    fn try_compaction_options_from_json(json: &str) -> FfiResult<CompactionOptions> {
         let owned = CString::new(json).expect("json holds no interior nul");
-        parse_compaction_options_json(owned.as_ptr()).expect("options parse")
+        parse_compaction_options_json(owned.as_ptr())
+    }
+
+    fn compaction_options_from_json(json: &str) -> CompactionOptions {
+        try_compaction_options_from_json(json).expect("options parse")
     }
 
     #[test]
@@ -1517,5 +1602,89 @@ mod tests {
         assert_eq!(options.max_bytes_per_file, Some(4096));
         assert_eq!(options.num_threads, Some(4));
         assert_eq!(options.batch_size, Some(512));
+    }
+
+    #[test]
+    fn lance_15_behavior_options_are_forwarded() {
+        let options = compaction_options_from_json(
+            r#"{
+                "max_bytes_per_file": 8192,
+                "min_bytes_per_file": 4096,
+                "io_buffer_size": 1048576,
+                "index_remap_mode": "compact",
+                "compaction_mode": "try_binary_copy",
+                "binary_copy_read_batch_bytes": 32768,
+                "max_source_fragments": 7,
+                "max_source_rows": 10000,
+                "max_source_bytes": 8000000,
+                "source_budget_mode": "soft",
+                "excluded_fragment_ids": [1, 3],
+                "max_overlays_per_fragment": 0,
+                "data_storage_version": "2.2",
+                "max_data_files_per_fragment": 2,
+                "scope": "all",
+                "data_cache_bytes": 65536
+            }"#,
+        );
+
+        assert_eq!(options.min_bytes_per_file, Some(4096));
+        assert_eq!(options.io_buffer_size, Some(1048576));
+        assert_eq!(options.index_remap_mode, IndexRemapMode::Compact);
+        assert_eq!(options.compaction_mode, Some(CompactionMode::TryBinaryCopy));
+        assert_eq!(options.binary_copy_read_batch_bytes, Some(32768));
+        assert_eq!(options.max_source_fragments, Some(7));
+        assert_eq!(options.max_source_rows, Some(10000));
+        assert_eq!(options.max_source_bytes, Some(8000000));
+        assert_eq!(options.source_budget_mode, SourceBudgetMode::Soft);
+        assert_eq!(options.excluded_fragment_ids, vec![1, 3]);
+        assert_eq!(options.max_overlays_per_fragment, Some(0));
+        assert_eq!(
+            options.data_storage_version,
+            Some(lance_file::version::LanceFileVersion::V2_2)
+        );
+        assert_eq!(options.max_data_files_per_fragment, Some(2));
+        assert_eq!(options.scope, CompactionScope::All);
+        assert_eq!(options.data_cache_bytes, Some(65536));
+    }
+
+    #[test]
+    fn overlay_threshold_distinguishes_omitted_null_and_zero() {
+        let defaults = compaction_options_from_json("{}");
+        assert_eq!(
+            defaults.max_overlays_per_fragment,
+            CompactionOptions::default().max_overlays_per_fragment
+        );
+        assert_eq!(
+            compaction_options_from_json(r#"{"max_overlays_per_fragment": null}"#)
+                .max_overlays_per_fragment,
+            None
+        );
+        assert_eq!(
+            compaction_options_from_json(r#"{"max_overlays_per_fragment": 0}"#)
+                .max_overlays_per_fragment,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn invalid_lance_15_options_are_rejected() {
+        for json in [
+            r#"{"index_remap_mode":"invalid"}"#,
+            r#"{"compaction_mode":"invalid"}"#,
+            r#"{"source_budget_mode":"invalid"}"#,
+            r#"{"scope":"invalid"}"#,
+            r#"{"data_storage_version":"invalid"}"#,
+            r#"{"max_source_fragments":0}"#,
+            r#"{"max_source_rows":0}"#,
+            r#"{"max_source_bytes":0}"#,
+            r#"{"min_bytes_per_file":0}"#,
+            r#"{"max_data_files_per_fragment":0}"#,
+            r#"{"scope":"repack_columns"}"#,
+        ] {
+            assert!(
+                try_compaction_options_from_json(json).is_err(),
+                "expected rejection for {json}"
+            );
+        }
     }
 }

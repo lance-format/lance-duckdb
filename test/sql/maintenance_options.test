@@ -65,6 +65,16 @@ VACUUM LANCE '{TEST_DIR}/maintenance_options.lance' WITH (older_than_seconds = -
 older_than_seconds must be >= 0
 
 statement error
+ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (mode = NULL);
+----
+unsupported optimize mode: null
+
+statement error
+ALTER TABLE '{TEST_DIR}/maintenance_options.lance' OPTIMIZE INDEXES WITH (mode = NULL);
+----
+unsupported optimize mode: null
+
+statement error
 ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (mode = 'invalid');
 ----
 unsupported optimize mode: invalid

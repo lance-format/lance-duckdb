@@ -651,7 +651,7 @@ static string EscapeJsonString(const string &s) {
   return out;
 }
 
-enum class MaintenanceOptions { GENERAL, VACUUM, AUTO_CLEANUP };
+enum class MaintenanceOptions { GENERAL, COMPACT, VACUUM, AUTO_CLEANUP };
 static bool TryParseIntegerLiteral(const string &value, int64_t &out);
 
 static bool TryBuildOptionsJsonFromWithClause(
@@ -672,8 +672,9 @@ static bool TryBuildOptionsJsonFromWithClause(
 
   vector<string> kvs;
   idx_t consumed = 0;
-  if (!TryParseParenList(rest, kvs, consumed,
-                         kind == MaintenanceOptions::VACUUM)) {
+  const bool allow_lists =
+      kind == MaintenanceOptions::VACUUM || kind == MaintenanceOptions::COMPACT;
+  if (!TryParseParenList(rest, kvs, consumed, allow_lists)) {
     out_error = "WITH clause must be a parenthesized key=value list";
     return false;
   }
@@ -693,7 +694,8 @@ static bool TryBuildOptionsJsonFromWithClause(
     }
     auto key = TrimCopy(kv.substr(0, eq_pos));
     auto val = TrimCopy(kv.substr(eq_pos + 1));
-    if (kind != MaintenanceOptions::GENERAL) {
+    if (kind == MaintenanceOptions::VACUUM ||
+        kind == MaintenanceOptions::AUTO_CLEANUP) {
       key = StringUtil::Lower(key);
     }
     if (key.empty()) {
@@ -709,11 +711,17 @@ static bool TryBuildOptionsJsonFromWithClause(
     json += EscapeJsonString(key);
     json += "\":";
 
-    if (kind == MaintenanceOptions::VACUUM && key == "versions") {
+    const bool vacuum_versions =
+        kind == MaintenanceOptions::VACUUM && key == "versions";
+    if (vacuum_versions || (kind == MaintenanceOptions::COMPACT &&
+                            key == "excluded_fragment_ids")) {
       if (val.size() < 2 || val.front() != '[' || val.back() != ']' ||
           val.substr(1, val.size() - 2)
                   .find_first_not_of("0123456789, \t\n\r") != string::npos) {
-        out_error = "VACUUM versions must be a list of unsigned integers";
+        out_error = vacuum_versions
+                        ? "VACUUM versions must be a list of unsigned integers"
+                        : "OPTIMIZE excluded_fragment_ids must be a list of "
+                          "unsigned integers";
         return false;
       }
       json += val;
@@ -751,7 +759,10 @@ static bool TryBuildOptionsJsonFromWithClause(
     }
 
     auto v_lower = StringUtil::Lower(val);
-    if (v_lower == "true" || v_lower == "false") {
+    if (kind == MaintenanceOptions::COMPACT &&
+        key == "max_overlays_per_fragment" && v_lower == "null") {
+      json += "null";
+    } else if (v_lower == "true" || v_lower == "false") {
       json += v_lower;
     } else if (IsNumberLiteral(val)) {
       json += val;
@@ -932,7 +943,8 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     }
 
     string options_json;
-    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error)) {
+    if (!TryBuildOptionsJsonFromWithClause(rest, options_json, parse_error,
+                                           MaintenanceOptions::COMPACT)) {
       return ParserExtensionParseResult(parse_error);
     }
 

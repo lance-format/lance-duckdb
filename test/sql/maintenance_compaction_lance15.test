@@ -1,0 +1,309 @@
+# name: test/sql/maintenance_compaction_lance15.test
+# description: Lance 15 compaction options through the production SQL entry point
+# group: [sql]
+
+require lance
+
+# Every forwarded field must survive the C++ WITH parser and the Rust decoder.
+foreach option min_bytes_per_file=1048576 io_buffer_size=1048576 index_remap_mode='compact' compaction_mode='reencode' binary_copy_read_batch_bytes=65536 max_source_fragments=2 max_source_rows=16 max_source_bytes=4096 source_budget_mode='soft' excluded_fragment_ids=[0,1] max_overlays_per_fragment=0 data_storage_version='2.2' max_data_files_per_fragment=1 scope='all' data_cache_bytes=65536
+
+statement ok
+COPY (SELECT i::BIGINT AS id, 'v' || i::VARCHAR AS value FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_options.lance' (FORMAT lance, mode 'overwrite');
+
+loop i 1 4
+
+statement ok
+COPY (SELECT (16 * {i} + i)::BIGINT AS id, 'v' || (16 * {i} + i)::VARCHAR AS value FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_options.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+query TTT
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance'
+WITH (target_rows_per_fragment=1024, num_threads=1, {option});
+----
+compact	{TEST_DIR}/maintenance_l15_options.lance	<REGEX>:\{.*"fragments_removed".*\}
+
+query III
+SELECT count(*), count(DISTINCT id), sum(id)
+FROM '{TEST_DIR}/maintenance_l15_options.lance';
+----
+64	64	2016
+
+endloop
+
+# Explicit NULL disables the overlay-count trigger; omission retains Lance's default.
+foreach overlay_value 0 NULL
+
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_overlay_null.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+COPY (SELECT (i + 16)::BIGINT AS id FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_overlay_null.lance' (FORMAT lance, mode 'append');
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_overlay_null.lance'
+WITH (target_rows_per_fragment=1024, max_overlays_per_fragment={overlay_value});
+
+query II
+SELECT count(*), count(DISTINCT _rowid >> 32)
+FROM '{TEST_DIR}/maintenance_l15_overlay_null.lance';
+----
+32	1
+
+endloop
+
+# Independent fragment groups make source-admission limits observable.
+foreach budget max_source_fragments=2 max_source_rows=16
+
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(0, 8) r(i))
+TO '{TEST_DIR}/maintenance_l15_budget.lance' (FORMAT lance, mode 'overwrite');
+
+loop i 1 8
+
+statement ok
+COPY (
+  SELECT (64 * {i} + i)::BIGINT AS id
+  FROM range(CASE WHEN {i} IN (2, 5) THEN 64 ELSE 8 END) r(i)
+)
+TO '{TEST_DIR}/maintenance_l15_budget.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+query IIII
+SELECT count(*), count(DISTINCT id), sum(id), count(DISTINCT _rowid >> 32)
+FROM '{TEST_DIR}/maintenance_l15_budget.lance';
+----
+176	176	43624	8
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_budget.lance'
+WITH (target_rows_per_fragment=32, num_threads=1, {budget});
+
+query IIII
+SELECT count(*), count(DISTINCT id), sum(id), count(DISTINCT _rowid >> 32)
+FROM '{TEST_DIR}/maintenance_l15_budget.lance';
+----
+176	176	43624	7
+
+endloop
+
+# Hard mode rejects an over-budget indivisible task; soft mode guarantees progress.
+foreach budget_mode hard soft
+
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_byte_budget.lance' (FORMAT lance, mode 'overwrite');
+
+loop i 1 4
+
+statement ok
+COPY (SELECT (16 * {i} + i)::BIGINT AS id FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_byte_budget.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_byte_budget.lance'
+WITH (
+  target_rows_per_fragment=1024,
+  max_source_bytes=1,
+  source_budget_mode='{budget_mode}'
+);
+
+query II
+SELECT
+  count(DISTINCT _rowid >> 32) = CASE '{budget_mode}' WHEN 'hard' THEN 4 ELSE 1 END,
+  count(*) = 64
+FROM '{TEST_DIR}/maintenance_l15_byte_budget.lance';
+----
+1	1
+
+endloop
+
+# Excluded source fragments remain in place while the others compact.
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_excluded.lance' (FORMAT lance, mode 'overwrite');
+
+loop i 1 4
+
+statement ok
+COPY (SELECT (16 * {i} + i)::BIGINT AS id FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_excluded.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_excluded.lance'
+WITH (target_rows_per_fragment=1024, excluded_fragment_ids=[0, 1]);
+
+query II
+WITH fragments AS (
+  SELECT DISTINCT _rowid >> 32 AS id FROM '{TEST_DIR}/maintenance_l15_excluded.lance'
+)
+SELECT count(*), count(*) FILTER (WHERE id IN (0, 1)) FROM fragments;
+----
+3	2
+
+# Force the binary-copy path with an explicit read batch size.
+statement ok
+COPY (SELECT i::BIGINT AS id, 'v' || i::VARCHAR AS value FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_binary_copy.lance' (FORMAT lance, mode 'overwrite');
+
+loop i 1 4
+
+statement ok
+COPY (SELECT (16 * {i} + i)::BIGINT AS id, 'v' || (16 * {i} + i)::VARCHAR AS value FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_binary_copy.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_binary_copy.lance'
+WITH (
+  target_rows_per_fragment=1024,
+  compaction_mode='force_binary_copy',
+  binary_copy_read_batch_bytes=65536
+);
+
+query III
+SELECT count(*), sum(id), count(DISTINCT _rowid >> 32)
+FROM '{TEST_DIR}/maintenance_l15_binary_copy.lance';
+----
+64	2016	1
+
+# Rewrite a real 2.0 dataset as 2.2 and verify the compacted result.
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(0, 16) r(i))
+TO '{TEST_DIR}/maintenance_l15_version.lance'
+(FORMAT lance, mode 'overwrite', data_storage_version '2.0');
+
+loop i 1 4
+
+statement ok
+COPY (SELECT (16 * {i} + i)::BIGINT AS id FROM range(16) r(i))
+TO '{TEST_DIR}/maintenance_l15_version.lance' (FORMAT lance, mode 'append');
+
+endloop
+
+statement ok
+OPTIMIZE '{TEST_DIR}/maintenance_l15_version.lance'
+WITH (target_rows_per_fragment=1024, data_storage_version='2.2');
+
+query III
+SELECT count(*), sum(id), count(DISTINCT _rowid >> 32)
+FROM '{TEST_DIR}/maintenance_l15_version.lance';
+----
+64	2016	1
+
+# Scope fixtures contain two fragments, three data files per fragment, and a deletion.
+statement ok
+ATTACH '{TEST_DIR}' AS maintenance_l15_ns (TYPE LANCE);
+
+foreach scope rewrite_fragments repack_columns all
+
+statement ok
+CREATE OR REPLACE TABLE maintenance_l15_ns.main.scope_{scope} AS
+SELECT
+  i::BIGINT AS id,
+  'v' || i::VARCHAR AS value,
+  0::BIGINT AS double_id,
+  0::BIGINT AS triple_id
+FROM range(0, 32) r(i);
+
+statement ok
+INSERT INTO maintenance_l15_ns.main.scope_{scope}
+SELECT
+  i::BIGINT AS id,
+  'v' || i::VARCHAR AS value,
+  0::BIGINT AS double_id,
+  0::BIGINT AS triple_id
+FROM range(32, 64) r(i);
+
+statement ok
+UPDATE maintenance_l15_ns.main.scope_{scope}
+SET double_id = id * 2;
+
+statement ok
+UPDATE maintenance_l15_ns.main.scope_{scope}
+SET triple_id = id * 3;
+
+statement ok
+DELETE FROM maintenance_l15_ns.main.scope_{scope} WHERE id < 8;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE scope_{scope}_before AS
+SELECT
+  (SELECT count(*)::BIGINT FROM glob('{TEST_DIR}/scope_{scope}.lance/_versions/*')) AS versions,
+  (SELECT count(*)::BIGINT FROM glob('{TEST_DIR}/scope_{scope}.lance/data/*.lance')) AS data_files,
+  (SELECT list(fragment_id ORDER BY fragment_id) FROM (
+    SELECT DISTINCT _rowid >> 32 AS fragment_id FROM '{TEST_DIR}/scope_{scope}.lance'
+  )) AS fragment_ids;
+
+query I
+SELECT data_files = 6 FROM scope_{scope}_before;
+----
+1
+
+statement ok
+OPTIMIZE maintenance_l15_ns.main.scope_{scope}
+WITH (
+  target_rows_per_fragment=16,
+  max_data_files_per_fragment=1,
+  materialize_deletions=true,
+  scope='{scope}',
+  num_threads=1
+);
+
+query IIIII
+SELECT count(*), count(DISTINCT id), sum(id), sum(double_id), sum(triple_id)
+FROM maintenance_l15_ns.main.scope_{scope};
+----
+56	56	1988	3976	5964
+
+query I
+SELECT
+  (SELECT count(*)::BIGINT FROM glob('{TEST_DIR}/scope_{scope}.lance/_versions/*')) - versions
+  = CASE '{scope}' WHEN 'repack_columns' THEN 1 WHEN 'rewrite_fragments' THEN 2 ELSE 3 END
+FROM scope_{scope}_before;
+----
+1
+
+query I
+SELECT
+  (fragment_ids = (SELECT list(fragment_id ORDER BY fragment_id) FROM (
+    SELECT DISTINCT _rowid >> 32 AS fragment_id FROM '{TEST_DIR}/scope_{scope}.lance'
+  ))) = ('{scope}' = 'repack_columns')
+FROM scope_{scope}_before;
+----
+1
+
+endloop
+
+statement ok
+DETACH maintenance_l15_ns;
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (compaction_mode='invalid');
+----
+compact_files option compaction_mode
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (max_source_rows=0);
+----
+compact_files options validate
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (excluded_fragment_ids=[0, 'x']);
+----
+OPTIMIZE excluded_fragment_ids must be a list of unsigned integers
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_l15_options.lance' WITH (compaction_mode=NULL);
+----
+compact_files option compaction_mode

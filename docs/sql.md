@@ -995,13 +995,76 @@ OPTIMIZE 'path/to/dataset.lance' WITH (
   target_rows_per_fragment = 1048576,
   max_rows_per_group = 1024,
   max_bytes_per_file = 0,
+  min_bytes_per_file = 1048576,
   materialize_deletions = true,
   materialize_deletions_threshold = 0.1,
   num_threads = 0,
   batch_size = 0,
-  defer_index_remap = false
+  io_buffer_size = 1048576,
+  defer_index_remap = false,
+  index_remap_mode = 'direct',
+  compaction_mode = 'try_binary_copy',
+  binary_copy_read_batch_bytes = 16777216,
+  max_source_fragments = 100,
+  max_source_rows = 1000000,
+  max_source_bytes = 1073741824,
+  source_budget_mode = 'soft',
+  excluded_fragment_ids = [3, 7],
+  max_overlays_per_fragment = 10,
+  data_storage_version = '2.2',
+  max_data_files_per_fragment = 1,
+  scope = 'all',
+  data_cache_bytes = 8388608
 );
 ```
+
+Options are forwarded to Lance's compaction planner. The enum values are:
+- `index_remap_mode`: `compact` or `direct`.
+- `compaction_mode`: `reencode`, `try_binary_copy`, or `force_binary_copy`.
+- `source_budget_mode`: `hard` or `soft`.
+- `scope`: `all`, `rewrite_fragments`, or `repack_columns`.
+
+`excluded_fragment_ids` is a numeric list. `data_storage_version` accepts Lance
+version selectors such as `2.0`, `2.1`, `2.2`, `stable`, and `next`. The
+selector sets the format of files written by this run. Other files keep their
+format, and future writes keep the dataset's default. See the
+[Lance 15 format options](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/optimize/planning.rs#L307-L324).
+`io_buffer_size` controls compaction I/O buffering, while `data_cache_bytes`
+controls the output writer's column-data cache. `binary_copy_read_batch_bytes`
+sets the read batch size used by binary copy.
+
+For compatibility, zero means "use the Lance default" for
+`target_rows_per_fragment`, `max_rows_per_group`, `max_bytes_per_file`,
+`num_threads`, and `batch_size`. This conversion does not apply to newer
+options: Lance rejects zero source budgets, `min_bytes_per_file = 0`, and
+`max_data_files_per_fragment = 0`. For `max_overlays_per_fragment`, omission
+keeps the Lance default, zero selects every fragment with an overlay, and
+explicit `NULL` disables the overlay-count trigger.
+
+The `max_source_fragments`, `max_source_rows`, and `max_source_bytes` options
+bound the source tasks admitted by one OPTIMIZE call; they do not split an
+indivisible task. Hard mode rejects an over-budget first task. Soft mode admits
+that task so the call can make progress, then stops if it exceeds a budget.
+Source bytes include data and overlay files, but not separate Blob v2 payload
+files.
+
+Lance considers a fragment for column repacking when its live data-file count
+exceeds `max_data_files_per_fragment`. The threshold is unset by default, which
+disables repacking. Set it to at least 1 when using `scope = 'repack_columns'`.
+See the [Lance 15 repack criteria](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/optimize/planning.rs#L282-L306).
+
+The scope determines which operations Lance commits.
+
+| Scope | Work | Lance transaction sequence |
+|---|---|---|
+| `rewrite_fragments` | Rewrite selected fragments and materialize deletions | `ReserveFragments`, then `Rewrite` |
+| `repack_columns` | Repack data files without rewriting fragment identities or deletion files | `DataReplacement` |
+| `all` | Rewrite first, then repack the remaining fragments | `ReserveFragments`, `Rewrite`, then `DataReplacement` |
+
+With `scope = 'all'`, Lance commits the rewrite first and the repack separately.
+After an error or cancellation, the rewrite may already be visible. Reopen the
+latest snapshot and rerun `OPTIMIZE` so Lance plans the remaining work against
+that snapshot. See the [Lance 15 commit order and retry contract](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/optimize/commit.rs#L124-L135).
 
 Returns:
 - `Operation` (`compact`)
