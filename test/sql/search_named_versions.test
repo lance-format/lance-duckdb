@@ -78,6 +78,18 @@ does not exist
 statement ok
 COPY (SELECT 99 AS id, [0,0]::FLOAT[2] AS vec) TO '{TEST_DIR}/docs.lance' (FORMAT lance, mode 'overwrite');
 
+# The head has vec again. Bind the prepared search to version 4's schema.
+statement ok
+ALTER TABLE ns.main.docs CREATE TAG 'Release' AT VERSION 4;
+
+statement error
+EXECUTE nearest;
+----
+column vec does not exist in schema
+
+statement ok
+ALTER TABLE ns.main.docs DROP TAG 'Release';
+
 statement ok
 ALTER TABLE ns.main.docs CREATE TAG 'Release' AT VERSION 5;
 
