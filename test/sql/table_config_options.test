@@ -1,0 +1,254 @@
+# name: test/sql/table_config_options.test
+# description: ALTER TABLE SET/RESET table options and lance_config() inspection
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/table_config_ns' AS cfg_ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE cfg_ns.main.t AS SELECT 1::BIGINT AS id, 'a' AS label;
+
+# Newly created table has no dataset config entries.
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+
+query I
+SELECT count(*) FROM lance_versions('cfg_ns.main.t');
+----
+1
+
+# Multi-key SET commits atomically (advances dataset version by 1) and casts scalars to VARCHAR.
+statement ok
+ALTER TABLE cfg_ns.main.t SET (
+  'lance.compaction.target_rows_per_fragment' = 1048576,
+  'lance.compaction.materialize_deletions' = true,
+  'custom.note' = 'hello world'
+);
+
+query I
+SELECT count(*) FROM lance_versions('cfg_ns.main.t');
+----
+2
+
+# lance_config returns entries sorted by key, for both attached table and dataset path.
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+custom.note	hello world
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+query TT
+SELECT key, value FROM lance_config('{TEST_DIR}/table_config_ns/t.lance');
+----
+custom.note	hello world
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+# Unquoted dotted keys and constant expressions are also supported.
+statement ok
+ALTER TABLE cfg_ns.main.t SET (
+  lance.add_columns.batch_size = (64 * 2),
+  'custom.note' = 'updated'
+);
+
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+custom.note	updated
+lance.add_columns.batch_size	128
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+# Special characters (tabs, newlines, quotes) round-trip cleanly.
+statement ok
+ALTER TABLE cfg_ns.main.t SET (
+  'custom.special' = concat('a', chr(9), '"b"', chr(10), 'c')
+);
+
+query I
+SELECT value = concat('a', chr(9), '"b"', chr(10), 'c')
+FROM lance_config('cfg_ns.main.t')
+WHERE key = 'custom.special';
+----
+true
+
+# RESET removes only the named keys and preserves all others in a single commit.
+statement ok
+ALTER TABLE cfg_ns.main.t RESET (
+  'custom.special',
+  lance.add_columns.batch_size
+);
+
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+custom.note	updated
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+# Resetting a non-existent key is a safe no-op.
+statement ok
+ALTER TABLE cfg_ns.main.t RESET ('does.not.exist');
+
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+custom.note	updated
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+# Config persists across DETACH / ATTACH and is visible via auto_cleanup interoperability.
+statement ok
+ALTER TABLE cfg_ns.main.t SET (
+  'lance.auto_cleanup.interval' = 5,
+  'lance.auto_cleanup.older_than' = '1d'
+);
+
+statement ok
+DETACH cfg_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/table_config_ns' AS cfg_ns (TYPE LANCE);
+
+query TT
+SHOW MAINTENANCE ON cfg_ns.main.t;
+----
+enabled	true
+interval	5
+older_than	1d
+
+# RESET does not wipe unrelated keys such as auto_cleanup.
+statement ok
+ALTER TABLE cfg_ns.main.t RESET ('custom.note');
+
+query TT
+SELECT key, value FROM lance_config('cfg_ns.main.t');
+----
+lance.auto_cleanup.interval	5
+lance.auto_cleanup.older_than	1d
+lance.compaction.materialize_deletions	true
+lance.compaction.target_rows_per_fragment	1048576
+
+# Read-only transactions allow lance_config.
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+query I
+SELECT count(*) FROM lance_config('cfg_ns.main.t');
+----
+4
+
+statement ok
+ROLLBACK;
+
+# Explicit transactions reject ALTER TABLE SET / RESET.
+statement ok
+BEGIN TRANSACTION;
+
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.tx' = '1');
+----
+Lance DDL does not support explicit transactions yet
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION;
+
+statement error
+ALTER TABLE cfg_ns.main.t RESET ('lance.auto_cleanup.interval');
+----
+Lance DDL does not support explicit transactions yet
+
+statement ok
+ROLLBACK;
+
+# NULL value and omitted value in SET are rejected.
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.null' = NULL);
+----
+cannot be NULL
+
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.omitted');
+----
+cannot be NULL
+
+# RESET with a value is rejected.
+statement error
+ALTER TABLE cfg_ns.main.t RESET ('custom.note' = 'x');
+----
+cannot set any value
+
+# Empty key is rejected.
+statement error
+ALTER TABLE cfg_ns.main.t SET ('' = 'x');
+----
+key cannot be empty
+
+# Mixed-case keys preserve exact spelling on SET and RESET.
+statement ok
+ALTER TABLE cfg_ns.main.t SET ('custom.MixedCase' = 'KeepCase');
+
+query T
+SELECT value FROM lance_config('cfg_ns.main.t') WHERE key = 'custom.MixedCase';
+----
+KeepCase
+
+statement ok
+ALTER TABLE cfg_ns.main.t RESET ('custom.MixedCase');
+
+query I
+SELECT count(*) FROM lance_config('cfg_ns.main.t') WHERE key = 'custom.MixedCase';
+----
+0
+
+# Duplicate keys in a single SET statement are rejected.
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.dup' = '1', 'custom.dup' = '2');
+----
+Duplicate option
+
+# Non-constant / column reference and volatile expressions in SET are rejected.
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.bad' = id);
+----
+cannot contain column names
+
+statement error
+ALTER TABLE cfg_ns.main.t SET ('custom.vol' = random());
+----
+must be a constant expression
+
+# Values containing embedded NUL bytes survive SET, lance_config(), and RESET intact.
+statement ok
+ALTER TABLE cfg_ns.main.t SET ('custom.nul' = concat('before', chr(0), 'after'));
+
+query III
+SELECT length(value), strlen(value), value = concat('before', chr(0), 'after')
+FROM lance_config('cfg_ns.main.t')
+WHERE key = 'custom.nul';
+----
+12	12	true
+
+statement ok
+ALTER TABLE cfg_ns.main.t RESET ('custom.nul');
+
+query I
+SELECT count(*) FROM lance_config('cfg_ns.main.t') WHERE key = 'custom.nul';
+----
+0
+
+# Missing dataset path fails clearly in lance_config.
+statement error
+SELECT * FROM lance_config('{TEST_DIR}/missing_config_target.lance');
+----
+missing_config_target
+
+statement ok
+DETACH cfg_ns;

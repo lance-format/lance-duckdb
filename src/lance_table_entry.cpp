@@ -22,6 +22,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/column_binding.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
@@ -709,6 +710,112 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
                                                          column.c_str(), 1);
       if (rc != 0) {
         throw IOException("Failed to drop NOT NULL in Lance dataset: " +
+                          display_uri + LanceFormatErrorSuffix());
+      }
+      break;
+    }
+    case AlterTableType::SET_TABLE_OPTIONS: {
+      auto &set_options = info.Cast<SetTableOptionsInfo>();
+      auto binder = Binder::CreateBinder(context);
+      ConstantBinder expr_binder(*binder, context, "ALTER TABLE SET");
+
+      vector<string> owned_keys;
+      vector<string> owned_values;
+      owned_keys.reserve(set_options.table_options.size());
+      owned_values.reserve(set_options.table_options.size());
+
+      for (auto &entry : set_options.table_options) {
+        const auto &key = entry.first;
+        if (key.empty()) {
+          throw InvalidInputException("Table option key cannot be empty");
+        }
+        if (!entry.second) {
+          throw InvalidInputException(
+              "Table option '%s' requires a non-NULL value; use ALTER TABLE "
+              "... RESET to remove it",
+              key);
+        }
+        if (entry.second->HasParameter()) {
+          throw NotImplementedException(
+              "Parameters are not supported in ALTER TABLE ... SET (...)");
+        }
+        auto expr_copy = entry.second->Copy();
+        auto bound_expr = expr_binder.Bind(expr_copy);
+        if (!bound_expr->IsFoldable() || bound_expr->IsVolatile()) {
+          throw BinderException(
+              "Table option '%s' must be a constant expression", key);
+        }
+        auto val = ExpressionExecutor::EvaluateScalar(context, *bound_expr);
+        if (val.IsNull()) {
+          throw InvalidInputException(
+              "Table option '%s' cannot be NULL; use ALTER TABLE ... RESET to "
+              "remove it",
+              key);
+        }
+        owned_keys.push_back(key);
+        owned_values.push_back(
+            StringValue::Get(val.DefaultCastAs(LogicalType::VARCHAR)));
+      }
+
+      vector<const char *> key_ptrs;
+      vector<size_t> key_lens;
+      vector<const char *> val_ptrs;
+      vector<size_t> val_lens;
+      key_ptrs.reserve(owned_keys.size());
+      key_lens.reserve(owned_keys.size());
+      val_ptrs.reserve(owned_values.size());
+      val_lens.reserve(owned_values.size());
+      for (idx_t i = 0; i < owned_keys.size(); i++) {
+        key_ptrs.push_back(owned_keys[i].data());
+        key_lens.push_back(owned_keys[i].size());
+        val_ptrs.push_back(owned_values[i].data());
+        val_lens.push_back(owned_values[i].size());
+      }
+
+      LanceInterruptScope interrupt_scope(context);
+      auto rc = lance_dataset_update_config_batch(
+          dataset.get(), key_ptrs.empty() ? nullptr : key_ptrs.data(),
+          key_lens.empty() ? nullptr : key_lens.data(),
+          val_ptrs.empty() ? nullptr : val_ptrs.data(),
+          val_lens.empty() ? nullptr : val_lens.data(), key_ptrs.size());
+      if (rc != 0) {
+        throw IOException("Failed to update Lance dataset config: " +
+                          display_uri + LanceFormatErrorSuffix());
+      }
+      break;
+    }
+    case AlterTableType::RESET_TABLE_OPTIONS: {
+      auto &reset_options = info.Cast<ResetTableOptionsInfo>();
+      vector<string> owned_keys;
+      owned_keys.reserve(reset_options.table_options.size());
+
+      for (const auto &option : reset_options.table_options) {
+        const auto &key = option.GetIdentifierName();
+        if (key.empty()) {
+          throw InvalidInputException("Table option key cannot be empty");
+        }
+        owned_keys.push_back(key);
+      }
+
+      vector<const char *> key_ptrs;
+      vector<size_t> key_lens;
+      vector<const char *> val_ptrs(owned_keys.size(), nullptr);
+      vector<size_t> val_lens(owned_keys.size(), 0);
+      key_ptrs.reserve(owned_keys.size());
+      key_lens.reserve(owned_keys.size());
+      for (const auto &key : owned_keys) {
+        key_ptrs.push_back(key.data());
+        key_lens.push_back(key.size());
+      }
+
+      LanceInterruptScope interrupt_scope(context);
+      auto rc = lance_dataset_update_config_batch(
+          dataset.get(), key_ptrs.empty() ? nullptr : key_ptrs.data(),
+          key_lens.empty() ? nullptr : key_lens.data(),
+          val_ptrs.empty() ? nullptr : val_ptrs.data(),
+          val_lens.empty() ? nullptr : val_lens.data(), key_ptrs.size());
+      if (rc != 0) {
+        throw IOException("Failed to reset Lance dataset config: " +
                           display_uri + LanceFormatErrorSuffix());
       }
       break;
