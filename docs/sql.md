@@ -461,6 +461,7 @@ Positional arguments:
 - `uri` (VARCHAR): Dataset root path, object store URI (e.g. `s3://...`), or an attached Lance table name.
 - `vector_column` (VARCHAR): Vector column name.
 - `query_vector`: Non-empty query vector. `FLOAT[dim]` / `DOUBLE[dim]` are preferred; `FLOAT[]` / `DOUBLE[]` are also accepted and cast to float32. To pass a `UTINYINT[]` or `UTINYINT[dim]` query, use a dataset path, an object store URI, or a directory-attached table with an explicit `version`. Binary vector columns use Hamming distance. On floating-point columns, UINT8 follows the ordinary numeric cast to float32.
+- For a multi-vector column such as `FLOAT[dim][]`, either signature accepts a nested query such as `[[1, 0], [0, 1]]::FLOAT[][]`. Each query token must have the column's dimension. For exact cosine MaxSim, set `distance_type = 'cosine'` and `use_index = false`. With an eligible cosine index, omitting the metric uses that index's cosine distances. Fusion uses the resulting document distance in `_distance`.
 - `text_column` (VARCHAR): Text column name.
 - `query` (VARCHAR): Query string, or a structured query in the four-argument form.
 

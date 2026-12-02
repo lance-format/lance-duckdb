@@ -1525,11 +1525,9 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
             }
             return lance_create_hybrid_stream_ir(
                 dataset, bind_data.vector_column.c_str(),
-                bind_data.vector_query.data(), bind_data.vector_query.size(),
-                bind_data.vector_query.ffi_element_type(),
-                bind_data.TextColumnArg(), bind_data.text_query.c_str(),
-                bind_data.k, bind_data.nprobes, bind_data.refine_factor,
-                bind_data.ef,
+                bind_data.vector_query.knn_query(), bind_data.TextColumnArg(),
+                bind_data.text_query.c_str(), bind_data.k, bind_data.nprobes,
+                bind_data.refine_factor, bind_data.ef,
                 bind_data.distance_type.empty()
                     ? nullptr
                     : bind_data.distance_type.c_str(),
@@ -2101,7 +2099,8 @@ LanceSearchBindToString(const LanceSearchBindData &bind_data) {
     if (!bind_data.structured_query) {
       result["Lance Text Column"] = bind_data.text_column;
     }
-    result["Lance Vector Query Dim"] = to_string(bind_data.vector_query.size());
+    result["Lance Vector Query Dim"] =
+        to_string(bind_data.vector_query.dimension());
     result["Lance Text Query"] = bind_data.text_query;
     result["Lance Nprobes"] = to_string(bind_data.nprobes);
     result["Lance Refine Factor"] = to_string(bind_data.refine_factor);
@@ -2279,59 +2278,27 @@ static void RegisterLanceHybridSearch(ExtensionLoader &loader) {
     fun.get_metrics = LanceSearchGetMetrics;
   };
 
-  TableFunction hybrid_f32("lance_hybrid_search",
-                           {LogicalType::VARCHAR, LogicalType::VARCHAR,
-                            LogicalType::LIST(LogicalType::FLOAT),
-                            LogicalType::VARCHAR, LogicalType::VARCHAR},
-                           LanceSearchFunc, LanceHybridBind,
-                           LanceSearchInitGlobal, LanceSearchLocalInit);
-  configure(hybrid_f32);
-  loader.RegisterFunction(hybrid_f32);
+  for (const auto &query_type :
+       {LogicalType::LIST(LogicalType::FLOAT),
+        LogicalType::LIST(LogicalType::DOUBLE),
+        LogicalType::LIST(LogicalType::UTINYINT),
+        LogicalType::LIST(LogicalType::LIST(LogicalType::FLOAT)),
+        LogicalType::LIST(LogicalType::LIST(LogicalType::DOUBLE))}) {
+    vector<LogicalType> args = {LogicalType::VARCHAR, LogicalType::VARCHAR,
+                                query_type, LogicalType::VARCHAR};
+    TableFunction structured("lance_hybrid_search", args, LanceSearchFunc,
+                             LanceHybridBind, LanceSearchInitGlobal,
+                             LanceSearchLocalInit);
+    configure(structured);
+    loader.RegisterFunction(structured);
 
-  TableFunction hybrid_f64("lance_hybrid_search",
-                           {LogicalType::VARCHAR, LogicalType::VARCHAR,
-                            LogicalType::LIST(LogicalType::DOUBLE),
-                            LogicalType::VARCHAR, LogicalType::VARCHAR},
-                           LanceSearchFunc, LanceHybridBind,
-                           LanceSearchInitGlobal, LanceSearchLocalInit);
-  configure(hybrid_f64);
-  loader.RegisterFunction(hybrid_f64);
-
-  TableFunction hybrid_u8("lance_hybrid_search",
-                          {LogicalType::VARCHAR, LogicalType::VARCHAR,
-                           LogicalType::LIST(LogicalType::UTINYINT),
-                           LogicalType::VARCHAR, LogicalType::VARCHAR},
-                          LanceSearchFunc, LanceHybridBind,
-                          LanceSearchInitGlobal, LanceSearchLocalInit);
-  configure(hybrid_u8);
-  loader.RegisterFunction(hybrid_u8);
-
-  TableFunction hybrid_structured_f32(
-      "lance_hybrid_search",
-      {LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::LIST(LogicalType::FLOAT), LogicalType::VARCHAR},
-      LanceSearchFunc, LanceHybridBind, LanceSearchInitGlobal,
-      LanceSearchLocalInit);
-  configure(hybrid_structured_f32);
-  loader.RegisterFunction(hybrid_structured_f32);
-
-  TableFunction hybrid_structured_f64(
-      "lance_hybrid_search",
-      {LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::LIST(LogicalType::DOUBLE), LogicalType::VARCHAR},
-      LanceSearchFunc, LanceHybridBind, LanceSearchInitGlobal,
-      LanceSearchLocalInit);
-  configure(hybrid_structured_f64);
-  loader.RegisterFunction(hybrid_structured_f64);
-
-  TableFunction hybrid_structured_u8(
-      "lance_hybrid_search",
-      {LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::LIST(LogicalType::UTINYINT), LogicalType::VARCHAR},
-      LanceSearchFunc, LanceHybridBind, LanceSearchInitGlobal,
-      LanceSearchLocalInit);
-  configure(hybrid_structured_u8);
-  loader.RegisterFunction(hybrid_structured_u8);
+    args.push_back(LogicalType::VARCHAR);
+    TableFunction text("lance_hybrid_search", args, LanceSearchFunc,
+                       LanceHybridBind, LanceSearchInitGlobal,
+                       LanceSearchLocalInit);
+    configure(text);
+    loader.RegisterFunction(text);
+  }
 }
 
 void RegisterLanceSearch(ExtensionLoader &loader) {

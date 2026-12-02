@@ -521,13 +521,12 @@ void *lance_create_namespace_scan_stream_ir(
 
 void *lance_get_hybrid_schema(void *dataset);
 void *lance_create_hybrid_stream_ir(
-    void *dataset, const char *vector_column, const void *query_values,
-    size_t query_len, uint8_t query_element_type, const char *text_column,
-    const char *text_query, uint64_t k, uint64_t nprobes,
-    uint64_t refine_factor, uint64_t ef, const char *distance_type,
-    const char **columns, size_t columns_len, const uint8_t *filter_ir,
-    size_t filter_ir_len, uint8_t prefilter, uint8_t use_index, float alpha,
-    uint32_t oversample_factor);
+    void *dataset, const char *vector_column, LanceKnnQuery query,
+    const char *text_column, const char *text_query, uint64_t k,
+    uint64_t nprobes, uint64_t refine_factor, uint64_t ef,
+    const char *distance_type, const char **columns, size_t columns_len,
+    const uint8_t *filter_ir, size_t filter_ir_len, uint8_t prefilter,
+    uint8_t use_index, float alpha, uint32_t oversample_factor);
 
 // Index DDL / metadata
 int32_t lance_dataset_create_index(void *dataset, const char *index_name,

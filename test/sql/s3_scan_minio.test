@@ -61,7 +61,7 @@ SELECT id FROM lance_fts('s3://{LANCE_S3_BUCKET}/{LANCE_S3_SEARCH_DATASET_PREFIX
 
 statement ok
 COPY (
-  SELECT id, tokens::FLOAT[2][] AS emb
+  SELECT id, tokens::FLOAT[2][] AS emb, CASE WHEN id = 23 THEN 'orchid' ELSE 'fir' END AS body
   FROM (VALUES (12, [[1, 0], [0, 1]]), (23, [[1, 0], [1, 0]]),
                (34, [[-1, 0], [0, -1]])) docs(id, tokens)
 ) TO 's3://{LANCE_S3_BUCKET}/{LANCE_S3_MULTIVECTOR_DATASET_PREFIX}' (FORMAT lance, mode 'overwrite');
@@ -76,6 +76,18 @@ ORDER BY _distance;
 12	0.0
 23	2.0
 34	4.0
+
+statement ok
+CREATE INDEX hybrid_body ON 's3://{LANCE_S3_BUCKET}/{LANCE_S3_MULTIVECTOR_DATASET_PREFIX}' (body) USING INVERTED;
+
+query IRI
+SELECT id, _distance, _score IS NOT NULL FROM lance_hybrid_search(
+  's3://{LANCE_S3_BUCKET}/{LANCE_S3_MULTIVECTOR_DATASET_PREFIX}', 'emb', [[1, 0], [0, 1]]::FLOAT[][],
+  'body', 'orchid', k = 3, use_index = false, distance_type = 'cosine') ORDER BY id;
+----
+12	0.0	false
+23	1.0	true
+34	2.0	false
 
 query I
 SELECT count(*) FROM lance_fts(

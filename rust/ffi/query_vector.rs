@@ -48,7 +48,7 @@ impl LanceKnnQuery {
     }
 }
 
-pub(crate) unsafe fn query_array(
+unsafe fn query_array(
     query_values: *const c_void,
     query_len: usize,
     element_type: u8,
