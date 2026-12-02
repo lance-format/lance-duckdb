@@ -1107,8 +1107,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
 
     if (ConsumeKeyword(rest, "set")) {
       if (!ConsumeKeyword(rest, "auto_cleanup")) {
-        return ParserExtensionParseResult(
-            "ALTER TABLE ... SET AUTO_CLEANUP is required");
+        return ParserExtensionParseResult();
       }
 
       auto out = make_uniq<LanceMaintenanceParseData>(
@@ -1130,8 +1129,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
 
     if (ConsumeKeyword(rest, "unset")) {
       if (!ConsumeKeyword(rest, "auto_cleanup")) {
-        return ParserExtensionParseResult(
-            "ALTER TABLE ... UNSET AUTO_CLEANUP is required");
+        return ParserExtensionParseResult();
       }
       if (!TrimCopy(rest).empty()) {
         return ParserExtensionParseResult("unexpected trailing tokens");

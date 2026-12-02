@@ -235,6 +235,10 @@ int32_t lance_dataset_update_table_metadata(void *dataset, const char *key,
                                             const char *value);
 int32_t lance_dataset_set_auto_cleanup(void *dataset, const char *options_json,
                                        const char **out_metrics);
+int32_t lance_dataset_update_config_batch(void *dataset, const char **keys,
+                                          const size_t *key_lens,
+                                          const char **values,
+                                          const size_t *value_lens, size_t len);
 int32_t lance_dataset_update_schema_metadata(void *dataset, const char *key,
                                              const char *value);
 int32_t lance_dataset_update_field_metadata(void *dataset,
@@ -256,6 +260,17 @@ int32_t lance_dataset_cleanup_old_versions_with_options(
     void *dataset, const char *options_json, uint8_t has_uncommitted_writes,
     const char **out_metrics_json);
 
+typedef struct LanceConfigEntry {
+  const char *key;
+  size_t key_len;
+  const char *value;
+  size_t value_len;
+} LanceConfigEntry;
+
+int32_t lance_dataset_list_config_entries(void *dataset,
+                                          LanceConfigEntry **out_entries,
+                                          size_t *out_len);
+void lance_free_config_entries(LanceConfigEntry *ptr, size_t len);
 const char *lance_dataset_list_config(void *dataset);
 const char *lance_dataset_list_table_metadata(void *dataset);
 const char *lance_dataset_list_schema_metadata(void *dataset);

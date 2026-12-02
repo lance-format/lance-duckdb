@@ -103,7 +103,10 @@ def main() -> None:
         registered = Path(tmp) / "registered-v3.manifest"
         head.rename(registered)
         registry_on, registry_off = (Path(tmp) / name for name in ("enable.csv", "disable.csv"))
+        config_unmanaged = Path(tmp) / "config_unmanaged.lance"
+        shutil.copytree(dataset_b, config_unmanaged)
         version_lookups: list[int] = []
+        version_creates: list[tuple[str, dict[str, object]]] = []
         registry_head = {
             "version": 3,
             "manifest_path": registered.resolve().as_posix().lstrip("/"),
@@ -152,6 +155,15 @@ def main() -> None:
                 elif "/default$switch/" in path and path.endswith("/describe"):
                     swapped = True
                     response = {"location": dataset_a}
+                elif "/default$config_unmanaged/" in path and path.endswith("/describe"):
+                    response = {"location": str(config_unmanaged.resolve()), "schema": SCHEMA}
+                elif "/default$authority/" in path and path.endswith("/version/create"):
+                    version_creates.append((path, json.loads(body)))
+                    status, response = 403, {
+                        "code": 15,
+                        "error": "Forbidden",
+                        "message": "version create denied",
+                    }
                 elif "/default$authority/" in path and path.endswith("/version/list"):
                     response: object = {"versions": [registry_head]}
                 elif "/default$authority/" in path and path.endswith("/version/describe"):
@@ -518,6 +530,58 @@ def main() -> None:
                     registry_head.update(original)
             finally:
                 head.unlink()
+
+            # ALTER TABLE ... SET/RESET on an unmanaged REST table applies
+            # multi-key updates and resets and persists across fresh attachments.
+            duckdb(
+                attach
+                + "ALTER TABLE ns.main.config_unmanaged SET ("
+                + "'custom.alpha' = 'one', 'custom.beta' = 2, 'custom.gamma' = true); "
+                + "SELECT key, value FROM lance_config('ns.main.config_unmanaged') ORDER BY key;",
+                "custom.alpha|one\ncustom.beta|2\ncustom.gamma|true",
+            )
+            duckdb(
+                attach
+                + "ALTER TABLE ns.main.config_unmanaged RESET ('custom.alpha', 'custom.gamma'); "
+                + "SELECT key, value FROM lance_config('ns.main.config_unmanaged') ORDER BY key;",
+                "custom.beta|2",
+            )
+            duckdb(
+                attach + "SELECT key, value FROM lance_config('ns.main.config_unmanaged') ORDER BY key;",
+                "custom.beta|2",
+            )
+
+            # ALTER TABLE ... SET on a managed REST table commits through
+            # /version/create; a 403 rejects the ALTER and leaves the published
+            # version and config untouched for fresh attachments.
+            duckdb(
+                attach
+                + "SET lance_namespace_query_table=false; "
+                + "SELECT (SELECT id FROM ns.main.authority), "
+                + "(SELECT count(*) FROM lance_config('ns.main.authority'));",
+                "3|0",
+            )
+            version_creates.clear()
+            duckdb(
+                attach + "ALTER TABLE ns.main.authority SET ('custom.managed' = 'denied');",
+                expected_error="Failed to update Lance dataset config",
+            )
+            if len(version_creates) != 1:
+                raise RuntimeError(f"Expected one /version/create request, saw {version_creates}")
+            create_path, create_body = version_creates[0]
+            if (
+                "/default$authority/" not in create_path
+                or create_body.get("id") != ["default", "authority"]
+                or create_body.get("version") != 4
+            ):
+                raise RuntimeError(f"Unexpected /version/create request: {create_path} {create_body}")
+            duckdb(
+                attach
+                + "SET lance_namespace_query_table=false; "
+                + "SELECT (SELECT id FROM ns.main.authority), "
+                + "(SELECT count(*) FROM lance_config('ns.main.authority'));",
+                "3|0",
+            )
 
             # Reading the directory's v2 head does not need its older v1 manifest.
             oldest = max((authority_table / "_versions").glob("*.manifest"))

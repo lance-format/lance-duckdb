@@ -911,6 +911,38 @@ Notes:
 - `ALTER COLUMN ... SET NOT NULL` and `DROP NOT NULL` update Lance nullability metadata.
   `SET NOT NULL` rejects a column containing NULL values; subsequent writes enforce the constraint.
 
+### Table configuration
+
+Read and update dataset-level configuration entries stored in Lance `manifest.config`:
+
+```sql
+ATTACH 'path/to/dir' AS ns (TYPE LANCE);
+
+-- Set or overwrite one or more configuration keys in a single commit.
+ALTER TABLE ns.main.my_table SET (
+  'lance.compaction.target_rows_per_fragment' = 1048576,
+  'lance.auto_cleanup.interval' = 20
+);
+
+-- Inspect all configured entries (sorted by key).
+SELECT key, value FROM lance_config('ns.main.my_table');
+SELECT key, value FROM lance_config('path/to/dataset.lance');
+
+-- Remove specific keys without affecting other entries.
+ALTER TABLE ns.main.my_table RESET (
+  'lance.compaction.target_rows_per_fragment'
+);
+
+DETACH ns;
+```
+
+Notes:
+- `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)` operate on attached Lance tables and require autocommit.
+- Both statements apply all specified keys in a single atomic Lance commit with merge/delete semantics: keys not listed in the statement remain unchanged.
+- Option values in `SET (...)` must be constant expressions and are stored as `VARCHAR`. `NULL` values are rejected; use `RESET (...)` to remove a key.
+- `SET (...)` and `RESET (...)` pass raw key-value pairs directly to Lance, where values are stored as strings and validation follows Lance's timing. For example, in Lance 15.0.0 a malformed raw `lance.auto_cleanup.interval` value can commit and fail later when the cleanup hook runs (see [lance-format/lance#11739](https://github.com/lance-format/lance/issues/11739)); use [`SET/UNSET AUTO_CLEANUP`](#auto-cleanup-configuration) for validated auto-cleanup settings.
+- `lance_config` is read-only, accepts either a dataset path string literal or an attached Lance table name, and returns `(key VARCHAR, value VARCHAR)` sorted lexicographically by `key`.
+
 ## Index DDL
 
 The extension supports index DDL targeting a dataset path.

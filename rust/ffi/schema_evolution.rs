@@ -980,6 +980,141 @@ pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
     }
 }
 
+unsafe fn bytes_to_str<'a>(
+    ptr: *const c_char,
+    len: usize,
+    name: &'static str,
+) -> FfiResult<&'a str> {
+    if ptr.is_null() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            format!("{name} is null"),
+        ));
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes)
+        .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("{name} utf8: {err}")))
+}
+
+fn alloc_utf8_bytes(s: &str) -> (*const c_char, usize) {
+    if s.is_empty() {
+        return (ptr::null(), 0);
+    }
+    let boxed: Box<[u8]> = s.as_bytes().to_vec().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8 as *const c_char;
+    (ptr, len)
+}
+
+unsafe fn free_utf8_bytes(ptr: *const c_char, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `ptr` and `len` were produced by `alloc_utf8_bytes`.
+    let slice_ptr = ptr::slice_from_raw_parts_mut(ptr as *mut u8, len);
+    unsafe {
+        drop(Box::from_raw(slice_ptr));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_update_config_batch(
+    dataset: *mut c_void,
+    keys: *const *const c_char,
+    key_lens: *const usize,
+    values: *const *const c_char,
+    value_lens: *const usize,
+    len: usize,
+) -> i32 {
+    match dataset_update_config_batch_inner(dataset, keys, key_lens, values, value_lens, len) {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+fn dataset_update_config_batch_inner(
+    dataset: *mut c_void,
+    keys: *const *const c_char,
+    key_lens: *const usize,
+    values: *const *const c_char,
+    value_lens: *const usize,
+    len: usize,
+) -> FfiResult<()> {
+    // SAFETY: Caller passes a valid dataset handle created by lance_open_dataset*.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    if len == 0 {
+        return Ok(());
+    }
+    if keys.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "keys is null"));
+    }
+    if key_lens.is_null() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "key_lens is null",
+        ));
+    }
+    if values.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "values is null"));
+    }
+
+    // SAFETY: Caller guarantees `keys`, `key_lens`, and `values` have `len` elements.
+    let key_ptrs = unsafe { std::slice::from_raw_parts(keys, len) };
+    let key_len_slice = unsafe { std::slice::from_raw_parts(key_lens, len) };
+    let val_ptrs = unsafe { std::slice::from_raw_parts(values, len) };
+    let val_len_slice = if value_lens.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees non-null `value_lens` has `len` elements.
+        Some(unsafe { std::slice::from_raw_parts(value_lens, len) })
+    };
+
+    let mut owned: Vec<(String, Option<String>)> = Vec::with_capacity(len);
+    for i in 0..len {
+        let key_ptr = key_ptrs[i];
+        let key_len = key_len_slice[i];
+        // SAFETY: `key_ptr` is valid for `key_len` UTF-8 bytes.
+        let key = unsafe { bytes_to_str(key_ptr, key_len, "config key")? };
+        if key.is_empty() {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "config key must be non-empty",
+            ));
+        }
+        let val_ptr = val_ptrs[i];
+        let value = if val_ptr.is_null() {
+            None
+        } else {
+            let val_len = val_len_slice
+                .ok_or_else(|| FfiError::new(ErrorCode::InvalidArgument, "value_lens is null"))?[i];
+            // SAFETY: Non-null `val_ptr` is valid for `val_len` UTF-8 bytes.
+            Some(unsafe { bytes_to_str(val_ptr, val_len, "config value")? }.to_string())
+        };
+        owned.push((key.to_string(), value));
+    }
+
+    let mut ds = (*handle.dataset).clone();
+    let updates: Vec<(&str, Option<&str>)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    match runtime::block_on(async { ds.update_config(updates).await }) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(FfiError::new(
+            ErrorCode::DatasetUpdateConfig,
+            format!("dataset update_config: {err}"),
+        )),
+        Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_update_schema_metadata(
     dataset: *mut c_void,
@@ -1287,6 +1422,122 @@ fn dataset_cleanup_old_versions_with_options_struct(
             format!("dataset cleanup_old_versions: {err}"),
         )),
         Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+    }
+}
+
+#[repr(C)]
+pub struct LanceConfigEntry {
+    pub key: *const c_char,
+    pub key_len: usize,
+    pub value: *const c_char,
+    pub value_len: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_list_config_entries(
+    dataset: *mut c_void,
+    out_entries: *mut *mut LanceConfigEntry,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_entries.is_null() {
+        // SAFETY: Caller provides a valid writable pointer for out_entries.
+        unsafe {
+            ptr::write_unaligned(out_entries, ptr::null_mut());
+        }
+    }
+    if !out_len.is_null() {
+        // SAFETY: Caller provides a valid writable pointer for out_len.
+        unsafe {
+            ptr::write_unaligned(out_len, 0);
+        }
+    }
+    match dataset_list_config_entries_inner(dataset, out_entries, out_len) {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+fn dataset_list_config_entries_inner(
+    dataset: *mut c_void,
+    out_entries: *mut *mut LanceConfigEntry,
+    out_len: *mut usize,
+) -> FfiResult<()> {
+    if out_entries.is_null() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "out_entries is null",
+        ));
+    }
+    if out_len.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
+    }
+
+    // SAFETY: Caller passes a valid dataset handle created by lance_open_dataset*.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    let mut pairs: Vec<(&str, &str)> = handle
+        .dataset
+        .config()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    if pairs.is_empty() {
+        // SAFETY: `out_entries` and `out_len` are verified non-null above.
+        unsafe {
+            ptr::write_unaligned(out_entries, ptr::null_mut());
+            ptr::write_unaligned(out_len, 0);
+        }
+        return Ok(());
+    }
+
+    let entries: Vec<LanceConfigEntry> = pairs
+        .into_iter()
+        .map(|(k, v)| {
+            let (key, key_len) = alloc_utf8_bytes(k);
+            let (value, value_len) = alloc_utf8_bytes(v);
+            LanceConfigEntry {
+                key,
+                key_len,
+                value,
+                value_len,
+            }
+        })
+        .collect();
+
+    let mut boxed = entries.into_boxed_slice();
+    let len = boxed.len();
+    let data = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+
+    // SAFETY: `out_entries` and `out_len` are verified non-null above.
+    unsafe {
+        ptr::write_unaligned(out_entries, data);
+        ptr::write_unaligned(out_len, len);
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_free_config_entries(ptr: *mut LanceConfigEntry, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` and `len` were produced by `lance_dataset_list_config_entries`.
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(ptr, len);
+        for entry in slice.iter() {
+            free_utf8_bytes(entry.key, entry.key_len);
+            free_utf8_bytes(entry.value, entry.value_len);
+        }
+        let boxed = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len));
+        drop(boxed);
     }
 }
 
@@ -1686,5 +1937,261 @@ mod tests {
                 "expected rejection for {json}"
             );
         }
+    }
+
+    fn create_test_dataset(uri: &str) -> *mut c_void {
+        use arrow_array::{Int32Array, RecordBatchIterator};
+        use lance::dataset::{WriteMode, WriteParams};
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
+        let params = WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        };
+        runtime::block_on(Dataset::write(reader, uri, Some(params)))
+            .unwrap()
+            .unwrap();
+
+        let c_uri = CString::new(uri).unwrap();
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        handle
+    }
+
+    fn list_config_entries(handle: *mut c_void) -> Vec<(String, String)> {
+        let mut entries: *mut LanceConfigEntry = ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: `handle` is valid; `entries` and `len` are valid out pointers.
+        let rc = unsafe { lance_dataset_list_config_entries(handle, &mut entries, &mut len) };
+        assert_eq!(rc, 0);
+        let mut result = Vec::with_capacity(len);
+        if len > 0 {
+            // SAFETY: `entries` points to `len` initialized `LanceConfigEntry` items.
+            let slice = unsafe { std::slice::from_raw_parts(entries, len) };
+            for item in slice {
+                let k = if item.key_len == 0 {
+                    String::new()
+                } else {
+                    // SAFETY: `item.key` is valid for `item.key_len` UTF-8 bytes.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(item.key.cast::<u8>(), item.key_len) };
+                    std::str::from_utf8(bytes).unwrap().to_string()
+                };
+                let v = if item.value_len == 0 {
+                    String::new()
+                } else {
+                    // SAFETY: `item.value` is valid for `item.value_len` UTF-8 bytes.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(item.value.cast::<u8>(), item.value_len)
+                    };
+                    std::str::from_utf8(bytes).unwrap().to_string()
+                };
+                result.push((k, v));
+            }
+        }
+        // SAFETY: `entries` and `len` were returned by `lance_dataset_list_config_entries`.
+        unsafe { lance_free_config_entries(entries, len) };
+        result
+    }
+
+    fn update_config_batch_raw(handle: *mut c_void, updates: &[(&str, Option<&str>)]) -> i32 {
+        let key_ptrs: Vec<*const c_char> = updates
+            .iter()
+            .map(|(k, _)| k.as_ptr().cast::<c_char>())
+            .collect();
+        let key_lens: Vec<usize> = updates.iter().map(|(k, _)| k.len()).collect();
+        let val_ptrs: Vec<*const c_char> = updates
+            .iter()
+            .map(|(_, v)| match v {
+                Some(s) => s.as_ptr().cast::<c_char>(),
+                None => ptr::null(),
+            })
+            .collect();
+        let val_lens: Vec<usize> = updates.iter().map(|(_, v)| v.map_or(0, str::len)).collect();
+        // SAFETY: All pointers and lengths match `updates.len()`.
+        unsafe {
+            lance_dataset_update_config_batch(
+                handle,
+                if key_ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    key_ptrs.as_ptr()
+                },
+                if key_lens.is_empty() {
+                    ptr::null()
+                } else {
+                    key_lens.as_ptr()
+                },
+                if val_ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    val_ptrs.as_ptr()
+                },
+                if val_lens.is_empty() {
+                    ptr::null()
+                } else {
+                    val_lens.as_ptr()
+                },
+                updates.len(),
+            )
+        }
+    }
+
+    #[test]
+    fn update_config_batch_merges_resets_and_preserves_special_chars() {
+        let dir = std::env::temp_dir().join(format!(
+            "lance_duckdb_config_batch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uri = dir.join("ds.lance");
+        let uri_str = uri.to_str().unwrap();
+
+        let handle = create_test_dataset(uri_str);
+        assert!(list_config_entries(handle).is_empty());
+
+        // Seed an unrelated key before the batch update.
+        assert_eq!(
+            update_config_batch_raw(handle, &[("lance.auto_cleanup.interval", Some("20"))]),
+            0
+        );
+
+        // Reopen to observe latest version before batch update.
+        // SAFETY: Valid handle.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+        let c_uri = CString::new(uri_str).unwrap();
+        // SAFETY: Valid C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let version_before = runtime::block_on(Dataset::open(uri_str))
+            .unwrap()
+            .unwrap()
+            .version()
+            .version;
+
+        // Batch set multiple keys (including tabs, newlines, quotes, empty value,
+        // and embedded NUL bytes in both keys and values) in one commit.
+        assert_eq!(
+            update_config_batch_raw(
+                handle,
+                &[
+                    ("z.special", Some("line1\t\"quoted\"\nline2")),
+                    ("lance.compaction.target_rows_per_fragment", Some("1048576")),
+                    ("a.empty", Some("")),
+                    ("a.prefix", Some("keep")),
+                    ("a.prefix\0suffix", Some("before\0after")),
+                ],
+            ),
+            0
+        );
+
+        let version_after_set = runtime::block_on(Dataset::open(uri_str))
+            .unwrap()
+            .unwrap()
+            .version()
+            .version;
+        assert_eq!(version_after_set, version_before + 1);
+
+        // Reopen and verify sorted entries + preserved unrelated key and embedded NULs.
+        // SAFETY: Valid handle.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+        // SAFETY: Valid C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert_eq!(
+            list_config_entries(handle),
+            vec![
+                ("a.empty".to_string(), "".to_string()),
+                ("a.prefix".to_string(), "keep".to_string()),
+                ("a.prefix\0suffix".to_string(), "before\0after".to_string()),
+                ("lance.auto_cleanup.interval".to_string(), "20".to_string()),
+                (
+                    "lance.compaction.target_rows_per_fragment".to_string(),
+                    "1048576".to_string()
+                ),
+                (
+                    "z.special".to_string(),
+                    "line1\t\"quoted\"\nline2".to_string()
+                ),
+            ]
+        );
+
+        // Reset the embedded-NUL key and compaction key; prefix key and unrelated keys stay intact.
+        assert_eq!(
+            update_config_batch_raw(
+                handle,
+                &[
+                    ("lance.compaction.target_rows_per_fragment", None),
+                    ("a.prefix\0suffix", None),
+                ],
+            ),
+            0
+        );
+
+        // SAFETY: Valid handle.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+        // SAFETY: Valid C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert_eq!(
+            list_config_entries(handle),
+            vec![
+                ("a.empty".to_string(), "".to_string()),
+                ("a.prefix".to_string(), "keep".to_string()),
+                ("lance.auto_cleanup.interval".to_string(), "20".to_string()),
+                (
+                    "z.special".to_string(),
+                    "line1\t\"quoted\"\nline2".to_string()
+                ),
+            ]
+        );
+
+        // Verify entries with embedded NULs written directly by Lance Rust API read back intact.
+        {
+            let mut ds = runtime::block_on(Dataset::open(uri_str)).unwrap().unwrap();
+            runtime::block_on(async {
+                ds.update_config([("direct\0key", Some("direct\0val"))])
+                    .await
+            })
+            .unwrap()
+            .unwrap();
+        }
+        // SAFETY: Valid handle.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+        // SAFETY: Valid C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(list_config_entries(handle)
+            .contains(&("direct\0key".to_string(), "direct\0val".to_string())));
+
+        // Empty batch is a no-op and does not advance dataset version.
+        let version_before_noop = runtime::block_on(Dataset::open(uri_str))
+            .unwrap()
+            .unwrap()
+            .version()
+            .version;
+        assert_eq!(update_config_batch_raw(handle, &[]), 0);
+        let version_after_noop = runtime::block_on(Dataset::open(uri_str))
+            .unwrap()
+            .unwrap()
+            .version()
+            .version;
+        assert_eq!(version_after_noop, version_before_noop);
+
+        // Empty key is rejected.
+        assert_eq!(update_config_batch_raw(handle, &[("", Some("v"))]), -1);
+
+        // SAFETY: Valid handle.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
