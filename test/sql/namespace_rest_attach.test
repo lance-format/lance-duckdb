@@ -53,5 +53,10 @@ SELECT id FROM lance_fts('ns.main."{LANCE_NAMESPACE_TABLE}"', 'text', 'orchid', 
 ----
 Search by version requires a dataset path, URI or directory-attached Lance table
 
+statement error
+SELECT id FROM lance_fts('ns.main."{LANCE_NAMESPACE_TABLE}"', 'text', 'orchid', version = 'tag:release');
+----
+Search by version requires a dataset path, URI or directory-attached Lance table
+
 statement ok
 DETACH ns;

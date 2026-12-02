@@ -1,0 +1,92 @@
+# name: test/sql/search_named_versions.test
+# description: search the schema, indexes and rows of a named snapshot
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT i AS id, [i,0]::FLOAT[2] AS vec, CASE i WHEN 1 THEN 'iris' ELSE 'fir' END AS body
+      FROM range(128) t(i)) TO '{TEST_DIR}/docs.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX archived_vec ON '{TEST_DIR}/docs.lance' (vec) USING IVF_FLAT WITH (num_partitions = 1);
+
+statement ok
+CREATE INDEX archived_text ON '{TEST_DIR}/docs.lance' (body) USING INVERTED;
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE, DEFAULT_TABLE 'docs');
+
+statement ok
+ALTER TABLE ns.main.docs CREATE TAG 'Release' AT VERSION 3;
+
+statement ok
+PREPARE nearest AS SELECT id FROM lance_vector_search('{TEST_DIR}/docs.lance', 'vec', [0,0]::FLOAT[2],
+    version = 'tag:Release', k = 1, use_index = false);
+
+query I
+EXECUTE nearest;
+----
+0
+
+statement ok
+COPY (SELECT 99 AS id) TO '{TEST_DIR}/docs.lance' (FORMAT lance, mode 'overwrite');
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_vector_search('ns', 'vec', [0,0]::FLOAT[2],
+    version = 'tag:Release', k = 1, explain_verbose = true);
+----
+physical_plan	<REGEX>:[\s\S]*ANNSubIndex: name=archived_vec[\s\S]*
+
+query II
+SELECT p.id, p._score = n._score AND p._rowid = n._rowid
+FROM lance_fts('{TEST_DIR}/docs.lance', 'body', 'iris', version = 'branch:main:3') p,
+     lance_fts('ns.docs', '{"match":{"terms":"iris"}}', version = 'tag:Release') n;
+----
+1	true
+
+query II
+WITH archived AS (
+    SELECT id, _rowid AS rid, _distance, _score, _hybrid_score FROM lance_hybrid_search(
+        'ns.main.docs', 'vec', [0,0]::FLOAT[2], 'body', 'iris', k = 4, version = 3)),
+named AS (
+    SELECT id, _rowid AS rid, _distance, _score, _hybrid_score FROM lance_hybrid_search(
+        '{TEST_DIR}/docs.lance', 'vec', [0,0]::FLOAT[2], '{"match":{"terms":"iris"}}',
+        k = 4, version = 'tag:Release'))
+SELECT (SELECT count(*) FROM named), count(*) FROM (FROM named EXCEPT ALL FROM archived);
+----
+4	0
+
+statement error
+SELECT * FROM lance_fts('ns.docs', 'body', 'iris', version = 'branch:missing');
+----
+branch missing does not exist
+
+statement error
+SELECT * FROM lance_vector_search('{TEST_DIR}/docs.lance', 'vec', [0,0], version = 'tag:Release' || chr(0));
+----
+cannot contain a NUL byte
+
+statement ok
+ALTER TABLE ns.main.docs DROP TAG 'Release';
+
+statement error
+EXECUTE nearest;
+----
+does not exist
+
+statement ok
+COPY (SELECT 99 AS id, [0,0]::FLOAT[2] AS vec) TO '{TEST_DIR}/docs.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ALTER TABLE ns.main.docs CREATE TAG 'Release' AT VERSION 5;
+
+query I
+EXECUTE nearest;
+----
+99
+
+query I fresh
+SELECT id FROM lance_vector_search('ns.docs', 'vec', [0,0]::FLOAT[2], version = 'branch:main', k = 1);
+----
+99

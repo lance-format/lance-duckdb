@@ -798,21 +798,21 @@ static void CheckLanceTableColumns(ClientContext &context,
   CheckLanceWriteSchema(schema_root.arrow_schema);
 }
 
-// The namespace is authoritative; these entries are an in-memory metadata
-// cache, not DuckDB native storage. Queries pin every generation they bind so a
-// refresh, ALTER or DROP cannot destroy an entry still used by another
-// executing plan.
-static string ResolveDirectoryRoot(const string &root, bool resolve_links) {
+static string ResolveSnapshotPath(const string &path, bool resolve_links) {
   std::unique_ptr<const char, decltype(&lance_free_string)> value(
-      lance_directory_snapshot_root(root.c_str(), resolve_links),
+      lance_directory_snapshot_root(path.c_str(), resolve_links),
       lance_free_string);
   if (!value) {
-    throw IOException("Failed to resolve Lance directory root%s",
+    throw IOException("Failed to resolve Lance snapshot path%s",
                       LanceFormatErrorSuffix());
   }
   return value.get();
 }
 
+// The namespace is authoritative; these entries are an in-memory metadata
+// cache, not DuckDB native storage. Queries pin every generation they bind so a
+// refresh, ALTER or DROP cannot destroy an entry still used by another
+// executing plan.
 class LanceCatalogQueryState final : public ClientContextState {
 public:
   struct DirectoryNames {
@@ -843,13 +843,13 @@ public:
     }
   }
 
-  string DirectoryRoot(ClientContext &context, const string &root) {
+  string SnapshotPath(ClientContext &context, const string &root) {
     BeginSnapshotBinding(context);
     auto found = directory_roots.find(root);
     if (found == directory_roots.end()) {
       // Hold the target of a local directory symlink for the whole statement.
       found =
-          directory_roots.emplace(root, ResolveDirectoryRoot(root, true)).first;
+          directory_roots.emplace(root, ResolveSnapshotPath(root, true)).first;
     }
     return found->second;
   }
@@ -882,6 +882,25 @@ private:
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
 };
+
+string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
+  auto locator = ResolveSnapshotPath(path, false);
+  auto &fs = FileSystem::GetFileSystem(context);
+  if (!fs.IsPathAbsolute(locator)) {
+    return locator;
+  }
+  auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  // Share the parent with a directory attachment even if a symlink changes
+  // between binding the path search and the attached scan.
+  auto name = fs.ExtractName(locator);
+  if (!name.empty()) {
+    auto parent = ResolveSnapshotPath(
+        locator.substr(0, locator.size() - name.size()), false);
+    locator = fs.JoinPath(state->SnapshotPath(context, parent), name);
+  }
+  return state->SnapshotPath(context, locator);
+}
 
 static optional_ptr<CatalogEntry>
 PinLanceCatalogEntry(ClientContext &context,
@@ -1409,22 +1428,11 @@ private:
     auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
         "lance_catalog_entries");
     auto ns = *directory_ns;
-    ns.root = state->DirectoryRoot(context, ns.snapshot_root);
-    vector<const char *> key_ptrs, value_ptrs;
-    BuildStorageOptionPointerArrays(ns.option_keys, ns.option_values, key_ptrs,
-                                    value_ptrs);
-    std::unique_ptr<const char, decltype(&lance_free_string)> identity(
-        lance_directory_snapshot_identity(
-            ns.root.c_str(),
-            StringUtil::Lower(name.GetIdentifierName()).c_str(),
-            key_ptrs.data(), value_ptrs.data(), key_ptrs.size()),
-        lance_free_string);
-    if (!identity) {
-      throw IOException("Failed to identify Lance directory table%s",
-                        LanceFormatErrorSuffix());
-    }
-    auto binding_key = LanceBuildResolvedPathDatasetCacheKey(
-        identity.get(), ns.option_keys, ns.option_values);
+    ns.root = state->SnapshotPath(context, ns.snapshot_root);
+    // The namespace appends the table name before Lance parses the URL.
+    auto binding_key = LanceBuildSnapshotDatasetCacheKey(
+        ns.root + "/" + StringUtil::Lower(name.GetIdentifierName()) + ".lance",
+        ns.option_keys, ns.option_values);
     auto &names = state->DirectoryName(binding_key, name);
     const bool named = LanceTableEntry::NamedAtReference(at) != nullptr;
     auto bind = [&](const string &physical_name,
@@ -2560,7 +2568,7 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
     directory_ns = make_shared_ptr<LanceDirectoryNamespaceConfig>();
     // Bind a relative historical locator at ATTACH. Resolve symlinks when
     // binding each statement and retain the original URI for catalog output.
-    directory_ns->snapshot_root = ResolveDirectoryRoot(open_root, false);
+    directory_ns->snapshot_root = ResolveSnapshotPath(open_root, false);
     directory_ns->root = std::move(open_root);
     directory_ns->option_keys = std::move(option_keys);
     directory_ns->option_values = std::move(option_values);

@@ -52,6 +52,13 @@ SELECT id FROM lance_vector_search(
 ----
 1
 
+query I rowsort
+SELECT id FROM lance_fts('s3://{LANCE_S3_BUCKET}/{LANCE_S3_SEARCH_DATASET_PREFIX}',
+  'text', 'puppy', version = 'branch:main:2');
+----
+1
+3
+
 statement ok
 COPY (
   SELECT id, tokens::FLOAT[2][] AS emb

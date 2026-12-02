@@ -65,15 +65,10 @@ pub unsafe extern "C" fn lance_directory_snapshot_root(
     }
 }
 
-// The namespace appends the table name before Lance parses the URL. Keep the
-// locator used to open it separate from the key used to pin it in a statement.
-fn directory_snapshot_identity(
-    root: &str,
-    name: &str,
-    options: &HashMap<String, String>,
-) -> String {
-    let Ok(url) = url::Url::parse(&format!("{root}/{name}.lance")) else {
-        return root.to_owned();
+// Compute the binding key using the provider that will open the original locator.
+fn snapshot_identity(locator: &str, options: &HashMap<String, String>) -> String {
+    let Ok(url) = url::Url::parse(locator) else {
+        return locator.to_owned();
     };
     static REGISTRY: LazyLock<ObjectStoreRegistry> = LazyLock::new(ObjectStoreRegistry::default);
     let Some(provider) = REGISTRY.get_provider(url.scheme()) else {
@@ -120,18 +115,16 @@ fn directory_snapshot_identity(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_directory_snapshot_identity(
-    root: *const c_char,
-    name: *const c_char,
+pub unsafe extern "C" fn lance_snapshot_identity(
+    locator: *const c_char,
     option_keys: *const *const c_char,
     option_values: *const *const c_char,
     options_len: usize,
 ) -> *const c_char {
     let identity = || -> FfiResult<String> {
-        let root = unsafe { cstr_to_str(root, "root")? };
-        let name = unsafe { cstr_to_str(name, "name")? };
+        let locator = unsafe { cstr_to_str(locator, "locator")? };
         let options = parse_storage_options(option_keys, option_values, options_len)?;
-        Ok(directory_snapshot_identity(root, name, &options))
+        Ok(snapshot_identity(locator, &options))
     };
     match identity() {
         Ok(identity) => {
@@ -449,7 +442,7 @@ mod tests {
     #[test]
     fn snapshot_identity_uses_provider_paths_and_keeps_routing_information() {
         let options = HashMap::new();
-        let key = |root: &str| directory_snapshot_identity(root, "t", &options);
+        let key = |root: &str| snapshot_identity(&format!("{root}/t.lance"), &options);
         assert_eq!(
             key("shared-memory://a/root"),
             key("shared-memory://a/x/../root/.")
@@ -477,8 +470,8 @@ mod tests {
             let nested = format!("{bucket}/x/y");
             assert_eq!(key(&encoded), key(&nested));
             assert_ne!(
-                directory_snapshot_identity(&encoded, "t", &opendal),
-                directory_snapshot_identity(&nested, "t", &opendal)
+                snapshot_identity(&format!("{encoded}/t.lance"), &opendal),
+                snapshot_identity(&format!("{nested}/t.lance"), &opendal)
             );
         }
     }

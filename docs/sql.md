@@ -338,7 +338,7 @@ Positional arguments:
 For a multi-vector column such as `FLOAT[dim][]`, a dataset path or URI also accepts a nested query such as `[[1, 0], [0, 1]]::FLOAT[][]`. Each inner vector represents one query token and must have the column's dimension. The search returns one row per matching document. For exact cosine MaxSim, set `distance_type = 'cosine'` and `use_index = false`. The distance sums each query token's smallest cosine distance to any token in the document. With `use_index = true`, Lance selects an eligible index. If `distance_type` is omitted, an indexed query uses the index metric and an exact search uses its native default.
 
 Named parameters:
-- `version` (optional): A positive integer in the `BIGINT` range, for example `version = 3`. Dataset paths, object store URIs and directory-attached names such as `'ns.main.items'` support this option. The vector index, output columns, row IDs and distances come from that version. Omit it to search the current version. An unavailable version or a versioned search of a managed REST table raises an error.
+- `version` (optional): Select a snapshot by positive integer in the `BIGINT` range, or by a case-sensitive Lance reference such as `'tag:release'`, `'branch:dev'` or `'branch:dev:3'`. Dataset paths, object store URIs and directory-attached names such as `'ns.main.items'` support this option. The vector index, output columns, row IDs and distances come from that snapshot. A new statement resolves a tag or branch head again. Omit the option to search the current version. An unavailable snapshot or a versioned search of a managed REST table raises an error.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage when available.
 - `nprobs` (BIGINT, optional): Number of IVF partitions to probe when using a vector index. Must be > 0. Only affects IVF-based vector indices.
@@ -401,7 +401,7 @@ Positional arguments:
 - `query` (VARCHAR): Query string, or a structured query in the two-argument form.
 
 Named parameters:
-- `version` (optional): Search a fixed version of a dataset path, object store URI or directory-attached table, as in `lance_vector_search`. Both FTS signatures use that version's text columns, index and term statistics to compute `_score`. Omit it to search the current version. Managed REST tables reject this option.
+- `version` (optional): Select a numeric version, tag or branch of a dataset path, object store URI or directory-attached table, as in `lance_vector_search`. Both FTS signatures use that snapshot's text columns, index and term statistics to compute `_score`. Omit it to search the current version. Managed REST tables reject this option.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
 - `filter` (VARCHAR, optional): Filter expression for an attached Lance table.
@@ -465,7 +465,7 @@ Positional arguments:
 - `query` (VARCHAR): Query string, or a structured query in the four-argument form.
 
 Named parameters:
-- `version` (optional): A positive integer selecting a snapshot of a dataset path, object store URI or directory-attached table. Vector and text retrieval, fusion and output rows all use that snapshot. Omit it to search the current version. An unavailable version or a versioned search of a managed REST table raises an error.
+- `version` (optional): Select a numeric version, tag or branch of a dataset path, object store URI or directory-attached table, as in `lance_vector_search`. Vector and text retrieval, fusion and output rows all use that snapshot. Omit it to search the current version. An unavailable snapshot or a versioned search of a managed REST table raises an error.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `nprobs` (BIGINT, optional): Number of IVF partitions to probe when using a vector index. Must be > 0. Only affects IVF-based vector indices.
 - `refine_factor` (BIGINT, optional): Refine factor for the vector branch. Must be > 0.

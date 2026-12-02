@@ -91,11 +91,10 @@ int32_t lance_dataset_checkout_named_ref(void *dataset, const char *reference,
 int32_t lance_dataset_uses_stable_row_ids(void *dataset,
                                           uint8_t *out_uses_stable_row_ids);
 const char *lance_directory_snapshot_root(const char *root, bool resolve_links);
-const char *lance_directory_snapshot_identity(const char *root,
-                                              const char *name,
-                                              const char **option_keys,
-                                              const char **option_values,
-                                              size_t options_len);
+const char *lance_snapshot_identity(const char *locator,
+                                    const char **option_keys,
+                                    const char **option_values,
+                                    size_t options_len);
 int32_t lance_dir_namespace_list_tables(const char *root,
                                         const char **option_keys,
                                         const char **option_values,
