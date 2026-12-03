@@ -115,7 +115,7 @@ statement ok
 RESET debug_verify_serializer;
 
 query I
-SELECT timestamp = getvariable('second_commit')::TIMESTAMPTZ
+SELECT epoch_us(timestamp) = epoch_ns(getvariable('second_commit')) // 1000
 FROM lance_versions('{TEST_DIR}/m.lance') ORDER BY version DESC LIMIT 1;
 ----
 true
