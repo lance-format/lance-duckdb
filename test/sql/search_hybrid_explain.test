@@ -1,0 +1,65 @@
+# name: test/sql/search_hybrid_explain.test
+# description: Hybrid search reports both native candidate plans and their execution metrics
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT i AS id, [i, 0]::FLOAT[2] AS vec,
+             CASE WHEN i = 17 THEN 'orchid' ELSE 'rose' END AS body
+      FROM range(128) t(i)) TO '{TEST_DIR}/hybrid_explain.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX candidates ON '{TEST_DIR}/hybrid_explain.lance' (vec)
+USING IVF_FLAT WITH (num_partitions = 1, metric_type = 'l2');
+
+statement ok
+CREATE MACRO hits(indexed) AS TABLE
+    SELECT * FROM lance_hybrid_search('{TEST_DIR}/hybrid_explain.lance', 'vec',
+        [17,0]::FLOAT[2], 'body', 'orchid', k=2, oversample_factor=3, use_index=indexed);
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM hits(true);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Plan \(Bind\)":[\s\S]*ANNSubIndex: name=candidates, k=6[\s\S]*"Lance FTS Plan \(Bind\)":[\s\S]*FlatMatchQuery: column=body[\s\S]*
+
+statement ok
+CREATE INDEX words ON '{TEST_DIR}/hybrid_explain.lance' (body) USING INVERTED;
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM hits(false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Plan \(Bind\)":[\s\S]*KNNVectorDistance[\s\S]*"Lance FTS Plan \(Bind\)":[\s\S]*" *MatchQuery: column=body[\s\S]*
+
+# Pushed predicates may contain a NUL in their SQL literal. Both plans must be displayable.
+statement ok
+CREATE MACRO filtered_hits() AS TABLE
+    SELECT * FROM lance_hybrid_search('test/data/search_test_data.lance', 'vec',
+        [1,0,0,0]::FLOAT[4], 'text', 'puppy', k=2, prefilter=true);
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM filtered_hits() WHERE keywords = 'xx' || chr(0) || 'yy';
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Plan \(Bind\)":[\s\S]*xx[^\n]*yy[\s\S]*"Lance FTS Plan \(Bind\)":[\s\S]*xx[^\n]*yy[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM filtered_hits() WHERE keywords = 'xx' || chr(0) || 'yy';
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Vector Plan":[\s\S]*xx[^\n]*yy[\s\S]*"Lance FTS Plan":[\s\S]*xx[^\n]*yy[\s\S]*
+
+# The physical table filter is available when the candidate scans execute.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM filtered_hits() WHERE id IS NOT DISTINCT FROM 3;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Vector Plan":[\s\S]*id IS NOT DISTINCT FROM Int64\(3\)[\s\S]*"Lance FTS Plan":[\s\S]*id IS NOT DISTINCT FROM Int64\(3\)[\s\S]*
+
+# The current dataset no longer has either index. Profile a structured search on v3.
+statement ok
+COPY (SELECT 1 AS id) TO '{TEST_DIR}/hybrid_explain.lance' (FORMAT lance, mode 'overwrite');
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/hybrid_explain.lance', 'vec', [17,0]::FLOAT[2],
+    '{"match":{"terms":"orchid","column":"body"}}', version=3, k=2, oversample_factor=3);
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Vector Plan":[\s\S]*ANNSubIndex:[^\n]*name=candidates, k=6[^\n]*output_rows=6,[\s\S]*"Lance FTS Plan":[\s\S]*MatchQuery:[^\n]*column=body[^\n]*output_rows=1,[\s\S]*

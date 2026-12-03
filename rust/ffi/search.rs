@@ -2,14 +2,15 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch};
+use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_array::builder::Float32Builder;
 use arrow_array::{Float32Array, UInt64Array};
-use lance::dataset::scanner::Scanner;
+use futures::TryStreamExt;
+use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner};
+use lance_datafusion::exec::{execute_plan, format_plan};
 use lance_index::scalar::inverted::query::FtsQuery;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_linalg::distance::DistanceType;
 
 use crate::constants::{DISTANCE_COLUMN, HYBRID_SCORE_COLUMN, ROW_ID_COLUMN, SCORE_COLUMN};
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
@@ -20,9 +21,9 @@ use super::projection;
 use super::query_vector::{validate_query_vector, LanceKnnQuery};
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
-    apply_scanner_filter, cstr_to_str, nonzero_u64_to_i64, nonzero_u64_to_usize,
-    optional_cstr_array, optional_cstr_to_str, optional_distance_type, parse_optional_filter_ir,
-    to_c_string, FfiError, FfiResult,
+    apply_scanner_filter, cstr_to_str, export_string_list, nonzero_u64_to_i64,
+    nonzero_u64_to_usize, optional_cstr_array, optional_cstr_to_str, optional_distance_type,
+    parse_optional_filter_ir, to_c_string, write_string_list, FfiError, FfiResult, LanceStringList,
 };
 
 #[no_mangle]
@@ -296,11 +297,10 @@ fn get_hybrid_schema_inner(dataset: *mut c_void) -> FfiResult<SchemaHandle> {
     Ok(projection::build_hybrid_schema(&handle.read_schema))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
-    dataset: *mut c_void,
+#[repr(C)]
+pub struct LanceHybridQuery {
     vector_column: *const c_char,
-    query: LanceKnnQuery,
+    vector: LanceKnnQuery,
     text_column: *const c_char,
     text_query: *const c_char,
     k: u64,
@@ -308,35 +308,65 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     refine_factor: u64,
     ef: u64,
     distance_type: *const c_char,
+    prefilter: u8,
+    use_index: u8,
+    oversample_factor: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_explain_hybrid_scan_ir(
+    dataset: *mut c_void,
+    query: LanceHybridQuery,
+    filter_ir: *const u8,
+    filter_ir_len: usize,
+    plans: *mut LanceStringList,
+) -> i32 {
+    let result = (|| {
+        let handle = unsafe { super::util::dataset_handle(dataset)? };
+        let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
+        runtime::block_on(async {
+            let vector = scans.vector.explain_plan(false).await?;
+            let text = scans.text.explain_plan(false).await?;
+            Ok::<_, lance::Error>(vec![hybrid_plan_text(vector), hybrid_plan_text(text)])
+        })
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+        .map_err(|err| FfiError::new(ErrorCode::ExplainPlan, err.to_string()))
+    })();
+    unsafe { export_string_list(result, plans) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
+    dataset: *mut c_void,
+    query: LanceHybridQuery,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    prefilter: u8,
-    use_index: u8,
     alpha: f32,
-    oversample_factor: u32,
+    executed_plans: *mut LanceStringList,
 ) -> *mut c_void {
-    match create_hybrid_stream_ir_inner(
-        dataset,
-        vector_column,
-        query,
-        text_column,
-        text_query,
-        k,
-        nprobes,
-        refine_factor,
-        ef,
-        distance_type,
-        columns,
-        columns_len,
-        filter_ir,
-        filter_ir_len,
-        prefilter,
-        use_index,
-        alpha,
-        oversample_factor,
-    ) {
+    let result = (|| {
+        let handle = unsafe { super::util::dataset_handle(dataset)? };
+        let requested = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
+        let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
+        let mut plans = Vec::new();
+        let profile = !executed_plans.is_null();
+        let vector_rows = collect_hybrid_candidates(
+            scans.vector,
+            DISTANCE_COLUMN,
+            profile.then_some(&mut plans),
+        )?;
+        let fts_rows =
+            collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
+        let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
+        let rows = materialize_hybrid_rows(handle, ranked, &requested)?;
+        if profile {
+            unsafe { write_string_list(plans, executed_plans)? };
+        }
+        Ok::<_, FfiError>(StreamHandle::Batches(vec![rows].into_iter()))
+    })();
+    match result {
         Ok(stream) => {
             clear_last_error();
             Box::into_raw(Box::new(stream)) as *mut c_void
@@ -346,66 +376,6 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
             ptr::null_mut()
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_hybrid_stream_ir_inner(
-    dataset: *mut c_void,
-    vector_column: *const c_char,
-    query: LanceKnnQuery,
-    text_column: *const c_char,
-    text_query: *const c_char,
-    k: u64,
-    nprobes: u64,
-    refine_factor: u64,
-    ef: u64,
-    distance_type: *const c_char,
-    columns: *const *const c_char,
-    columns_len: usize,
-    filter_ir: *const u8,
-    filter_ir_len: usize,
-    prefilter: u8,
-    use_index: u8,
-    alpha: f32,
-    oversample_factor: u32,
-) -> FfiResult<StreamHandle> {
-    let query = unsafe { query.into_array()? };
-    let vector_column = unsafe { cstr_to_str(vector_column, "vector_column")? };
-    let text_column = unsafe { optional_cstr_to_str(text_column, "text_column")? };
-    let text_query = unsafe { cstr_to_str(text_query, "text_query")? };
-    let requested_columns = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-    let filter = unsafe {
-        parse_optional_filter_ir(
-            filter_ir,
-            filter_ir_len,
-            ErrorCode::HybridStreamCreate,
-            "hybrid filter_ir",
-        )?
-    };
-    let k_usize = nonzero_u64_to_usize(k, "k")?;
-    let distance_type = unsafe { optional_distance_type(distance_type)? };
-
-    let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let rows = create_hybrid_batch(
-        handle,
-        vector_column,
-        query,
-        text_column,
-        text_query,
-        k_usize,
-        nprobes,
-        refine_factor,
-        ef,
-        distance_type,
-        filter,
-        prefilter,
-        use_index,
-        alpha,
-        oversample_factor,
-        &requested_columns,
-    )?;
-
-    Ok(StreamHandle::Batches(vec![rows].into_iter()))
 }
 
 /// Parses a Lance `FtsQuery` from its JSON form, the format lancedb's `fts` SQL
@@ -430,30 +400,37 @@ fn build_fts_query(text_column: Option<&str>, query: &str) -> Result<FullTextSea
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_hybrid_batch(
-    handle: &super::types::DatasetHandle,
-    vector_column: &str,
-    query: ArrayRef,
-    text_column: Option<&str>,
-    text_query: &str,
+struct HybridScanners {
+    vector: Scanner,
+    text: Scanner,
     k: usize,
-    nprobes: u64,
-    refine_factor: u64,
-    ef: u64,
-    distance_type: Option<DistanceType>,
-    filter: Option<datafusion_expr::Expr>,
-    prefilter: u8,
-    use_index: u8,
-    alpha: f32,
-    oversample_factor: u32,
-    requested_columns: &[String],
-) -> FfiResult<RecordBatch> {
+}
+
+fn hybrid_scanners(
+    handle: &super::types::DatasetHandle,
+    options: LanceHybridQuery,
+    filter_ir: *const u8,
+    filter_ir_len: usize,
+) -> FfiResult<HybridScanners> {
+    let vector_column = unsafe { cstr_to_str(options.vector_column, "vector_column")? };
+    let query = unsafe { options.vector.into_array()? };
+    let text_column = unsafe { optional_cstr_to_str(options.text_column, "text_column")? };
+    let text_query = unsafe { cstr_to_str(options.text_query, "text_query")? };
+    let distance_type = unsafe { optional_distance_type(options.distance_type)? };
+    let filter = unsafe {
+        parse_optional_filter_ir(
+            filter_ir,
+            filter_ir_len,
+            ErrorCode::HybridStreamCreate,
+            "hybrid filter_ir",
+        )?
+    };
+    let k = nonzero_u64_to_usize(options.k, "k")?;
     let query = validate_query_vector(handle, vector_column, query, distance_type.as_ref())?;
-    let oversample = k.saturating_mul(oversample_factor.max(1) as usize).max(k);
+    let oversample = k.saturating_mul(options.oversample_factor.max(1) as usize);
 
     let mut vector_scan = handle.dataset.scan();
-    vector_scan.prefilter(prefilter != 0);
+    vector_scan.prefilter(options.prefilter != 0);
     vector_scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     if let Some(expr) = filter.clone() {
         vector_scan.filter_expr(expr);
@@ -466,23 +443,23 @@ fn create_hybrid_batch(
                 format!("hybrid vector nearest: {err}"),
             )
         })?;
-    if nprobes != 0 {
-        let nprobes_usize = nonzero_u64_to_usize(nprobes, "nprobes")?;
+    if options.nprobes != 0 {
+        let nprobes_usize = nonzero_u64_to_usize(options.nprobes, "nprobes")?;
         vector_scan.nprobes(nprobes_usize);
     }
-    if refine_factor != 0 {
-        let refine_factor_u32: u32 = refine_factor.try_into().map_err(|_| {
+    if options.refine_factor != 0 {
+        let refine_factor_u32: u32 = options.refine_factor.try_into().map_err(|_| {
             FfiError::new(ErrorCode::InvalidArgument, "refine_factor must fit in u32")
         })?;
         vector_scan.refine(refine_factor_u32);
     }
-    if ef != 0 {
-        vector_scan.ef(nonzero_u64_to_usize(ef, "ef")?);
+    if options.ef != 0 {
+        vector_scan.ef(nonzero_u64_to_usize(options.ef, "ef")?);
     }
     if let Some(distance_type) = distance_type {
         vector_scan.distance_metric(distance_type);
     }
-    vector_scan.use_index(use_index != 0);
+    vector_scan.use_index(options.use_index != 0);
     vector_scan.with_row_id();
     vector_scan.disable_scoring_autoprojection();
     vector_scan
@@ -494,16 +471,6 @@ fn create_hybrid_batch(
             )
         })?;
     vector_scan.scan_in_order(false);
-
-    let mut vector_stream = LanceStream::from_scanner(vector_scan).map_err(|err| {
-        FfiError::new(
-            ErrorCode::HybridStreamCreate,
-            format!("hybrid vector stream: {err}"),
-        )
-    })?;
-
-    let vector_rows = collect_row_f32_pairs(&mut vector_stream, ROW_ID_COLUMN, DISTANCE_COLUMN)
-        .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?;
 
     let oversample_i64 = i64::try_from(oversample).map_err(|err| {
         FfiError::new(
@@ -522,7 +489,7 @@ fn create_hybrid_batch(
         .limit(Some(oversample_i64));
 
     let mut fts_scan = handle.dataset.scan();
-    fts_scan.prefilter(prefilter != 0);
+    fts_scan.prefilter(options.prefilter != 0);
     fts_scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     if let Some(expr) = filter {
         fts_scan.filter_expr(expr);
@@ -545,17 +512,18 @@ fn create_hybrid_batch(
         })?;
     fts_scan.scan_in_order(false);
 
-    let mut fts_stream = LanceStream::from_scanner(fts_scan).map_err(|err| {
-        FfiError::new(
-            ErrorCode::HybridStreamCreate,
-            format!("hybrid fts stream: {err}"),
-        )
-    })?;
-    let fts_rows = collect_row_f32_pairs(&mut fts_stream, ROW_ID_COLUMN, SCORE_COLUMN)
-        .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?;
+    Ok(HybridScanners {
+        vector: vector_scan,
+        text: fts_scan,
+        k,
+    })
+}
 
-    let ranked = rank_hybrid(vector_rows, fts_rows, alpha, k);
-
+fn materialize_hybrid_rows(
+    handle: &super::types::DatasetHandle,
+    ranked: Vec<HybridRow>,
+    requested_columns: &[String],
+) -> FfiResult<RecordBatch> {
     let row_ids: Vec<u64> = ranked.iter().map(|(rowid, _, _, _)| *rowid).collect();
     let base_columns = requested_columns
         .iter()
@@ -737,48 +705,58 @@ fn rank_hybrid(
     ranked
 }
 
-fn collect_row_f32_pairs(
-    stream: &mut LanceStream,
-    rowid_col: &str,
+// Native plan text can include a SQL string literal with an embedded NUL.
+// Escape it for display across the C string boundary, as to_c_string does.
+fn hybrid_plan_text(plan: String) -> String {
+    if plan.contains('\0') {
+        plan.replace('\0', "\\0")
+    } else {
+        plan
+    }
+}
+
+fn collect_hybrid_candidates(
+    scan: Scanner,
     value_col: &str,
-) -> Result<Vec<(u64, f32)>, String> {
-    let mut out = Vec::<(u64, f32)>::new();
-    loop {
-        match stream.next() {
-            Ok(Some(batch)) => {
-                let idx_rowid = batch
-                    .schema()
-                    .index_of(rowid_col)
-                    .map_err(|_| format!("batch missing {rowid_col}"))?;
-                let idx_val = batch
-                    .schema()
-                    .index_of(value_col)
-                    .map_err(|_| format!("batch missing {value_col}"))?;
-
-                let rowids = batch
-                    .column(idx_rowid)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>();
-                let values = batch
-                    .column(idx_val)
-                    .as_any()
-                    .downcast_ref::<Float32Array>();
-                let (Some(rowids), Some(values)) = (rowids, values) else {
-                    return Err("batch has unexpected column types".to_string());
-                };
-
-                for i in 0..batch.num_rows() {
-                    if rowids.is_null(i) || values.is_null(i) {
-                        continue;
-                    }
+    plans: Option<&mut Vec<String>>,
+) -> FfiResult<Vec<(u64, f32)>> {
+    runtime::block_on(async {
+        // Both candidate scanners use Lance's default execution options. Render
+        // the plan that produced the rows after its metrics are complete.
+        let plan = scan.create_plan().await?;
+        let mut stream =
+            DatasetRecordBatchStream::new(execute_plan(plan.clone(), Default::default())?);
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            let rowids = batch
+                .column(batch.schema().index_of(ROW_ID_COLUMN)?)
+                .as_any()
+                .downcast_ref::<UInt64Array>();
+            let values = batch
+                .column(batch.schema().index_of(value_col)?)
+                .as_any()
+                .downcast_ref::<Float32Array>();
+            let (Some(rowids), Some(values)) = (rowids, values) else {
+                anyhow::bail!("batch has unexpected column types");
+            };
+            for i in 0..batch.num_rows() {
+                if !rowids.is_null(i) && !values.is_null(i) {
                     out.push((rowids.value(i), values.value(i)));
                 }
             }
-            Ok(None) => break,
-            Err(err) => return Err(format!("stream next: {err}")),
         }
-    }
-    Ok(out)
+        if let Some(plans) = plans {
+            plans.push(hybrid_plan_text(format_plan(plan)));
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+    .map_err(|err| {
+        FfiError::new(
+            ErrorCode::HybridStreamCreate,
+            format!("hybrid {value_col} scan: {err}"),
+        )
+    })
 }
 
 fn finite_min_max(values: impl Iterator<Item = f32>) -> (f32, f32) {

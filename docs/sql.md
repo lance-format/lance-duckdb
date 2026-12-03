@@ -482,6 +482,11 @@ Output:
 - `_rowid`, a virtual column, as for `lance_vector_search`.
 - Among the candidates, rows that tie on `_hybrid_score` at the `k` boundary are ranked by `_rowid` (smaller first). Ties in the vector or text score at the `k * oversample_factor` candidate cut are decided by Lance.
 
+`EXPLAIN` shows the native vector and full-text candidate plans with the
+predicates available at bind time. Use `EXPLAIN ANALYZE` to see the filters
+DuckDB supplied at execution and each operator's runtime metrics. Both plans
+cover candidate selection before score fusion and the final row fetch.
+
 Filter semantics:
 - With `prefilter=false` (the default), DuckDB applies `WHERE` to the final fused top-k. The result can contain fewer than `k` rows.
 - With `prefilter=true`, predicates pushed into the search filter both candidate streams before fusion. A required predicate that cannot be pushed down raises an error. Both modes support dataset paths and attached table names.

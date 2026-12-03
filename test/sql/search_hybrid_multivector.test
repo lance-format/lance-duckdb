@@ -91,6 +91,14 @@ SELECT id, _distance FROM lance_hybrid_search('ns.main.docs', 'emb', [[1,0],[0,1
 23	1.0
 34	2.0
 
+# Both candidate plans come from the archived snapshot, including the token index.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('ns.main.docs', 'emb', [[1,0],[0,1]]::FLOAT[][],
+    '{"match":{"terms":"orchid","column":"body"}}', k=3, version='tag:Archive');
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Plan \(Bind\)":[\s\S]*Warp: k=12[\s\S]*"Lance FTS Plan \(Bind\)":[\s\S]*" *MatchQuery: column=body[\s\S]*
+
 # Indexed token candidates span batches. Every document in the fused top-1000 is a perfect match.
 statement ok
 CREATE TABLE ns.repeated AS SELECT i AS id, list_transform(range(8), lambda unused: [1,0]::FLOAT[2]) AS emb,

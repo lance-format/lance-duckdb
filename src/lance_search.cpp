@@ -1,4 +1,5 @@
 #include "duckdb/main/profiler/profiling_node.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
@@ -1421,9 +1422,25 @@ struct LanceSearchBindData : public TableFunctionData {
   const char *TextColumnArg() const {
     return structured_query ? nullptr : text_column.c_str();
   }
+
+  LanceHybridQuery HybridQuery() const {
+    return {vector_column.c_str(),
+            vector_query.knn_query(),
+            TextColumnArg(),
+            text_query.c_str(),
+            k,
+            nprobes,
+            refine_factor,
+            ef,
+            distance_type.empty() ? nullptr : distance_type.c_str(),
+            static_cast<uint8_t>(prefilter),
+            static_cast<uint8_t>(use_index),
+            oversample_factor};
+  }
 };
 
 struct LanceSearchGlobalState : public GlobalTableFunctionState {
+  vector<string> hybrid_plans;
   std::atomic<idx_t> lines_read{0};
   std::atomic<idx_t> record_batches{0};
   std::atomic<idx_t> record_batch_rows{0};
@@ -1508,6 +1525,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       for (auto &name : global.native_columns) {
         native_column_ptrs.push_back(name.c_str());
       }
+      LanceStringList plans{};
       local_state.stream = CreateLanceSearchStreamWithFallback(
           global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) -> void * {
@@ -1523,23 +1541,23 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
                       : bind_data.namespace_filter.c_str(),
                   bind_data.prefilter ? 1 : 0);
             }
+            auto *out_plans =
+                QueryProfiler::Get(context).IsEnabled() ? &plans : nullptr;
             return lance_create_hybrid_stream_ir(
-                dataset, bind_data.vector_column.c_str(),
-                bind_data.vector_query.knn_query(), bind_data.TextColumnArg(),
-                bind_data.text_query.c_str(), bind_data.k, bind_data.nprobes,
-                bind_data.refine_factor, bind_data.ef,
-                bind_data.distance_type.empty()
-                    ? nullptr
-                    : bind_data.distance_type.c_str(),
+                dataset, bind_data.HybridQuery(),
                 native_column_ptrs.empty() ? nullptr
                                            : native_column_ptrs.data(),
-                native_column_ptrs.size(), ir, ir_len,
-                bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0,
-                bind_data.alpha, bind_data.oversample_factor);
+                native_column_ptrs.size(), ir, ir_len, bind_data.alpha,
+                out_plans);
           });
       if (!local_state.stream) {
         throw IOException("Failed to create Lance search stream" +
                           LanceFormatErrorSuffix());
+      }
+      if (plans.count) {
+        auto executed = LanceConsumeStringList(plans);
+        std::lock_guard<std::mutex> guard(global.explain_mutex);
+        global.hybrid_plans = std::move(executed);
       }
     }
   }
@@ -2153,15 +2171,28 @@ static InsertionOrderPreservingMap<string>
 LanceSearchToString(TableFunctionToStringInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceSearchBindData>();
   auto result = LanceSearchBindToString(bind_data);
-  // A hybrid search fuses two Lance scans, and a namespace query has no local
-  // dataset handle, so only a full-text search on a dataset has a plan.
-  if (bind_data.mode != LanceSearchMode::Fts || !bind_data.dataset) {
+  // A namespace query has no local dataset plan.
+  if (!bind_data.dataset) {
     return result;
   }
 
   string filter_ir_msg;
   TryEncodeLanceFilterIRMessage(bind_data.lance_pushed_filter_ir_parts,
                                 filter_ir_msg);
+  if (bind_data.mode == LanceSearchMode::Hybrid) {
+    LanceStringList plans{};
+    auto ir = reinterpret_cast<const uint8_t *>(filter_ir_msg.data());
+    if (lance_explain_hybrid_scan_ir(bind_data.dataset, bind_data.HybridQuery(),
+                                     filter_ir_msg.empty() ? nullptr : ir,
+                                     filter_ir_msg.size(), &plans) == 0) {
+      auto pair = LanceConsumeStringList(plans);
+      result["Lance Vector Plan (Bind)"] = std::move(pair[0]);
+      result["Lance FTS Plan (Bind)"] = std::move(pair[1]);
+    } else {
+      result["Lance Plan Error (Bind)"] = LanceConsumeLastError();
+    }
+    return result;
+  }
   string plan;
   string error;
   if (TryLanceExplainFts(bind_data.dataset, bind_data, {}, filter_ir_msg, plan,
@@ -2214,6 +2245,12 @@ static void LanceSearchGetMetrics(TableFunctionGetMetricsInput &input) {
       result["Lance Plan"] = global_state.explain_plan;
     } else if (!global_state.explain_error.empty()) {
       result["Lance Plan Error"] = global_state.explain_error;
+    }
+  } else if (bind_data.mode == LanceSearchMode::Hybrid) {
+    std::lock_guard<std::mutex> guard(global_state.explain_mutex);
+    if (!global_state.hybrid_plans.empty()) {
+      result["Lance Vector Plan"] = global_state.hybrid_plans[0];
+      result["Lance FTS Plan"] = global_state.hybrid_plans[1];
     }
   }
 
