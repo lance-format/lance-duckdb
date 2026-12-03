@@ -1005,12 +1005,17 @@ SHOW INDEXES ON 'path/to/dataset.lance';
 CALL lance_prewarm_index('s3://bucket/docs.lance', 'vec_idx');
 ```
 
-Load a named index on the current dataset snapshot into the Lance cache shared
-by connections to this DuckDB database. Use a dataset path or URI for searches
-executed locally. Searches delegated to a namespace service use that service's
-cache. The call returns `true` on success and reports an error if the index
-does not exist. Warming an index leaves the dataset version unchanged. Cache
-entries are subject to eviction.
+Pass two strings, the dataset path or URI and the case-sensitive index name.
+For an attached table, use its underlying dataset path. The call targets only
+the current committed snapshot, resolved at execution. It returns one row
+with `success BOOLEAN` set to `true` when Lance finishes prewarming. A missing
+index raises a catalog error.
+
+Lance applies the default prewarm for the index type. For example, full-text
+prewarming caches posting lists. A phrase query may still fetch positions.
+Connections to the same DuckDB database share the cache for local searches.
+Entries can be evicted. Namespace-delegated searches use the service's cache.
+Prewarming preserves the dataset version.
 
 ### `DROP INDEX`
 
