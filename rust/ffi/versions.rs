@@ -190,12 +190,14 @@ pub unsafe extern "C" fn lance_dataset_list_versions(
     include_timestamp: bool,
     include_tags: bool,
     include_timestamp_ns: bool,
+    recent_count: u64,
 ) -> *const c_char {
     match dataset_list_versions_inner(
         dataset,
         include_timestamp,
         include_tags,
         include_timestamp_ns,
+        recent_count,
     ) {
         Ok(s) => {
             clear_last_error();
@@ -213,14 +215,20 @@ fn dataset_list_versions_inner(
     include_timestamp: bool,
     include_tags: bool,
     include_timestamp_ns: bool,
+    recent_count: u64,
 ) -> FfiResult<String> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let ds = (*handle.dataset).clone();
 
     let (versions, tags) = match runtime::block_on(async {
         let versions: Vec<_> = if include_timestamp || include_timestamp_ns {
-            ds.versions()
-                .await?
+            let versions = if recent_count > 0 {
+                let limit = usize::try_from(recent_count).unwrap_or(usize::MAX);
+                ds.versions_with_options(0, Some(limit), true).await?
+            } else {
+                ds.versions().await?
+            };
+            versions
                 .into_iter()
                 .map(|v| (v.version, Some(v.timestamp)))
                 .collect()

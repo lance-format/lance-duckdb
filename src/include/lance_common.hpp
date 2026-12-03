@@ -7,6 +7,9 @@ struct LanceStringList;
 
 namespace duckdb {
 
+class LogicalTopN;
+void LancePushdownVersionHistoryTopN(LogicalTopN &top);
+
 string LanceConsumeLastError();
 string LanceFormatErrorSuffix();
 vector<string> LanceConsumeStringList(LanceStringList &list);

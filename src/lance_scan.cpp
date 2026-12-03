@@ -37,6 +37,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/buffer/buffer_pool_reservation.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -3178,6 +3179,11 @@ static unique_ptr<LogicalOperator>
 LanceLimitOffsetPushdown(unique_ptr<LogicalOperator> op) {
   for (auto &child : op->children) {
     child = LanceLimitOffsetPushdown(std::move(child));
+  }
+
+  if (op->type == LogicalOperatorType::LOGICAL_TOP_N) {
+    LancePushdownVersionHistoryTopN(op->Cast<LogicalTopN>());
+    return op;
   }
 
   if (op->type == LogicalOperatorType::LOGICAL_GET) {

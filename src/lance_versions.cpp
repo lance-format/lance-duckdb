@@ -2,6 +2,10 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
@@ -106,14 +110,16 @@ struct LanceVersionsBindData final : public FunctionData {
 
   LanceDatasetReference dataset_ref;
   bool tags;
+  idx_t recent_count = 0;
 
   unique_ptr<FunctionData> Copy() const override {
-    return make_uniq<LanceVersionsBindData>(dataset_ref, tags);
+    return make_uniq<LanceVersionsBindData>(*this);
   }
 
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceVersionsBindData>();
-    return dataset_ref == other.dataset_ref && tags == other.tags;
+    return dataset_ref == other.dataset_ref && tags == other.tags &&
+           recent_count == other.recent_count;
   }
 };
 
@@ -188,9 +194,9 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                columns.end();
       };
       auto rows = ParseVersionRows(
-          lance_dataset_list_versions(dataset, requested(VERSION_TIMESTAMP),
-                                      requested(VERSION_TAGS),
-                                      requested(VERSION_TIMESTAMP_NS)),
+          lance_dataset_list_versions(
+              dataset, requested(VERSION_TIMESTAMP), requested(VERSION_TAGS),
+              requested(VERSION_TIMESTAMP_NS), bind_data.recent_count),
           4, "versions");
       for (auto &fields : rows) {
         vector<Value> projected;
@@ -222,6 +228,46 @@ void LanceVersionsFunc(ClientContext &, TableFunctionInput &data,
 }
 
 } // namespace
+
+void LancePushdownVersionHistoryTopN(LogicalTopN &top) {
+  if (top.orders.size() != 1 || top.orders[0].type != OrderType::DESCENDING ||
+      top.offset != 0) {
+    return;
+  }
+  const Expression *key = top.orders[0].expression.get();
+  auto *node = top.children[0].get();
+  while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+    auto &project = node->Cast<LogicalProjection>();
+    if (key->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+      return;
+    }
+    auto &ref = key->Cast<BoundColumnRefExpression>();
+    if (ref.Depth() != 0 || ref.Binding().table_index != project.table_index ||
+        std::any_of(project.expressions.begin(), project.expressions.end(),
+                    [](const auto &expr) { return expr->IsVolatile(); })) {
+      return;
+    }
+    key = &project.GetExpression(ref.Binding());
+    node = node->children[0].get();
+  }
+  if (node->type != LogicalOperatorType::LOGICAL_GET ||
+      key->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+    return;
+  }
+  auto &get = node->Cast<LogicalGet>();
+  auto &ref = key->Cast<BoundColumnRefExpression>();
+  if (get.function.bind != LanceListVersionsBind || !get.bind_data ||
+      get.table_filters.HasFilters() || get.extra_info.sample_options ||
+      get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
+      ref.Depth() != 0 || ref.Binding().table_index != get.table_index ||
+      get.GetColumnIndex(ref.Binding()).GetPrimaryIndex() != VERSION_ID) {
+    return;
+  }
+  // DuckDB keeps the TopN and enforces the output order.
+  get.bind_data->Cast<LanceVersionsBindData>().recent_count = top.limit;
+  // Rebinding the original SQL arguments would discard this optimizer hint.
+  get.function.verify_serialization = false;
+}
 
 void RegisterLanceVersions(ExtensionLoader &loader) {
   TableFunction versions("lance_versions", {LogicalType::VARCHAR},
