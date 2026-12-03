@@ -1,0 +1,83 @@
+# name: test/sql/index_prewarm.test
+# description: Prewarm current named vector and full-text indexes through SQL
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT i AS id, [i, 0]::FLOAT[2] AS vec,
+             CASE WHEN i = 17 THEN 'orchid' ELSE 'rose' END AS words
+      FROM range(128) t(i)) TO '{TEST_DIR}/prewarm.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX vectors ON '{TEST_DIR}/prewarm.lance' (vec)
+USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+statement ok
+CREATE INDEX words_idx ON '{TEST_DIR}/prewarm.lance' (words) USING INVERTED;
+
+statement ok
+SET VARIABLE before_warm = (SELECT max(version) FROM lance_versions('{TEST_DIR}/prewarm.lance'));
+
+query I
+CALL lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'vectors');
+----
+true
+
+query I
+CALL lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'words_idx');
+----
+true
+
+query II reader
+SELECT id, _distance FROM lance_vector_search('{TEST_DIR}/prewarm.lance', 'vec', [17, 0]::FLOAT[2], k=1);
+----
+17	0.0
+
+query II reader
+SELECT id, _score > 0 FROM lance_fts('{TEST_DIR}/prewarm.lance', 'words', 'orchid');
+----
+17	true
+
+query I
+SELECT max(version) = getvariable('before_warm') FROM lance_versions('{TEST_DIR}/prewarm.lance');
+----
+true
+
+# Plain EXPLAIN does not execute prewarm. A subsequent execution resolves the current snapshot.
+statement ok
+EXPLAIN SELECT * FROM lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'missing');
+
+statement ok
+PREPARE warm AS SELECT * FROM lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'words_idx');
+
+statement ok
+DROP INDEX words_idx ON '{TEST_DIR}/prewarm.lance';
+
+statement error
+EXECUTE warm;
+----
+Catalog Error: Failed to prewarm Lance index (Lance error: Lance index not found: name=words_idx
+
+statement ok
+CREATE INDEX words_idx ON '{TEST_DIR}/prewarm.lance' (words) USING INVERTED;
+
+query I
+EXECUTE warm;
+----
+true
+
+statement error
+CALL lance_prewarm_index('{TEST_DIR}/prewarm.lance', NULL);
+----
+non-empty
+
+statement error
+CALL lance_prewarm_index('', 'vectors');
+----
+non-empty
+
+statement error
+SELECT * FROM lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'vectors' || chr(0));
+----
+NUL

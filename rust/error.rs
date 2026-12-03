@@ -82,6 +82,8 @@ pub enum ErrorCode {
     NamespaceUnsupported = 64,
     OutOfMemory = 65,
     DatasetVersions = 66,
+    IndexNotFound = 67,
+    DatasetPrewarmIndex = 68,
 }
 
 pub(crate) fn datafusion_error_code(

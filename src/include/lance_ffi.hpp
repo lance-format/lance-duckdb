@@ -551,6 +551,7 @@ int32_t lance_dataset_create_index(void *dataset, const char *index_name,
                                    const char *params_json, uint8_t replace,
                                    uint8_t train);
 int32_t lance_dataset_drop_index(void *dataset, const char *index_name);
+int32_t lance_dataset_prewarm_index(void *dataset, const char *index_name);
 int32_t lance_dataset_optimize_index(void *dataset, const char *index_name,
                                      uint8_t retrain);
 // A null index_name optimizes every index of the table.

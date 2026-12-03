@@ -439,6 +439,37 @@ fn dataset_drop_index_inner(dataset: *mut c_void, index_name: *const c_char) -> 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lance_dataset_prewarm_index(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+) -> i32 {
+    match dataset_prewarm_index_inner(dataset, index_name) {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+fn dataset_prewarm_index_inner(dataset: *mut c_void, index_name: *const c_char) -> FfiResult<()> {
+    let handle = unsafe { dataset_handle(dataset)? };
+    let name = unsafe { cstr_to_str(index_name, "index_name")? };
+    runtime::block_on(handle.dataset.prewarm_index(name))
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+        .map_err(|err| {
+            let code = match err {
+                lance_core::Error::IndexNotFound { .. } => ErrorCode::IndexNotFound,
+                _ => ErrorCode::DatasetPrewarmIndex,
+            };
+            FfiError::new(code, err.to_string())
+        })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lance_dataset_optimize_index(
     dataset: *mut c_void,
     index_name: *const c_char,
