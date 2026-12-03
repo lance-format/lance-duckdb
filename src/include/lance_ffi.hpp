@@ -283,7 +283,8 @@ const char *lance_dataset_list_indices(void *dataset);
 // `tag, version, branch, created_micros, updated_micros`.
 const char *lance_dataset_list_versions(void *dataset, bool include_timestamp,
                                         bool include_tags,
-                                        bool include_timestamp_ns);
+                                        bool include_timestamp_ns,
+                                        uint64_t recent_count);
 const char *lance_dataset_list_tags(void *dataset);
 // A null version deletes the tag. Otherwise create it at the supplied version.
 int32_t lance_dataset_mutate_tag(void *dataset, const char *tag,

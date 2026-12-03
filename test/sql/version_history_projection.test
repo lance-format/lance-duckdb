@@ -88,8 +88,55 @@ SET VARIABLE second_commit = (SELECT timestamp_ns FROM lance_versions('ns.main.m
 statement ok
 SET VARIABLE first_commit = (SELECT timestamp_ns FROM lance_versions('ns.main.m') WHERE version = 1);
 
+query II
+SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.m')
+WHERE list_contains(tags, 'saved') ORDER BY version DESC LIMIT 1;
+----
+1	true
+
+query II
+SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.m') ORDER BY -version DESC LIMIT 1;
+----
+1	true
+
 statement ok
 COPY (SELECT 'invalid manifest') TO (getvariable('first_manifest')) (FORMAT CSV, HEADER FALSE);
+
+statement ok
+SET debug_verify_serializer = true;
+
+query II
+SELECT version, epoch_ns(timestamp_ns) = epoch_ns(getvariable('second_commit'))
+FROM lance_versions('ns.main.m') ORDER BY version DESC LIMIT 1;
+----
+2	true
+
+statement ok
+RESET debug_verify_serializer;
+
+query I
+SELECT timestamp = getvariable('second_commit')::TIMESTAMPTZ
+FROM lance_versions('{TEST_DIR}/m.lance') ORDER BY version DESC LIMIT 1;
+----
+true
+
+statement error
+SELECT timestamp_ns FROM lance_versions('ns.main.m') ORDER BY version DESC LIMIT 2;
+----
+Failed to read Lance versions
+
+statement error
+SELECT timestamp_ns FROM lance_versions('ns.main.m') ORDER BY version ASC LIMIT 1;
+----
+Failed to read Lance versions
+
+statement ok
+CREATE SEQUENCE history_seq;
+
+statement error
+SELECT timestamp_ns, nextval('history_seq') FROM lance_versions('ns.main.m') ORDER BY version DESC LIMIT 1;
+----
+Failed to read Lance versions
 
 query TI
 SELECT tags, version FROM lance_versions('ns.main.m') ORDER BY version;
@@ -122,3 +169,22 @@ statement error
 SELECT id FROM ns.main.m AT (TIMESTAMP => getvariable('first_commit'));
 ----
 Failed to resolve the Lance version
+
+# Version 2 has been removed. The two most recent entries are v3 and v1.
+statement ok
+CREATE TABLE ns.main.sparse AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO ns.main.sparse VALUES (2);
+
+statement ok
+INSERT INTO ns.main.sparse VALUES (3);
+
+statement ok
+VACUUM LANCE ns.main.sparse WITH (versions = [2]);
+
+query II
+SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.sparse') ORDER BY version DESC LIMIT 2;
+----
+3	true
+1	true
