@@ -1275,6 +1275,69 @@ LanceIndexDdlInitGlobal(ClientContext &, TableFunctionInitInput &) {
   return make_uniq<LanceIndexDdlGlobalState>();
 }
 
+struct LancePrewarmIndexData final : public TableFunctionData {
+  string dataset_path;
+  string index_name;
+
+  unique_ptr<FunctionData> Copy() const override {
+    return make_uniq<LancePrewarmIndexData>(*this);
+  }
+
+  bool Equals(const FunctionData &other_p) const override {
+    auto &other = other_p.Cast<LancePrewarmIndexData>();
+    return dataset_path == other.dataset_path && index_name == other.index_name;
+  }
+};
+
+static unique_ptr<FunctionData>
+LancePrewarmIndexBind(ClientContext &, TableFunctionBindInput &input,
+                      vector<LogicalType> &return_types,
+                      vector<Identifier> &names) {
+  for (auto &arg : input.inputs) {
+    if (arg.IsNull() || StringValue::Get(arg).empty() ||
+        StringValue::Get(arg).find('\0') != string::npos) {
+      throw InvalidInputException(
+          "lance_prewarm_index requires a non-empty "
+          "dataset path and index name without NUL bytes");
+    }
+  }
+  auto result = make_uniq<LancePrewarmIndexData>();
+  result->dataset_path = input.inputs[0].GetValue<string>();
+  result->index_name = input.inputs[1].GetValue<string>();
+  names = {"success"};
+  return_types = {LogicalType::BOOLEAN};
+  return std::move(result);
+}
+
+static void LancePrewarmIndex(ClientContext &context, TableFunctionInput &data,
+                              DataChunk &output) {
+  auto &state = data.global_state->Cast<LanceIndexDdlGlobalState>();
+  if (state.finished) {
+    return;
+  }
+  state.finished = true;
+  auto &bind = data.bind_data->Cast<LancePrewarmIndexData>();
+  auto dataset = LanceGetOrOpenDatasetEntry(context, bind.dataset_path);
+  if (!dataset) {
+    throw IOException("Failed to open Lance dataset: " + bind.dataset_path +
+                      LanceFormatErrorSuffix());
+  }
+  LanceInterruptScope interrupt_scope(context);
+  if (lance_dataset_prewarm_index(dataset->Handle(), bind.index_name.c_str()) !=
+      0) {
+    context.BlockingInterruptCheck();
+    constexpr int32_t INDEX_NOT_FOUND = 67; // rust/error.rs
+    if (lance_last_error_code() == INDEX_NOT_FOUND) {
+      throw CatalogException("Failed to prewarm Lance index" +
+                             LanceFormatErrorSuffix());
+    }
+    throw IOException("Failed to prewarm Lance index" +
+                      LanceFormatErrorSuffix());
+  }
+  output.data[0].Append(Value::BOOLEAN(true));
+  output.CheckCardinality(1);
+}
+
 static void LanceCreateIndexFunc(ClientContext &context,
                                  TableFunctionInput &data, DataChunk &output) {
   auto &gstate = data.global_state->Cast<LanceIndexDdlGlobalState>();
@@ -1947,6 +2010,9 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
 }
 
 void RegisterLanceIndex(DBConfig &config, ExtensionLoader &loader) {
+  loader.RegisterFunction(TableFunction(
+      "lance_prewarm_index", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+      LancePrewarmIndex, LancePrewarmIndexBind, LanceIndexDdlInitGlobal));
   ParserExtension extension;
   extension.parse_function = [](ParserExtensionInfo *info,
                                 const vector<SimpleToken> &tokens) {

@@ -999,6 +999,19 @@ Notes:
 SHOW INDEXES ON 'path/to/dataset.lance';
 ```
 
+### `CALL lance_prewarm_index`
+
+```sql
+CALL lance_prewarm_index('s3://bucket/docs.lance', 'vec_idx');
+```
+
+Load a named index on the current dataset snapshot into the Lance cache shared
+by connections to this DuckDB database. Use a dataset path or URI for searches
+executed locally. Searches delegated to a namespace service use that service's
+cache. The call returns `true` on success and reports an error if the index
+does not exist. Warming an index leaves the dataset version unchanged. Cache
+entries are subject to eviction.
+
 ### `DROP INDEX`
 
 ```sql
