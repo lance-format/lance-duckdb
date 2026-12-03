@@ -536,13 +536,31 @@ void *lance_create_namespace_scan_stream_ir(
     size_t filter_ir_len, int64_t limit, int64_t offset, uint8_t with_row_id);
 
 void *lance_get_hybrid_schema(void *dataset);
-void *lance_create_hybrid_stream_ir(
-    void *dataset, const char *vector_column, LanceKnnQuery query,
-    const char *text_column, const char *text_query, uint64_t k,
-    uint64_t nprobes, uint64_t refine_factor, uint64_t ef,
-    const char *distance_type, const char **columns, size_t columns_len,
-    const uint8_t *filter_ir, size_t filter_ir_len, uint8_t prefilter,
-    uint8_t use_index, float alpha, uint32_t oversample_factor);
+struct LanceHybridQuery {
+  const char *vector_column;
+  LanceKnnQuery vector;
+  const char *text_column;
+  const char *text_query;
+  uint64_t k;
+  uint64_t nprobes;
+  uint64_t refine_factor;
+  uint64_t ef;
+  const char *distance_type;
+  uint8_t prefilter;
+  uint8_t use_index;
+  uint32_t oversample_factor;
+};
+
+// Plan lists contain the vector candidate plan followed by the full-text plan.
+int32_t lance_explain_hybrid_scan_ir(void *dataset, LanceHybridQuery query,
+                                     const uint8_t *filter_ir,
+                                     size_t filter_ir_len,
+                                     LanceStringList *plans);
+void *lance_create_hybrid_stream_ir(void *dataset, LanceHybridQuery query,
+                                    const char **columns, size_t columns_len,
+                                    const uint8_t *filter_ir,
+                                    size_t filter_ir_len, float alpha,
+                                    LanceStringList *executed_plans);
 
 // Index DDL / metadata
 int32_t lance_dataset_create_index(void *dataset, const char *index_name,
