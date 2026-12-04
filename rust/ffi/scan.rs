@@ -11,11 +11,37 @@ use super::util::{
     optional_cstr_array, parse_optional_filter_ir, to_c_string, u64_to_usize, FfiError, FfiResult,
 };
 
-use lance::dataset::scanner::FragmentSlice;
+use lance::dataset::scanner::{FragmentSlice, Scanner};
 use lance::dataset::ProjectionRequest;
+use lance_core::datatypes::Schema;
 use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::SeedableRng;
+
+fn project_scan(
+    scan: &mut Scanner,
+    schema: &Schema,
+    columns: &[String],
+    nested: bool,
+) -> lance::Result<()> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    if columns.iter().any(|c| c == ROW_ID_COLUMN) {
+        scan.with_row_id();
+    }
+    if columns.iter().any(|c| c == ROW_ADDR_COLUMN) {
+        scan.with_row_address();
+    }
+    if nested {
+        // A schema projection retains the requested children under their parent.
+        // An expression projection would emit a separate scalar for each path.
+        scan.project_with_schema(&schema.project_preserve_system_columns(columns)?)?;
+    } else {
+        scan.project(columns)?;
+    }
+    Ok(())
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_create_fragment_stream_ir(
@@ -25,6 +51,7 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
     slice_rows: i64,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: u8,
     filter_ir: *const u8,
     filter_ir_len: usize,
     scan_in_order: u8,
@@ -36,6 +63,7 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
         slice_rows,
         columns,
         columns_len,
+        nested_projection != 0,
         filter_ir,
         filter_ir_len,
         scan_in_order != 0,
@@ -59,6 +87,7 @@ fn create_fragment_stream_ir_inner(
     slice_rows: i64,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: bool,
     filter_ir: *const u8,
     filter_ir_len: usize,
     scan_in_order: bool,
@@ -103,20 +132,18 @@ fn create_fragment_stream_ir_inner(
     }
 
     let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-    if !projection.is_empty() {
-        if projection.iter().any(|c| c == ROW_ID_COLUMN) {
-            scan.with_row_id();
-        }
-        if projection.iter().any(|c| c == ROW_ADDR_COLUMN) {
-            scan.with_row_address();
-        }
-        scan.project(&projection).map_err(|err| {
-            FfiError::new(
-                ErrorCode::FragmentScan,
-                format!("fragment scan project: {err}"),
-            )
-        })?;
-    }
+    project_scan(
+        &mut scan,
+        handle.dataset.schema(),
+        &projection,
+        nested_projection,
+    )
+    .map_err(|err| {
+        FfiError::new(
+            ErrorCode::FragmentScan,
+            format!("fragment scan project: {err}"),
+        )
+    })?;
 
     let filter = unsafe {
         parse_optional_filter_ir(
@@ -141,6 +168,7 @@ pub unsafe extern "C" fn lance_create_dataset_stream_ir(
     dataset: *mut c_void,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: u8,
     filter_ir: *const u8,
     filter_ir_len: usize,
     limit: i64,
@@ -151,6 +179,7 @@ pub unsafe extern "C" fn lance_create_dataset_stream_ir(
         dataset,
         columns,
         columns_len,
+        nested_projection != 0,
         filter_ir,
         filter_ir_len,
         limit,
@@ -168,10 +197,12 @@ pub unsafe extern "C" fn lance_create_dataset_stream_ir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_dataset_stream_ir_inner(
     dataset: *mut c_void,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: bool,
     filter_ir: *const u8,
     filter_ir_len: usize,
     limit: i64,
@@ -197,20 +228,18 @@ fn create_dataset_stream_ir_inner(
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
 
     let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-    if !projection.is_empty() {
-        if projection.iter().any(|c| c == ROW_ID_COLUMN) {
-            scan.with_row_id();
-        }
-        if projection.iter().any(|c| c == ROW_ADDR_COLUMN) {
-            scan.with_row_address();
-        }
-        scan.project(&projection).map_err(|err| {
-            FfiError::new(
-                ErrorCode::DatasetScan,
-                format!("dataset scan project: {err}"),
-            )
-        })?;
-    }
+    project_scan(
+        &mut scan,
+        handle.dataset.schema(),
+        &projection,
+        nested_projection,
+    )
+    .map_err(|err| {
+        FfiError::new(
+            ErrorCode::DatasetScan,
+            format!("dataset scan project: {err}"),
+        )
+    })?;
 
     let filter = unsafe {
         parse_optional_filter_ir(
@@ -345,6 +374,7 @@ pub unsafe extern "C" fn lance_explain_dataset_scan_ir(
     dataset: *mut c_void,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: u8,
     filter_ir: *const u8,
     filter_ir_len: usize,
     limit: i64,
@@ -355,6 +385,7 @@ pub unsafe extern "C" fn lance_explain_dataset_scan_ir(
         dataset,
         columns,
         columns_len,
+        nested_projection != 0,
         filter_ir,
         filter_ir_len,
         limit,
@@ -377,6 +408,7 @@ fn explain_dataset_scan_ir_inner(
     dataset: *mut c_void,
     columns: *const *const c_char,
     columns_len: usize,
+    nested_projection: bool,
     filter_ir: *const u8,
     filter_ir_len: usize,
     limit: i64,
@@ -388,14 +420,18 @@ fn explain_dataset_scan_ir_inner(
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
 
     let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-    if !projection.is_empty() {
-        scan.project(&projection).map_err(|err| {
-            FfiError::new(
-                ErrorCode::ExplainPlan,
-                format!("dataset scan project: {err}"),
-            )
-        })?;
-    }
+    project_scan(
+        &mut scan,
+        handle.dataset.schema(),
+        &projection,
+        nested_projection,
+    )
+    .map_err(|err| {
+        FfiError::new(
+            ErrorCode::ExplainPlan,
+            format!("dataset scan project: {err}"),
+        )
+    })?;
 
     let filter = unsafe {
         parse_optional_filter_ir(
@@ -458,6 +494,7 @@ mod tests {
             rows,
             ptr::null(),
             0,
+            false,
             ptr::null(),
             0,
             true,
