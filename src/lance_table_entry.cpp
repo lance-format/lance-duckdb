@@ -113,7 +113,7 @@ static void ReadTableArrowSchema(void *dataset, ArrowSchemaWrapper &root) {
   }
   root.arrow_schema = {};
   if (lance_schema_to_arrow(handle.get(), &root.arrow_schema) != 0) {
-    throw IOException(
+    throw InvalidInputException(
         "Failed to export Lance schema to Arrow C Data Interface" +
         LanceFormatErrorSuffix());
   }
@@ -229,10 +229,10 @@ void LanceTableSchema::LoadTableComment(void *dataset) {
 
 // Interprets `dataset`'s schema as a catalog entry for `base`'s name and
 // location. Does not take ownership of the handle.
-static unique_ptr<LanceTableEntry>
-BuildLanceTableEntryFromDataset(ClientContext &context,
-                                const LanceTableEntry &base, bool internal,
-                                void *dataset) {
+static unique_ptr<LanceTableEntry> BuildLanceTableEntryFromDataset(
+    ClientContext &context, const LanceTableEntry &base, bool internal,
+    void *dataset,
+    LanceTableSchema::Reader read_schema = LanceTableSchema::FromDataset) {
   auto &catalog = base.catalog;
   auto &schema = base.schema;
 
@@ -240,7 +240,7 @@ BuildLanceTableEntryFromDataset(ClientContext &context,
   create_info.internal = internal;
   create_info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 
-  auto live = LanceTableSchema::FromDataset(context, dataset);
+  auto live = read_schema(context, dataset);
   live.LoadTableComment(dataset);
   create_info.comment = live.comment;
   create_info.columns = std::move(live.columns);
@@ -262,9 +262,9 @@ BuildLanceTableEntryFromDataset(ClientContext &context,
   return entry;
 }
 
-static unique_ptr<CatalogEntry>
-BuildUpdatedLanceTableEntry(ClientContext &context, const LanceTableEntry &base,
-                            bool internal) {
+static unique_ptr<CatalogEntry> BuildUpdatedLanceTableEntry(
+    ClientContext &context, const LanceTableEntry &base, bool internal,
+    LanceTableSchema::Reader read_schema = LanceTableSchema::FromDataset) {
   string display_uri;
   void *dataset = LanceOpenDatasetForTable(context, base, display_uri);
   if (!dataset) {
@@ -273,7 +273,8 @@ BuildUpdatedLanceTableEntry(ClientContext &context, const LanceTableEntry &base,
   }
   unique_ptr<LanceTableEntry> entry;
   try {
-    entry = BuildLanceTableEntryFromDataset(context, base, internal, dataset);
+    entry = BuildLanceTableEntryFromDataset(context, base, internal, dataset,
+                                            read_schema);
   } catch (...) {
     lance_close_dataset(dataset);
     throw;
@@ -344,11 +345,12 @@ static bool IsImplicitCastUsingExpression(const ParsedExpression &expr,
 }
 
 unique_ptr<CatalogEntry>
-LanceTableEntry::Rebuild(ClientContext &context) const {
+LanceTableEntry::Rebuild(ClientContext &context,
+                         LanceTableSchema::Reader read_schema) const {
   if (IsHistorical()) {
     throw InternalException("A historical Lance table version is read-only");
   }
-  return BuildUpdatedLanceTableEntry(context, *this, internal);
+  return BuildUpdatedLanceTableEntry(context, *this, internal, read_schema);
 }
 
 struct TimestampCutoff {
@@ -1027,8 +1029,10 @@ void LanceTableEntry::ValidateLiveSchemaOrReplace(ClientContext &context,
       name, display_uri);
 }
 
-LanceTableSchema LanceTableEntry::FetchLiveSchema(ClientContext &context,
-                                                  string &out_display_uri) {
+LanceTableSchema
+LanceTableEntry::FetchLiveSchema(ClientContext &context,
+                                 string &out_display_uri,
+                                 LanceTableSchema::Reader read_schema) {
   auto entry =
       LanceGetOrOpenDatasetEntryForTable(context, *this, out_display_uri);
   auto *dataset = entry ? entry->Handle() : nullptr;
@@ -1036,17 +1040,20 @@ LanceTableSchema LanceTableEntry::FetchLiveSchema(ClientContext &context,
     throw IOException("Failed to open Lance dataset: " + out_display_uri +
                       LanceFormatErrorSuffix());
   }
-  return LanceTableSchema::FromDataset(context, dataset);
+  return read_schema(context, dataset);
 }
 
-bool LanceTableEntry::IsSchemaStale(ClientContext &context) {
+bool LanceTableEntry::IsSchemaStale(ClientContext &context,
+                                    LanceTableSchema::Reader read_schema) {
   string display_uri;
-  return !MatchesLiveSchemaState(FetchLiveSchema(context, display_uri));
+  return !MatchesLiveSchemaState(
+      FetchLiveSchema(context, display_uri, read_schema));
 }
 
 void LanceTableEntry::VerifySchemaFreshness(ClientContext &context) {
   string display_uri;
-  auto live = FetchLiveSchema(context, display_uri);
+  auto live =
+      FetchLiveSchema(context, display_uri, LanceTableSchema::FromDataset);
   ValidateLiveSchemaOrReplace(context, live, display_uri);
 }
 

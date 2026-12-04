@@ -380,15 +380,23 @@ bool SchemaNeedsRewrite(const ArrowSchema *schema) {
   if (!schema) {
     return false;
   }
-  if (FindRule(schema->format) || HasArrowJsonExtension(schema)) {
-    return true;
-  }
-  for (int64_t child_idx = 0; child_idx < schema->n_children; child_idx++) {
-    if (SchemaNeedsRewrite(schema->children[child_idx])) {
-      return true;
+  // Arrow decimal scales are signed. DuckDB assumes an unsigned scale while
+  // importing the format and would raise an internal integer-cast error.
+  const char *format = schema->format;
+  if (format && std::strncmp(format, "d:", 2) == 0) {
+    const char *scale = std::strchr(format, ',');
+    if (scale && scale[1] == '-') {
+      throw NotImplementedException(
+          "Unsupported negative scale in Arrow decimal %s", format);
     }
   }
-  return SchemaNeedsRewrite(schema->dictionary);
+  bool needs_rewrite = FindRule(format) || HasArrowJsonExtension(schema);
+  for (int64_t child_idx = 0; child_idx < schema->n_children; child_idx++) {
+    if (SchemaNeedsRewrite(schema->children[child_idx])) {
+      needs_rewrite = true;
+    }
+  }
+  return SchemaNeedsRewrite(schema->dictionary) || needs_rewrite;
 }
 
 // --- Array buffer rewrite ---------------------------------------------------

@@ -53,6 +53,7 @@
 #include "lance_write.hpp"
 
 #include <cstring>
+#include <exception>
 #include <memory>
 
 #include <algorithm>
@@ -330,6 +331,31 @@ FindDirectoryNamespaceTable(const LanceDirectoryNamespaceConfig &ns,
   return matched;
 }
 
+struct UnreadableDirectorySchema : public std::exception {};
+
+// Directory enumeration can skip an unreadable table. Limit that recovery to
+// importing its schema, so failures opening storage or running the catalog
+// callback retain their own behavior.
+static LanceTableSchema ReadDirectoryInventorySchema(ClientContext &context,
+                                                     void *dataset) {
+  try {
+    return LanceTableSchema::FromDataset(context, dataset);
+  } catch (const Exception &ex) {
+    switch (ErrorData(ex).Type()) {
+    case ExceptionType::NOT_IMPLEMENTED:
+    case ExceptionType::INVALID_INPUT:
+    case ExceptionType::PARSER:
+    case ExceptionType::BINDER:
+    case ExceptionType::CONVERSION:
+    case ExceptionType::SERIALIZATION:
+    case ExceptionType::IO:
+      throw UnreadableDirectorySchema{};
+    default:
+      throw;
+    }
+  }
+}
+
 // Namespace enumeration needs the current context for credential resolution.
 // DuckDB's DefaultGenerator only supports context-free enumeration.
 class LanceTableGenerator {
@@ -337,8 +363,9 @@ public:
   explicit LanceTableGenerator(Catalog &catalog) : catalog(catalog) {}
   virtual ~LanceTableGenerator() = default;
 
-  virtual unique_ptr<CatalogEntry>
-  CreateDefaultEntry(ClientContext &context, const Identifier &entry_name) = 0;
+  virtual unique_ptr<CatalogEntry> CreateDefaultEntry(
+      ClientContext &context, const Identifier &entry_name,
+      LanceTableSchema::Reader read_schema = LanceTableSchema::FromDataset) = 0;
   virtual vector<Identifier> GetDefaultEntries(ClientContext &context) = 0;
 
 protected:
@@ -352,20 +379,21 @@ public:
       : LanceTableGenerator(catalog), schema(schema), ns(std::move(ns)) {}
 
   unique_ptr<CatalogEntry>
-  CreateDefaultEntry(ClientContext &context,
-                     const Identifier &entry_name_p) override {
+  CreateDefaultEntry(ClientContext &context, const Identifier &entry_name_p,
+                     LanceTableSchema::Reader read_schema) override {
     if (!ns) {
       throw InternalException("Lance directory namespace config is missing");
     }
-    return CreateEntry(context, schema, *ns, entry_name_p, {}, {}, nullptr);
+    return CreateEntry(context, schema, *ns, entry_name_p, {}, {}, nullptr,
+                       false, read_schema);
   }
 
-  static unique_ptr<CatalogEntry>
-  CreateEntry(ClientContext &context, SchemaCatalogEntry &schema,
-              const LanceDirectoryNamespaceConfig &ns,
-              const Identifier &entry_name_p, const string &binding_key,
-              const string &resolved_root, const BoundAtClause *at,
-              bool pinned_only = false) {
+  static unique_ptr<CatalogEntry> CreateEntry(
+      ClientContext &context, SchemaCatalogEntry &schema,
+      const LanceDirectoryNamespaceConfig &ns, const Identifier &entry_name_p,
+      const string &binding_key, const string &resolved_root,
+      const BoundAtClause *at, bool pinned_only = false,
+      LanceTableSchema::Reader read_schema = LanceTableSchema::FromDataset) {
     const auto &entry_name = entry_name_p.GetIdentifierName();
     if (!IsSafeDatasetTableName(entry_name)) {
       throw InvalidInputException(
@@ -411,15 +439,7 @@ public:
     CreateTableInfo info(schema, Identifier(entry_name));
     info.internal = true;
     info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-    LanceTableSchema live;
-    try {
-      live = LanceTableSchema::FromDataset(context, dataset);
-    } catch (...) {
-      if (at) {
-        throw;
-      }
-      return nullptr;
-    }
+    auto live = read_schema(context, dataset);
     live.LoadTableComment(dataset);
     info.columns = std::move(live.columns);
     info.constraints = std::move(live.constraints);
@@ -510,8 +530,8 @@ public:
         headers_tsv(std::move(headers_tsv)) {}
 
   unique_ptr<CatalogEntry>
-  CreateDefaultEntry(ClientContext &context,
-                     const Identifier &entry_name_p) override {
+  CreateDefaultEntry(ClientContext &context, const Identifier &entry_name_p,
+                     LanceTableSchema::Reader read_schema) override {
     const auto &entry_name = entry_name_p.GetIdentifierName();
     auto table_id = AppendRestNamespaceId(namespace_id, entry_name, delimiter);
     string bearer_token;
@@ -555,7 +575,7 @@ public:
       throw IOException("Failed to open Lance namespace table: " + table_id +
                         error);
     }
-    auto live = LanceTableSchema::FromDataset(context, dataset.get());
+    auto live = read_schema(context, dataset.get());
     live.LoadTableComment(dataset.get());
     return MakeNamespaceEntry(entry_name, table_id, std::move(live));
   }
@@ -1067,9 +1087,14 @@ public:
       names = table_default_generator->GetDefaultEntries(*transaction.context);
     }
     for (auto &name : names) {
-      auto entry = LookupEntryInternal(
-          transaction, EntryLookupInfo(type, QualifiedName(name)),
-          directory_ns ? &name : nullptr);
+      optional_ptr<CatalogEntry> entry;
+      try {
+        entry = LookupEntryInternal(transaction,
+                                    EntryLookupInfo(type, QualifiedName(name)),
+                                    directory_ns ? &name : nullptr);
+      } catch (const UnreadableDirectorySchema &) {
+        continue;
+      }
       if (entry && dynamic_cast<LanceTableEntry *>(entry.get())) {
         callback(*entry);
       }
@@ -1564,6 +1589,8 @@ private:
         }
       }
     }
+    auto read_schema = physical_name ? ReadDirectoryInventorySchema
+                                     : LanceTableSchema::FromDataset;
     if (found == tables.end()) {
       if (directory_ns) {
         if (physical_name) {
@@ -1582,7 +1609,7 @@ private:
         }
       }
       auto entry = table_default_generator->CreateDefaultEntry(
-          *transaction.context, backend_name);
+          *transaction.context, backend_name, read_schema);
       if (!entry && rest_ns &&
           backend_name.GetIdentifierName() != name.GetIdentifierName()) {
         historical_names.erase(name);
@@ -1598,9 +1625,9 @@ private:
     {
       auto &table = found->second->Cast<LanceTableEntry>();
       try {
-        if (table.IsSchemaStale(*transaction.context)) {
-          found->second =
-              shared_ptr<CatalogEntry>(table.Rebuild(*transaction.context));
+        if (table.IsSchemaStale(*transaction.context, read_schema)) {
+          found->second = shared_ptr<CatalogEntry>(
+              table.Rebuild(*transaction.context, read_schema));
         }
       } catch (IOException &) {
         // Preserve metadata access and DROP when storage is unavailable.
