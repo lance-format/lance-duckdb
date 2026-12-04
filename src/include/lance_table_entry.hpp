@@ -23,6 +23,7 @@ struct ArrowTableSchema;
 // A transient interpretation shared by catalog discovery, rebuild, and
 // freshness checks. Comments never affect binding or freshness.
 struct LanceTableSchema {
+  using Reader = LanceTableSchema (*)(ClientContext &, void *);
   // Read original Arrow formats, coerce the schema in place, and populate
   // the same Arrow mapping that scan binding uses.
   static LanceTableSchema FromArrow(ClientContext &context, ArrowSchema &schema,
@@ -90,7 +91,9 @@ public:
                  const int64_t *version) const;
   // Rebuild metadata without changing storage. Executing queries retain their
   // previous generation until QueryEnd; prepared statements rebind on EXECUTE.
-  unique_ptr<CatalogEntry> Rebuild(ClientContext &context) const;
+  unique_ptr<CatalogEntry> Rebuild(ClientContext &context,
+                                   LanceTableSchema::Reader read_schema =
+                                       LanceTableSchema::FromDataset) const;
 
   unique_ptr<CatalogEntry> Copy(ClientContext &context) const override;
 
@@ -140,7 +143,8 @@ public:
   // scan): reports whether the declared schema state diverged from the
   // dataset on storage without replacing anything. Infrastructure errors
   // (e.g. dataset unreachable) still propagate as exceptions.
-  bool IsSchemaStale(ClientContext &context);
+  bool IsSchemaStale(ClientContext &context,
+                     LanceTableSchema::Reader read_schema);
 
   unique_ptr<BaseStatistics> GetStatistics(ClientContext &, column_t) override {
     return nullptr;
@@ -220,7 +224,8 @@ private:
 
   // Uses the revalidated dataset handle; infrastructure errors propagate.
   LanceTableSchema FetchLiveSchema(ClientContext &context,
-                                   string &out_display_uri);
+                                   string &out_display_uri,
+                                   LanceTableSchema::Reader read_schema);
 
   // Best-effort cache replacement followed by a fail-closed error on mismatch.
   // The current query keeps this entry's generation pinned.

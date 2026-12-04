@@ -1,5 +1,5 @@
 # name: test/sql/namespace_bad_table_resilience.test
-# description: SHOW TABLES does not crash when a namespace contains a bad table
+# description: Directory lookups diagnose unreadable schemas and enumeration still returns readable tables
 # group: [sql]
 
 require lance
@@ -18,21 +18,143 @@ statement ok
 COPY (SELECT 'corrupt'::VARCHAR AS garbage)
 TO '{TEST_DIR}/nsroot_badtable/bad_table.lance/_versions/1.manifest' (FORMAT csv, header false);
 
+# PyLance wrote price=17 (int64) at v1 and overwrote it with price=11.25
+# (decimal256(20, 2)) at v2. Stage the native files with only v1 published.
+foreach directory Prices.lance Prices.lance/_versions Prices.lance/_transactions Prices.lance/data
+
+statement ok
+COPY (SELECT NULL::BLOB WHERE false)
+TO '{TEST_DIR}/nsroot_badtable/{directory}' (FORMAT BLOB, PER_THREAD_OUTPUT true);
+
+endloop
+
+statement ok
+SET VARIABLE native_files = (
+  SELECT list(replace(file, chr(92), '/') ORDER BY file)
+  FROM glob(['test/data/catalog_schema_fixture.lance/_transactions/*',
+             'test/data/catalog_schema_fixture.lance/data/*',
+             'test/data/catalog_schema_fixture.lance/_versions/1.manifest'])
+);
+
+# Five transactions, two data files and the initial manifest.
+loop i 1 9
+
+statement ok
+COPY (SELECT content FROM read_blob(getvariable('native_files')[{i}]))
+TO (replace(getvariable('native_files')[{i}], 'test/data/catalog_schema_fixture.lance',
+            '{TEST_DIR}/nsroot_badtable/Prices.lance')) (FORMAT BLOB);
+
+endloop
+
 statement ok
 ATTACH '{TEST_DIR}/nsroot_badtable' AS ns (TYPE LANCE);
 
-# SHOW TABLES should succeed and include the good table (bad table is
-# filtered out because its dataset cannot be opened).
 query I
-SELECT count(*) FROM (SHOW TABLES FROM ns.main) WHERE name = 'good_table'
+SELECT price FROM ns.main.prices;
 ----
-1
+17
+
+# Publish v2 while the catalog still has the readable entry cached.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/catalog_schema_fixture.lance/_versions/2.manifest'))
+TO '{TEST_DIR}/nsroot_badtable/Prices.lance/_versions/2.manifest' (FORMAT BLOB);
+
+query T
+SHOW TABLES FROM ns.main;
+----
+good_table
+
+statement error
+SELECT price FROM ns.main.prices;
+----
+Unsupported Internal Arrow Type for Decimal d:20,2,256
+
+# A fresh attachment must report the same cause as direct and historical SQL.
+statement ok
+ATTACH '{TEST_DIR}/nsroot_badtable' AS fresh (TYPE LANCE);
+
+statement error
+SELECT price FROM '{TEST_DIR}/nsroot_badtable/Prices.lance';
+----
+Unsupported Internal Arrow Type for Decimal d:20,2,256
+
+statement error
+SELECT price FROM fresh.main.prices;
+----
+Unsupported Internal Arrow Type for Decimal d:20,2,256
+
+statement error
+SELECT price FROM ns.main."Prices" AT (VERSION => 2);
+----
+Unsupported Internal Arrow Type for Decimal d:20,2,256
+
+statement error
+SELECT * FROM ns.main.absent;
+----
+Table with name absent does not exist
+
+statement ok
+DROP TABLE IF EXISTS ns.main.absent;
+
+query T
+SHOW TABLES FROM ns.main;
+----
+good_table
 
 # Querying the good table must still work.
 query II
 SELECT * FROM ns.main.good_table
 ----
 1	hello
+
+# Stored DEFAULT metadata can fail in the binder as well as in the parser.
+statement ok
+COPY (SELECT content FROM read_blob('test/data/catalog_schema_fixture.lance/_versions/3.manifest'))
+TO '{TEST_DIR}/nsroot_badtable/Prices.lance/_versions/3.manifest' (FORMAT BLOB);
+
+statement error
+SELECT * FROM ns.main.prices;
+----
+Subquery returns 2 columns - expected 1
+
+query T
+SHOW TABLES FROM ns.main;
+----
+good_table
+
+# This schema has FLOAT16 followed by STRUCT(price decimal128(10,-2)).
+statement ok
+COPY (SELECT content FROM read_blob('test/data/catalog_schema_fixture.lance/_versions/4.manifest'))
+TO '{TEST_DIR}/nsroot_badtable/Prices.lance/_versions/4.manifest' (FORMAT BLOB);
+
+statement error
+SELECT * FROM '{TEST_DIR}/nsroot_badtable/Prices.lance';
+----
+Unsupported negative scale in Arrow decimal
+
+statement error
+SELECT * FROM ns.main.prices;
+----
+Unsupported negative scale in Arrow decimal
+
+query T
+SHOW TABLES FROM ns.main;
+----
+good_table
+
+statement ok
+COPY (SELECT content FROM read_blob('test/data/catalog_schema_fixture.lance/_versions/5.manifest'))
+TO '{TEST_DIR}/nsroot_badtable/Prices.lance/_versions/5.manifest' (FORMAT BLOB);
+
+# A field name containing NUL cannot be exported through the Arrow C ABI.
+# Exact metadata lookup must not return the cached column from v1.
+statement error
+SELECT name FROM pragma_table_info('ns.main.prices');
+----
+Failed to export Lance schema to Arrow C Data Interface
+
+statement ok
+DETACH fresh;
 
 statement ok
 DETACH ns;
