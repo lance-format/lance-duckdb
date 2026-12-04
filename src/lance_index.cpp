@@ -22,6 +22,8 @@
 #include "lance_arrow_compat.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
+#include "lance_insert.hpp"
+#include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
 
 #include <algorithm>
@@ -748,19 +750,9 @@ static void BuildLanceParamsJsonFromDuckdbWithOptions(
 // --- Lance index metadata listing (SHOW INDEXES / PRAGMA / system table) ---
 
 struct LanceIndexListBindData final : public TableFunctionData {
-  string file_path;
-
-  void *dataset = nullptr;
+  LanceDatasetReference target;
   ArrowSchemaWrapper schema_root;
   ArrowTableSchema arrow_table;
-  vector<string> names;
-  vector<LogicalType> types;
-
-  ~LanceIndexListBindData() override {
-    if (dataset) {
-      lance_close_dataset(dataset);
-    }
-  }
 };
 
 struct LanceIndexListGlobalState final : public GlobalTableFunctionState {
@@ -787,34 +779,12 @@ struct LanceIndexListLocalState final : public ArrowScanLocalState {
 };
 
 static unique_ptr<FunctionData>
-LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
-                   vector<LogicalType> &return_types,
-                   vector<Identifier> &names) {
-  if (input.inputs.size() != 1) {
-    throw BinderException("__lance_indexes requires exactly one input");
-  }
-  if (input.inputs[0].IsNull()) {
-    throw BinderException("__lance_indexes dataset uri cannot be NULL");
-  }
-
+BindIndexListSchema(ClientContext &context, LanceDatasetReference target,
+                    vector<LogicalType> &return_types,
+                    vector<Identifier> &names) {
   auto result = make_uniq<LanceIndexListBindData>();
-  result->file_path = input.inputs[0].GetValue<string>();
-  if (result->file_path.empty()) {
-    throw BinderException("__lance_indexes dataset uri cannot be empty");
-  }
-
-  result->dataset = LanceOpenDataset(context, result->file_path);
-  if (!result->dataset) {
-    throw IOException("Failed to open Lance dataset: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-
-  auto *schema_handle = lance_get_index_list_schema(result->dataset);
-  if (!schema_handle) {
-    throw IOException("Failed to get Lance index list schema: " +
-                      result->file_path + LanceFormatErrorSuffix());
-  }
-
+  result->target = std::move(target);
+  auto *schema_handle = lance_get_index_list_schema();
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
   if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
@@ -827,14 +797,30 @@ LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
   lance_free_schema(schema_handle);
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->arrow_table, result->schema_root.arrow_schema);
-  result->names = result->arrow_table.GetNames();
-  result->types = result->arrow_table.GetTypes();
-  names.clear();
-  for (const auto &name : result->names) {
+  for (const auto &name : result->arrow_table.GetNames()) {
     names.emplace_back(name);
   }
-  return_types = result->types;
+  return_types = result->arrow_table.GetTypes();
   return std::move(result);
+}
+
+static unique_ptr<FunctionData>
+LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
+                   vector<LogicalType> &return_types,
+                   vector<Identifier> &names) {
+  if (input.inputs.size() != 1) {
+    throw BinderException("__lance_indexes requires exactly one input");
+  }
+  if (input.inputs[0].IsNull()) {
+    throw BinderException("__lance_indexes dataset uri cannot be NULL");
+  }
+
+  auto path = input.inputs[0].GetValue<string>();
+  if (path.empty()) {
+    throw BinderException("__lance_indexes dataset uri cannot be empty");
+  }
+  return BindIndexListSchema(context, {std::move(path), false}, return_types,
+                             names);
 }
 
 static unique_ptr<FunctionData>
@@ -869,46 +855,9 @@ LanceIndexListTableBind(ClientContext &context, TableFunctionBindInput &input,
         "__lance_indexes_table only supports tables backed by Lance");
   }
 
-  auto result = make_uniq<LanceIndexListBindData>();
-  result->file_path = catalog + "." + schema + "." + table;
-
-  string display_uri;
-  result->dataset =
-      LanceOpenDatasetForTable(context, *lance_entry, display_uri);
-  if (!display_uri.empty()) {
-    result->file_path = display_uri;
-  }
-  if (!result->dataset) {
-    throw IOException("Failed to open Lance dataset: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-
-  auto *schema_handle = lance_get_index_list_schema(result->dataset);
-  if (!schema_handle) {
-    throw IOException("Failed to get Lance index list schema: " +
-                      result->file_path + LanceFormatErrorSuffix());
-  }
-
-  memset(&result->schema_root.arrow_schema, 0,
-         sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance index list schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
-  ArrowTableFunction::PopulateArrowTableSchema(
-      context, result->arrow_table, result->schema_root.arrow_schema);
-  result->names = result->arrow_table.GetNames();
-  result->types = result->arrow_table.GetTypes();
-  names.clear();
-  for (const auto &name : result->names) {
-    names.emplace_back(name);
-  }
-  return_types = result->types;
-  return std::move(result);
+  return BindIndexListSchema(
+      context, LanceResolvedDataset{string(), lance_entry}.Reference(),
+      return_types, names);
 }
 
 static unique_ptr<GlobalTableFunctionState>
@@ -930,18 +879,36 @@ LanceIndexListInitLocal(ExecutionContext &context,
       make_uniq<LanceIndexListLocalState>(std::move(chunk), context.client);
   result->column_ids = input.column_ids;
   result->global_state = &global;
+  auto &bind = input.bind_data->Cast<LanceIndexListBindData>();
+  shared_ptr<LanceDatasetCacheEntry> pinned;
+  void *pending = nullptr;
+  auto target = bind.target.Resolve(context.client);
+  if (target.table && !context.client.transaction.IsAutoCommit()) {
+    pending = LanceGetPendingIndex(context.client, target.table->catalog,
+                                   bind.target.identifier, pinned);
+  }
+  if (!pinned) {
+    string display_uri;
+    auto handle = target.Open(context.client, display_uri);
+    if (!handle) {
+      throw IOException("Failed to open Lance dataset: " + display_uri +
+                        LanceFormatErrorSuffix());
+    }
+    pinned =
+        make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(display_uri));
+  }
+  result->stream = lance_create_index_list_stream(pinned->Handle(), pending);
+  if (!result->stream) {
+    throw IOException("Failed to open Lance index list stream" +
+                      LanceFormatErrorSuffix());
+  }
   return std::move(result);
 }
 
 static bool LanceIndexListLoadNextBatch(LanceIndexListLocalState &local_state,
-                                        const LanceIndexListBindData &bind_data,
                                         LanceIndexListGlobalState &global) {
   if (!local_state.stream) {
-    local_state.stream = lance_create_index_list_stream(bind_data.dataset);
-    if (!local_state.stream) {
-      throw IOException("Failed to open Lance index list stream" +
-                        LanceFormatErrorSuffix());
-    }
+    return false;
   }
 
   void *batch = nullptr;
@@ -982,7 +949,7 @@ static void LanceIndexListFunc(ClientContext &context, TableFunctionInput &data,
   while (true) {
     if (local_state.chunk_offset >=
         NumericCast<idx_t>(local_state.chunk->arrow_array.length)) {
-      if (!LanceIndexListLoadNextBatch(local_state, bind_data, global_state)) {
+      if (!LanceIndexListLoadNextBatch(local_state, global_state)) {
         return;
       }
     }
@@ -1338,137 +1305,103 @@ static void LancePrewarmIndex(ClientContext &context, TableFunctionInput &data,
   output.CheckCardinality(1);
 }
 
-static void LanceCreateIndexFunc(ClientContext &context,
-                                 TableFunctionInput &data, DataChunk &output) {
-  auto &gstate = data.global_state->Cast<LanceIndexDdlGlobalState>();
-  if (gstate.finished) {
-    return;
+static optional_ptr<LanceTableEntry>
+GetIndexTarget(ClientContext &context, const LanceIndexDdlBindData &bind) {
+  if (!bind.target_is_table) {
+    return nullptr;
   }
-  gstate.finished = true;
+  auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
+                                  QualifiedName(Identifier(bind.catalog),
+                                                Identifier(bind.schema),
+                                                Identifier(bind.table)));
+  auto *table =
+      dynamic_cast<LanceTableEntry *>(&entry.Cast<TableCatalogEntry>());
+  if (!table) {
+    throw BinderException("Index target is no longer an attached Lance table");
+  }
+  return table;
+}
 
-  auto &bind_data = data.bind_data->Cast<LanceIndexDdlBindData>();
-  void *dataset = nullptr;
-  string display_uri = bind_data.dataset_uri;
-  optional_ptr<LanceTableEntry> resolved_table;
-  if (bind_data.target_is_table) {
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                                    QualifiedName(Identifier(bind_data.catalog),
-                                                  Identifier(bind_data.schema),
-                                                  Identifier(bind_data.table)));
-    auto &table_entry = entry.Cast<TableCatalogEntry>();
-    auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-    if (!lance_entry) {
-      throw InternalException(
-          "__lance_create_index_table resolved non-Lance table entry");
-    }
-    resolved_table = lance_entry;
-    dataset = LanceOpenDatasetForTable(context, *lance_entry, display_uri);
-  } else {
-    dataset = LanceOpenDataset(context, bind_data.dataset_uri);
+template <class MUTATION>
+static void ExecuteIndexMutation(ClientContext &context,
+                                 optional_ptr<LanceTableEntry> table,
+                                 const string &path, const char *operation,
+                                 MUTATION mutate) {
+  const bool stage = table && !context.transaction.IsAutoCommit();
+  if (stage) {
+    LanceRejectWriteAfterPendingWrite(context, *table, LanceWriteKind::INDEX);
   }
-  if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + display_uri +
+  string uri = path;
+  auto *handle = table ? LanceOpenDatasetForTable(context, *table, uri)
+                       : LanceOpenDataset(context, path);
+  if (!handle) {
+    throw IOException("Failed to open Lance dataset: " + uri +
                       LanceFormatErrorSuffix());
   }
-
-  vector<string> columns = bind_data.columns;
-  if (resolved_table) {
-    for (auto &c : columns) {
-      c = ResolveTableIndexColumnPath(*resolved_table, c);
-    }
-  }
-  vector<const char *> col_ptrs;
-  col_ptrs.reserve(columns.size());
-  for (auto &c : columns) {
-    col_ptrs.push_back(c.c_str());
-  }
-  const char *name_ptr =
-      bind_data.index_name.empty() ? nullptr : bind_data.index_name.c_str();
-  const char *params_ptr =
-      bind_data.params_json.empty() ? nullptr : bind_data.params_json.c_str();
-
-  int32_t rc;
+  auto dataset =
+      make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(uri));
+  void *pending = nullptr;
   {
     LanceInterruptScope interrupt_scope(context);
-    rc = lance_dataset_create_index(
-        dataset, name_ptr, col_ptrs.data(), col_ptrs.size(),
-        bind_data.index_type.c_str(), params_ptr, bind_data.replace ? 1 : 0,
-        bind_data.train ? 1 : 0);
-  }
-  lance_close_dataset(dataset);
-  if (rc != 0) {
-    context.BlockingInterruptCheck();
-    throw IOException("Failed to create Lance index" +
-                      LanceFormatErrorSuffix());
-  }
-  if (bind_data.target_is_table) {
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                                    QualifiedName(Identifier(bind_data.catalog),
-                                                  Identifier(bind_data.schema),
-                                                  Identifier(bind_data.table)));
-    auto &table_entry = entry.Cast<TableCatalogEntry>();
-    auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-    if (!lance_entry) {
-      throw InternalException(
-          "__lance_create_index_table resolved non-Lance table entry");
+    if (mutate(handle, stage ? &pending : nullptr) != 0) {
+      context.BlockingInterruptCheck();
+      throw IOException("Failed to %s Lance index%s", operation,
+                        LanceFormatErrorSuffix());
     }
-    LanceInvalidateDatasetCacheForTable(context, *lance_entry);
+  }
+  if (stage) {
+    RegisterLancePinnedTransaction(context, *table, std::move(dataset), pending,
+                                   LanceWriteKind::INDEX);
+  } else if (table) {
+    LanceInvalidateDatasetCacheForTable(context, *table);
   } else {
-    LanceInvalidateDatasetCacheForPath(context, bind_data.dataset_uri);
+    LanceInvalidateDatasetCacheForPath(context, path);
   }
 }
 
-static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
-                               DataChunk &output) {
-  auto &gstate = data.global_state->Cast<LanceIndexDdlGlobalState>();
-  if (gstate.finished) {
+static void CreateLanceIndex(ClientContext &context,
+                             optional_ptr<LanceTableEntry> table,
+                             const string &path, const string &name,
+                             const string &column, const string &type,
+                             const string &params, bool replace, bool train) {
+  const char *field = column.c_str();
+  ExecuteIndexMutation(
+      context, table, path, "create", [&](void *dataset, void **pending) {
+        return lance_dataset_create_index(
+            dataset, name.empty() ? nullptr : name.c_str(), &field, 1,
+            type.c_str(), params.empty() ? nullptr : params.c_str(), replace,
+            train, pending);
+      });
+}
+
+static void LanceCreateIndexFunc(ClientContext &context,
+                                 TableFunctionInput &data, DataChunk &) {
+  auto &state = data.global_state->Cast<LanceIndexDdlGlobalState>();
+  if (state.finished) {
     return;
   }
-  gstate.finished = true;
+  state.finished = true;
+  const auto &bind = data.bind_data->Cast<LanceIndexDdlBindData>();
+  auto table = GetIndexTarget(context, bind);
+  auto column = table ? ResolveTableIndexColumnPath(*table, bind.columns.at(0))
+                      : bind.columns.at(0);
+  CreateLanceIndex(context, table, bind.dataset_uri, bind.index_name, column,
+                   bind.index_type, bind.params_json, bind.replace, bind.train);
+}
 
-  auto &bind_data = data.bind_data->Cast<LanceIndexDdlBindData>();
-  void *dataset = nullptr;
-  string display_uri = bind_data.dataset_uri;
-  if (bind_data.target_is_table) {
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                                    QualifiedName(Identifier(bind_data.catalog),
-                                                  Identifier(bind_data.schema),
-                                                  Identifier(bind_data.table)));
-    auto &table_entry = entry.Cast<TableCatalogEntry>();
-    auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-    if (!lance_entry) {
-      throw InternalException(
-          "__lance_drop_index_table resolved non-Lance table entry");
-    }
-    dataset = LanceOpenDatasetForTable(context, *lance_entry, display_uri);
-  } else {
-    dataset = LanceOpenDataset(context, bind_data.dataset_uri);
+static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
+                               DataChunk &) {
+  auto &state = data.global_state->Cast<LanceIndexDdlGlobalState>();
+  if (state.finished) {
+    return;
   }
-  if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
-  }
-
-  auto rc = lance_dataset_drop_index(dataset, bind_data.index_name.c_str());
-  lance_close_dataset(dataset);
-  if (rc != 0) {
-    throw IOException("Failed to drop Lance index" + LanceFormatErrorSuffix());
-  }
-  if (bind_data.target_is_table) {
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                                    QualifiedName(Identifier(bind_data.catalog),
-                                                  Identifier(bind_data.schema),
-                                                  Identifier(bind_data.table)));
-    auto &table_entry = entry.Cast<TableCatalogEntry>();
-    auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-    if (!lance_entry) {
-      throw InternalException(
-          "__lance_drop_index_table resolved non-Lance table entry");
-    }
-    LanceInvalidateDatasetCacheForTable(context, *lance_entry);
-  } else {
-    LanceInvalidateDatasetCacheForPath(context, bind_data.dataset_uri);
-  }
+  state.finished = true;
+  const auto &bind = data.bind_data->Cast<LanceIndexDdlBindData>();
+  ExecuteIndexMutation(context, GetIndexTarget(context, bind), bind.dataset_uri,
+                       "drop", [&](void *dataset, void **pending) {
+                         return lance_dataset_drop_index(
+                             dataset, bind.index_name.c_str(), pending);
+                       });
 }
 
 static TableFunction LanceCreateIndexTableFunction() {
@@ -1530,35 +1463,8 @@ public:
   SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                    OperatorSourceInput &input) const override {
     (void)input;
-    auto &client_context = context.client;
-
-    string display_uri;
-    void *dataset =
-        LanceOpenDatasetForTable(client_context, table, display_uri);
-    if (!dataset) {
-      throw IOException("Failed to open Lance dataset: " + display_uri +
-                        LanceFormatErrorSuffix());
-    }
-
-    const char *column_ptr = column.c_str();
-    const char *name_ptr = index_name.empty() ? nullptr : index_name.c_str();
-    const char *params_ptr =
-        params_json.empty() ? nullptr : params_json.c_str();
-
-    int32_t rc;
-    {
-      LanceInterruptScope interrupt_scope(client_context);
-      rc = lance_dataset_create_index(dataset, name_ptr, &column_ptr, 1,
-                                      index_type.c_str(), params_ptr,
-                                      replace ? 1 : 0, train ? 1 : 0);
-    }
-    lance_close_dataset(dataset);
-    if (rc != 0) {
-      client_context.BlockingInterruptCheck();
-      throw IOException("Failed to create Lance index" +
-                        LanceFormatErrorSuffix());
-    }
-    LanceInvalidateDatasetCacheForTable(client_context, table);
+    CreateLanceIndex(context.client, &table, string(), index_name, column,
+                     index_type, params_json, replace, train);
     return SourceResultType::FINISHED;
   }
 
@@ -1917,6 +1823,15 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
     parsed = QualifiedName::Parse(parse_data->target_sql);
     auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, parsed)
                       .Cast<TableCatalogEntry>();
+    if (parse_data->kind != LanceIndexStmtKind::Show) {
+      StatementProperties properties;
+      properties.RegisterDBModify(
+          entry.ParentCatalog(), context,
+          parse_data->kind == LanceIndexStmtKind::Create
+              ? DatabaseModificationType::CREATE_INDEX
+              : DatabaseModificationType::DROP_CATALOG_ENTRY);
+      result.modified_databases = std::move(properties.modified_databases);
+    }
     parsed = entry.schema.GetQualifiedName(entry.name);
     qname = &parsed;
   }

@@ -85,6 +85,9 @@ public:
 
   unique_ptr<GlobalSinkState>
   GetGlobalSinkState(ClientContext &context) const override {
+    if (!context.transaction.IsAutoCommit()) {
+      LanceRejectWriteAfterPendingWrite(context, table, LanceWriteKind::APPEND);
+    }
     return make_uniq<LanceInsertGlobalState>(context, table, column_names,
                                              column_types, return_chunk);
   }
@@ -204,10 +207,9 @@ public:
       }
     }
 
-    RegisterLancePendingAppend(
-        context, table.catalog, std::move(gstate.open_path),
-        std::move(gstate.option_keys), std::move(gstate.option_values),
-        LanceBuildDatasetCacheKeyForTable(context, table), txn);
+    RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
+                               std::move(gstate.option_keys),
+                               std::move(gstate.option_values), txn);
     return SinkFinalizeType::READY;
   }
 
