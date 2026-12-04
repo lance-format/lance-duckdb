@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
+use lance::dataset::transaction::{Operation, Transaction};
+use lance::index::scalar::IndexDetails;
 use lance::index::vector::{IndexFileVersion, VectorIndexParams};
 use lance::index::DatasetIndexExt;
 use lance::Dataset;
@@ -13,6 +15,7 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::IndexType;
 use lance_linalg::distance::DistanceType;
+use lance_table::format::IndexMetadata;
 use lance_table::io::manifest::read_manifest_indexes;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,7 @@ use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
     canonicalize_lance_field_path, cstr_to_str, dataset_handle, to_c_string, FfiError, FfiResult,
 };
+use super::write::UncommittedTransaction;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -43,27 +47,19 @@ struct OptimizeIndexMetricsOutput {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_get_index_list_schema(dataset: *mut c_void) -> *mut c_void {
-    match get_index_list_schema_inner(dataset) {
-        Ok(schema) => {
-            clear_last_error();
-            Box::into_raw(Box::new(schema)) as *mut c_void
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            ptr::null_mut()
-        }
-    }
-}
-
-fn get_index_list_schema_inner(dataset: *mut c_void) -> FfiResult<SchemaHandle> {
-    let _ = unsafe { dataset_handle(dataset)? };
-    Ok(index_list_schema())
+pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
+    clear_last_error();
+    Box::into_raw(Box::new(index_list_schema())) as *mut c_void
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_create_index_list_stream(dataset: *mut c_void) -> *mut c_void {
-    match create_index_list_stream_inner(dataset) {
+pub unsafe extern "C" fn lance_create_index_list_stream(
+    dataset: *mut c_void,
+    pending: *const c_void,
+) -> *mut c_void {
+    // The SQL statement borrows its own transaction until the stream owns its batches.
+    let pending = unsafe { pending.cast::<UncommittedTransaction>().as_ref() };
+    match create_index_list_stream_inner(dataset, pending) {
         Ok(stream) => {
             clear_last_error();
             Box::into_raw(Box::new(stream)) as *mut c_void
@@ -75,27 +71,119 @@ pub unsafe extern "C" fn lance_create_index_list_stream(dataset: *mut c_void) ->
     }
 }
 
-fn create_index_list_stream_inner(dataset: *mut c_void) -> FfiResult<StreamHandle> {
-    let handle = unsafe { dataset_handle(dataset)? };
+enum ListedIndex {
+    Native(Arc<dyn lance_index::IndexDescription>),
+    Legacy(Vec<IndexMetadata>),
+}
 
-    let dataset = handle.dataset.as_ref().clone();
-    let descs = match runtime::block_on(async { dataset.describe_indices(None).await }) {
-        Ok(Ok(v)) => v,
-        Ok(Err(err)) => {
+async fn surviving_indices(
+    ds: &Dataset,
+    removed: &[IndexMetadata],
+) -> lance_core::Result<Vec<ListedIndex>> {
+    // The extension stages one named mutation, including all segments of that name.
+    let removed_name = removed.first().map(|m| m.name.as_str());
+    let original_error = match ds.describe_indices(None).await {
+        Ok(indices) => {
+            return Ok(indices
+                .into_iter()
+                .filter(|index| Some(index.name()) != removed_name)
+                .map(ListedIndex::Native)
+                .collect())
+        }
+        Err(err) if removed.is_empty() => return Err(err),
+        Err(err) => err,
+    };
+    // A group that the writer just dropped can itself be undescribable.
+    // Work from the same query-visible metadata that native SHOW uses.
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for meta in ds.load_indices().await?.iter() {
+        if Some(meta.name.as_str()) != removed_name {
+            groups
+                .entry(meta.name.clone())
+                .or_default()
+                .push(meta.clone());
+        }
+    }
+    // Native descriptions require logical row counts for every fragment.
+    if !groups.is_empty()
+        && ds
+            .manifest()
+            .fragments
+            .iter()
+            .any(|f| f.num_rows().is_none())
+    {
+        return Err(original_error);
+    }
+    let mut result = Vec::with_capacity(groups.len());
+    for (name, group) in groups {
+        // Lance's named lookup skips segments without details. Native unfiltered
+        // descriptions use the first segment's details and validate all fields.
+        if group[0].index_details.is_none() {
+            let first = &group[0];
+            if group.iter().any(|m| {
+                !m.declares_same_fields(first)
+                    || (m.fragment_bitmap.is_none() && !lance_index::is_system_index(m))
+            }) {
+                return Err(original_error);
+            }
+            result.push(ListedIndex::Legacy(group));
+        } else {
+            let indices = ds
+                .describe_indices(Some(lance_index::IndexCriteria::default().with_name(&name)))
+                .await?;
+            let mut indices = indices.into_iter();
+            let Some(index) = indices.next() else {
+                return Err(original_error);
+            };
+            if indices.next().is_some()
+                || index
+                    .metadata()
+                    .iter()
+                    .map(|m| m.uuid)
+                    .ne(group.iter().map(|m| m.uuid))
+            {
+                return Err(original_error);
+            }
+            result.push(ListedIndex::Native(index));
+        }
+    }
+    Ok(result)
+}
+
+struct IndexListRow {
+    name: String,
+    index_type: String,
+    fields: String,
+    rows_indexed: u64,
+    details: Option<String>,
+}
+
+fn create_index_list_stream_inner(
+    dataset: *mut c_void,
+    pending: Option<&UncommittedTransaction>,
+) -> FfiResult<StreamHandle> {
+    let dataset = &unsafe { dataset_handle(dataset)? }.dataset;
+    let (added, removed) = match pending.map(|p| &p.transaction.operation) {
+        Some(Operation::CreateIndex {
+            new_indices,
+            removed_indices,
+        }) => (new_indices.as_slice(), removed_indices.as_slice()),
+        None => (&[][..], &[][..]),
+        Some(_) => {
             return Err(FfiError::new(
-                ErrorCode::DatasetDescribeIndices,
-                format!("dataset describe_indices: {err}"),
+                ErrorCode::InvalidArgument,
+                "expected an index transaction",
             ))
         }
-        Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     };
-
-    let mut index_names = Vec::with_capacity(descs.len());
-    let mut index_types = Vec::with_capacity(descs.len());
-    let mut fields = Vec::with_capacity(descs.len());
-    let mut rows_indexed = Vec::with_capacity(descs.len());
-    let mut details: Vec<Option<String>> = Vec::with_capacity(descs.len());
-
+    let indices = runtime::block_on(surviving_indices(dataset, removed))
+        .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))?
+        .map_err(|e| {
+            FfiError::new(
+                ErrorCode::DatasetDescribeIndices,
+                format!("dataset describe_indices: {e}"),
+            )
+        })?;
     let mut frag_rows = std::collections::HashMap::<u32, u64>::new();
     let mut dataset_frag_ids = roaring::RoaringBitmap::new();
     for frag in dataset.get_fragments() {
@@ -111,42 +199,119 @@ fn create_index_list_stream_inner(dataset: *mut c_void) -> FfiResult<StreamHandl
         _ => u64::MAX,
     };
 
-    for d in descs {
-        index_names.push(d.name().to_string());
-        index_types.push(d.index_type().to_string());
-
-        let mut cols = Vec::new();
-        for &field_id in d.field_ids() {
-            cols.push(
-                dataset
-                    .schema()
-                    .field_path(field_id as i32)
-                    .unwrap_or_else(|_| format!("_field_id_{field_id}")),
-            );
-        }
-        fields.push(cols.join(","));
-
-        rows_indexed.push(estimate_rows_indexed(
+    let field = |id| {
+        dataset
+            .schema()
+            .field_path(id)
+            .unwrap_or_else(|_| format!("_field_id_{id}"))
+    };
+    let rows_covered = |metadata: &[IndexMetadata], fallback| {
+        estimate_rows_indexed(
             dataset_total_rows,
             &dataset_frag_ids,
             &frag_rows,
-            d.as_ref(),
-        ));
-        match d.details() {
-            Ok(v) => details.push(Some(v)),
-            Err(_) => details.push(None),
-        }
+            metadata,
+            fallback,
+        )
+    };
+    let mut rows: Vec<_> = indices
+        .into_iter()
+        .map(|index| match index {
+            ListedIndex::Native(d) => IndexListRow {
+                name: d.name().to_owned(),
+                index_type: d.index_type().to_owned(),
+                fields: d
+                    .field_ids()
+                    .iter()
+                    .map(|&id| field(id as i32))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                rows_indexed: rows_covered(d.metadata(), d.rows_indexed()),
+                details: d.details().ok(),
+            },
+            ListedIndex::Legacy(group) => {
+                let first = &group[0];
+                let index_type = lance_index::infer_system_index_type(first)
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| {
+                        if first.files.as_ref().is_some_and(|files| {
+                            files.iter().any(|f| f.path == lance_index::INDEX_FILE_NAME)
+                        }) {
+                            "Vector"
+                        } else {
+                            "Unknown"
+                        }
+                        .to_owned()
+                    });
+                IndexListRow {
+                    name: first.name.clone(),
+                    index_type,
+                    fields: first
+                        .keyed_fields()
+                        .iter()
+                        .copied()
+                        .map(field)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    rows_indexed: rows_covered(&group, 0),
+                    details: Some("{}".to_owned()),
+                }
+            }
+        })
+        .collect();
+    for meta in added {
+        let detail = meta
+            .index_details
+            .clone()
+            .map(IndexDetails)
+            .ok_or_else(|| {
+                FfiError::new(
+                    ErrorCode::DatasetDescribeIndices,
+                    "missing staged index details",
+                )
+            })?;
+        let plugin = detail
+            .get_plugin()
+            .map_err(|e| FfiError::new(ErrorCode::DatasetDescribeIndices, e.to_string()))?;
+        let position = rows.partition_point(|row| row.name < meta.name);
+        rows.insert(
+            position,
+            IndexListRow {
+                name: meta.name.clone(),
+                index_type: plugin.name().to_owned(),
+                fields: meta
+                    .keyed_fields()
+                    .iter()
+                    .copied()
+                    .map(field)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                rows_indexed: rows_covered(std::slice::from_ref(meta), 0),
+                details: plugin
+                    .details_as_json(&detail.0)
+                    .ok()
+                    .map(|v| v.to_string()),
+            },
+        );
     }
 
     let schema = index_list_schema();
     let batch = RecordBatch::try_new(
         schema,
         vec![
-            Arc::new(StringArray::from(index_names)),
-            Arc::new(StringArray::from(index_types)),
-            Arc::new(StringArray::from(fields)),
-            Arc::new(UInt64Array::from(rows_indexed)),
-            Arc::new(StringArray::from(details)),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.name))),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| &r.index_type),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| &r.fields),
+            )),
+            Arc::new(UInt64Array::from_iter_values(
+                rows.iter().map(|r| r.rows_indexed),
+            )),
+            Arc::new(StringArray::from_iter(
+                rows.iter().map(|r| r.details.as_deref()),
+            )),
         ],
     )
     .map_err(|err| {
@@ -241,10 +406,11 @@ fn estimate_rows_indexed(
     dataset_total_rows: u64,
     dataset_frag_ids: &roaring::RoaringBitmap,
     frag_rows: &std::collections::HashMap<u32, u64>,
-    desc: &dyn lance_index::IndexDescription,
+    metadata: &[IndexMetadata],
+    fallback_rows: u64,
 ) -> u64 {
     let mut bitmap = roaring::RoaringBitmap::new();
-    for meta in desc.metadata() {
+    for meta in metadata {
         if let Some(b) = &meta.fragment_bitmap {
             bitmap |= b;
         }
@@ -252,14 +418,13 @@ fn estimate_rows_indexed(
     if bitmap.is_empty() {
         // Prefer an explicit 0 for indices without fragment coverage (e.g. untrained scalar).
         // Fall back to the description-provided value if we don't have any bitmap information.
-        if desc
-            .metadata()
+        if metadata
             .iter()
             .all(|m| m.fragment_bitmap.as_ref().is_some_and(|b| b.is_empty()))
         {
             return 0;
         }
-        return desc.rows_indexed();
+        return fallback_rows;
     }
 
     // If we can't get per-fragment row counts, but the index covers all fragments, then we can
@@ -279,7 +444,7 @@ fn estimate_rows_indexed(
     } else {
         // If fragment row counts are unknown, fall back to whatever the plugin reports.
         // This can be approximate but should at least be non-zero for trained indices.
-        desc.rows_indexed()
+        fallback_rows
     }
 }
 
@@ -293,6 +458,7 @@ pub unsafe extern "C" fn lance_dataset_create_index(
     params_json: *const c_char,
     replace: u8,
     train: u8,
+    out_transaction: *mut *mut c_void,
 ) -> i32 {
     match dataset_create_index_inner(
         dataset,
@@ -303,8 +469,14 @@ pub unsafe extern "C" fn lance_dataset_create_index(
         params_json,
         replace,
         train,
+        !out_transaction.is_null(),
     ) {
-        Ok(()) => {
+        Ok(transaction) => {
+            if let Some(transaction) = transaction {
+                unsafe {
+                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
+                }
+            }
             clear_last_error();
             0
         }
@@ -325,7 +497,8 @@ fn dataset_create_index_inner(
     params_json: *const c_char,
     replace: u8,
     train: u8,
-) -> FfiResult<()> {
+    stage: bool,
+) -> FfiResult<Option<Transaction>> {
     let handle = unsafe { dataset_handle(dataset)? };
 
     if columns_len == 0 {
@@ -373,6 +546,12 @@ fn dataset_create_index_inner(
         }
     };
 
+    if stage && index_type_norm != "BTREE" {
+        return Err(FfiError::new(
+            ErrorCode::DatasetCreateIndex,
+            "only BTREE creation is supported in explicit Lance transactions",
+        ));
+    }
     let canonical_columns = canonicalize_index_columns(handle.dataset.schema(), &columns)?;
 
     let (lance_index_type, params) = build_index_params(&index_type_norm, params_json.as_deref())?;
@@ -388,9 +567,27 @@ fn dataset_create_index_inner(
             if let Some(name) = index_name {
                 builder = builder.name(name);
             }
-            builder.replace(replace).train(train).await
+            let mut builder = builder.replace(replace).train(train);
+            if !stage {
+                builder.await?;
+                return Ok(None);
+            }
+            let index = builder.execute_uncommitted().await?;
+            let removed_indices = if replace {
+                named_index_segments(&ds, &index.name).await?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, lance_core::Error>(Some(Transaction::new(
+                index.dataset_version,
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices,
+                },
+                None,
+            )))
         }) {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(transaction)) => Ok(transaction),
             Ok(Err(err)) => Err(FfiError::new(
                 ErrorCode::DatasetCreateIndex,
                 format!("dataset create_index: {err}"),
@@ -404,9 +601,15 @@ fn dataset_create_index_inner(
 pub unsafe extern "C" fn lance_dataset_drop_index(
     dataset: *mut c_void,
     index_name: *const c_char,
+    out_transaction: *mut *mut c_void,
 ) -> i32 {
-    match dataset_drop_index_inner(dataset, index_name) {
-        Ok(()) => {
+    match dataset_drop_index_inner(dataset, index_name, !out_transaction.is_null()) {
+        Ok(transaction) => {
+            if let Some(transaction) = transaction {
+                unsafe {
+                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
+                }
+            }
             clear_last_error();
             0
         }
@@ -417,7 +620,20 @@ pub unsafe extern "C" fn lance_dataset_drop_index(
     }
 }
 
-fn dataset_drop_index_inner(dataset: *mut c_void, index_name: *const c_char) -> FfiResult<()> {
+async fn named_index_segments(ds: &Dataset, name: &str) -> lance_core::Result<Vec<IndexMetadata>> {
+    let store = ds.object_store(None).await?;
+    let indices = read_manifest_indexes(&store, ds.manifest_location(), ds.manifest()).await?;
+    Ok(indices
+        .into_iter()
+        .filter(|index| index.name == name)
+        .collect())
+}
+
+fn dataset_drop_index_inner(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+    stage: bool,
+) -> FfiResult<Option<Transaction>> {
     let handle = unsafe { dataset_handle(dataset)? };
     let index_name = unsafe { cstr_to_str(index_name, "index_name")? };
     if index_name.is_empty() {
@@ -428,8 +644,27 @@ fn dataset_drop_index_inner(dataset: *mut c_void, index_name: *const c_char) -> 
     }
 
     let mut ds: Dataset = handle.dataset.as_ref().clone();
-    match runtime::block_on(async { ds.drop_index(index_name).await }) {
-        Ok(Ok(())) => Ok(()),
+    match runtime::block_on(async {
+        if !stage {
+            ds.drop_index(index_name).await?;
+            return Ok(None);
+        }
+        let removed_indices = named_index_segments(&ds, index_name).await?;
+        if removed_indices.is_empty() {
+            return Err(lance_core::Error::index_not_found(format!(
+                "name={index_name}"
+            )));
+        }
+        Ok(Some(Transaction::new(
+            ds.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![],
+                removed_indices,
+            },
+            None,
+        )))
+    }) {
+        Ok(Ok(transaction)) => Ok(transaction),
         Ok(Err(err)) => Err(FfiError::new(
             ErrorCode::DatasetDropIndex,
             format!("dataset drop_index: {err}"),
@@ -993,6 +1228,60 @@ fn index_list_schema() -> SchemaHandle {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+
+    #[tokio::test]
+    async fn pending_drop_hides_an_undescribable_index_and_keeps_legacy_groups() {
+        use arrow::array::{Int32Array, RecordBatchIterator};
+        use lance::dataset::CommitBuilder;
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let ds = Dataset::write(reader, "memory://pending-index-drop", None)
+            .await
+            .unwrap();
+        let keep = IndexMetadata {
+            uuid: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            name: "keep".to_owned(),
+            fields: vec![ds.schema().field("id").unwrap().id],
+            covering_fields: vec![],
+            dataset_version: ds.version_id(),
+            fragment_bitmap: Some([0u32].into_iter().collect()),
+            index_version: 0,
+            index_details: None,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        let drop = IndexMetadata {
+            uuid: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            name: "drop".to_owned(),
+            fragment_bitmap: None,
+            ..keep.clone()
+        };
+        let txn = Transaction::new(
+            ds.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![keep.clone(), drop.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        );
+        let ds = CommitBuilder::new(Arc::new(ds)).execute(txn).await.unwrap();
+        assert!(ds.describe_indices(None).await.is_err());
+        let visible = surviving_indices(&ds, &[drop]).await.unwrap();
+        assert!(
+            matches!(visible.as_slice(), [ListedIndex::Legacy(group)] if group.len() == 1 && group[0].uuid == keep.uuid)
+        );
+        assert!(surviving_indices(&ds, &[keep]).await.is_err());
+    }
 
     fn nested_schema() -> lance_core::datatypes::Schema {
         let arrow = ArrowSchema::new(vec![

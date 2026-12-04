@@ -1,0 +1,237 @@
+# name: test/sql/index_ddl_transaction.test
+# description: An attached index mutation publishes one version at COMMIT
+# group: [sql]
+
+require lance
+
+statement ok writer
+ATTACH '{TEST_DIR}/index_txn' AS idx (TYPE LANCE);
+
+statement ok writer
+CREATE TABLE idx.t AS SELECT 7 AS id, 11 AS value;
+
+statement ok writer
+CREATE TABLE idx.other AS SELECT 8 AS id;
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX by_id ON idx.main.t (id) USING BTREE;
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+1
+
+statement ok writer
+ROLLBACK;
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX by_id ON idx.main.t (id) USING BTREE;
+
+statement ok writer
+COMMIT;
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+2
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+DROP INDEX by_id ON idx.main.t;
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+statement ok writer
+ROLLBACK;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+2
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX other_idx ON idx.main.t (value) USING BTREE WITH (train=false);
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+by_id	BTree	id	1	<REGEX>:.*
+other_idx	BTree	value	0	<REGEX>:.*
+
+statement ok observer
+CREATE INDEX other_idx ON idx.main.t (value) USING BTREE;
+
+statement error writer
+COMMIT;
+----
+<REGEX>:.*[Cc]onflict.*
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+by_id	BTree	id	1	<REGEX>:.*
+other_idx	BTree	value	1	<REGEX>:.*
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+DROP INDEX by_id ON idx.main.t;
+
+statement error writer
+INSERT INTO idx.other VALUES (9);
+----
+supports only one write
+
+statement ok writer
+ROLLBACK;
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+INSERT INTO idx.other VALUES (9);
+
+statement error writer
+DROP INDEX by_id ON idx.main.t;
+----
+supports only one write
+
+statement ok writer
+ROLLBACK;
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+DROP INDEX by_id ON idx.main.t;
+
+statement ok writer
+COMMIT;
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+4
+
+query I writer
+SELECT count(*) FROM idx.other;
+----
+1
+
+statement ok writer
+BEGIN TRANSACTION READ ONLY;
+
+statement error writer
+DROP INDEX other_idx ON idx.main.t;
+----
+read-only
+
+statement ok writer
+ROLLBACK;
+
+statement ok writer
+BEGIN;
+
+statement error writer
+CREATE INDEX unsupported ON idx.main.t (id) USING BITMAP;
+----
+only BTREE creation
+
+statement ok writer
+ROLLBACK;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+4
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX rebased ON idx.main.t (id) USING BTREE;
+
+statement ok observer
+INSERT INTO idx.t VALUES (8, 12);
+
+statement ok writer
+COMMIT;
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+rebased	BTree	id	1	<REGEX>:.*
+
+query II observer
+SELECT count(*), sum(id) FROM idx.t;
+----
+2	15
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX rebased ON idx.main.t (id) USING BTREE WITH (replace=true, train=false);
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+rebased	BTree	id	0	<REGEX>:.*
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+rebased	BTree	id	1	<REGEX>:.*
+
+statement ok writer
+ROLLBACK;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+6

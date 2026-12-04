@@ -831,11 +831,11 @@ silently dropping a change, a `DELETE`, `UPDATE` or `MERGE` that cannot follow t
 write in the transaction fails with a `Not implemented Error`. The statement is not executed;
 `ROLLBACK` discards the transaction's earlier writes.
 
-| Statements on one table in one transaction | Supported |
+| DML statements on one table in one transaction | Supported |
 |---|---|
-| `INSERT` after any write | yes |
+| `INSERT` after earlier DML | yes |
 | `DELETE` after `DELETE` | yes, if they delete different rows; a shared row still fails `COMMIT` with a retryable conflict |
-| `UPDATE` or `MERGE` after any write | no |
+| `UPDATE` or `MERGE` after earlier DML | no |
 | `DELETE` after `INSERT`, `UPDATE` or `MERGE` | no |
 | `DELETE FROM t` without a filter, or any `DELETE` after it | no |
 
@@ -951,7 +951,12 @@ Notes:
 
 ## Index DDL
 
-The extension supports index DDL targeting a dataset path.
+Index DDL accepts a dataset path or an attached table name. On an attached
+table, an explicit transaction can create one BTREE index or drop one index.
+`SHOW INDEXES` on the table reflects that change in the writing connection.
+`COMMIT` publishes the new version and `ROLLBACK` discards the change.
+Run other writes in a separate transaction. Index DDL on a path takes effect
+immediately.
 
 ### `CREATE INDEX`
 

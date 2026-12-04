@@ -2605,11 +2605,13 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
 }
 
 struct LancePendingAppend {
+  string index_table;
   string path;
   vector<string> option_keys;
   vector<string> option_values;
   string cache_key;
-  void *transaction = nullptr;
+  std::unique_ptr<void, decltype(&lance_free_transaction)> transaction{
+      nullptr, lance_free_transaction};
   shared_ptr<LanceDatasetCacheEntry> pinned_dataset;
   LanceWriteKind kind = LanceWriteKind::APPEND;
 };
@@ -2623,8 +2625,9 @@ public:
                              LancePendingAppend pending) {
     auto &transaction = transaction_p.Cast<DuckTransaction>();
     lock_guard<mutex> guard(pending_lock);
-    pending_appends[transaction.GetTransactionId()].push_back(
-        std::move(pending));
+    auto &writes = pending_appends[transaction.GetTransactionId()];
+    CheckIndexWriteCombination(writes, pending.kind);
+    writes.push_back(std::move(pending));
   }
 
   bool HasPendingAppends() {
@@ -2640,6 +2643,10 @@ public:
     if (it == pending_appends.end()) {
       return false;
     }
+    CheckIndexWriteCombination(it->second, kind);
+    if (kind == LanceWriteKind::APPEND) {
+      return false;
+    }
     for (auto &pending : it->second) {
       if (pending.cache_key != cache_key) {
         continue;
@@ -2650,6 +2657,21 @@ public:
       }
     }
     return false;
+  }
+
+  void *GetPendingIndex(Transaction &txn, const string &key,
+                        shared_ptr<LanceDatasetCacheEntry> &dataset) {
+    lock_guard<mutex> guard(pending_lock);
+    auto it =
+        pending_appends.find(txn.Cast<DuckTransaction>().GetTransactionId());
+    if (it != pending_appends.end() && !it->second.empty()) {
+      auto &write = it->second.front();
+      if (write.kind == LanceWriteKind::INDEX && write.index_table == key) {
+        dataset = write.pinned_dataset;
+        return write.transaction.get();
+      }
+    }
+    return nullptr;
   }
 
   ErrorData CommitTransaction(ClientContext &context,
@@ -2665,33 +2687,27 @@ public:
       }
     }
 
-    for (idx_t append_idx = 0; append_idx < appends.size(); append_idx++) {
-      auto &pending = appends[append_idx];
+    for (auto &pending : appends) {
       vector<const char *> key_ptrs;
       vector<const char *> value_ptrs;
       BuildStorageOptionPointerArrays(
           pending.option_keys, pending.option_values, key_ptrs, value_ptrs);
 
-      auto rc = pending.pinned_dataset
-                    ? lance_commit_transaction_to_dataset(
-                          pending.pinned_dataset->Handle(), pending.transaction)
-                    : lance_commit_transaction_with_storage_options(
-                          pending.path.c_str(),
-                          key_ptrs.empty() ? nullptr : key_ptrs.data(),
-                          value_ptrs.empty() ? nullptr : value_ptrs.data(),
-                          pending.option_keys.size(),
-                          LanceGetSessionHandle(context), pending.transaction);
+      auto rc =
+          pending.pinned_dataset
+              ? lance_commit_transaction_to_dataset(
+                    pending.pinned_dataset->Handle(),
+                    pending.transaction.release())
+              : lance_commit_transaction_with_storage_options(
+                    pending.path.c_str(),
+                    key_ptrs.empty() ? nullptr : key_ptrs.data(),
+                    value_ptrs.empty() ? nullptr : value_ptrs.data(),
+                    pending.option_keys.size(), LanceGetSessionHandle(context),
+                    pending.transaction.release());
       if (rc != 0) {
-        // Best-effort cleanup of any remaining pending transactions.
-        // Note: the transaction pointer is consumed by the commit call, even on
-        // error.
-        for (idx_t cleanup_idx = append_idx + 1; cleanup_idx < appends.size();
-             cleanup_idx++) {
-          lance_free_transaction(appends[cleanup_idx].transaction);
-        }
         DuckTransactionManager::RollbackTransaction(transaction_p);
         return ErrorData(ExceptionType::TRANSACTION,
-                         "Failed to commit Lance append transaction for '" +
+                         "Failed to commit Lance transaction for '" +
                              pending.path + "'" + LanceFormatErrorSuffix());
       }
     }
@@ -2717,13 +2733,19 @@ public:
         pending_appends.erase(it);
       }
     }
-    for (auto &pending : appends) {
-      lance_free_transaction(pending.transaction);
-    }
     DuckTransactionManager::RollbackTransaction(transaction_p);
   }
 
 private:
+  static void
+  CheckIndexWriteCombination(const vector<LancePendingAppend> &writes,
+                             LanceWriteKind next) {
+    if (!writes.empty() && (next == LanceWriteKind::INDEX ||
+                            writes.front().kind == LanceWriteKind::INDEX)) {
+      throw NotImplementedException("An explicit Lance transaction with index "
+                                    "DDL supports only one write");
+    }
+  }
   mutex pending_lock;
   unordered_map<transaction_t, vector<LancePendingAppend>> pending_appends;
 };
@@ -2741,27 +2763,24 @@ void RegisterLanceStorage(DBConfig &config) {
   StorageExtension::Register(config, "lance", std::move(ext));
 }
 
-void RegisterLancePendingAppend(
-    ClientContext &context, Catalog &catalog, string dataset_uri,
-    vector<string> option_keys, vector<string> option_values, string cache_key,
-    void *lance_transaction, shared_ptr<LanceDatasetCacheEntry> pinned_dataset,
-    LanceWriteKind kind) {
+static void RegisterPendingWrite(ClientContext &context, Catalog &catalog,
+                                 LancePendingAppend pending) {
   auto &txn = Transaction::Get(context, catalog);
-  auto *tm = dynamic_cast<LanceTransactionManager *>(&txn.manager);
-  if (!tm) {
-    lance_free_transaction(lance_transaction);
-    throw InternalException(
-        "RegisterLancePendingAppend requires LanceTransactionManager");
-  }
+  txn.manager.Cast<LanceTransactionManager>().RegisterPendingAppend(
+      txn, std::move(pending));
+}
+
+void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
+                                string dataset_uri, vector<string> option_keys,
+                                vector<string> option_values,
+                                void *lance_transaction) {
   LancePendingAppend pending;
+  pending.transaction.reset(lance_transaction);
   pending.path = std::move(dataset_uri);
   pending.option_keys = std::move(option_keys);
   pending.option_values = std::move(option_values);
-  pending.cache_key = std::move(cache_key);
-  pending.transaction = lance_transaction;
-  pending.pinned_dataset = std::move(pinned_dataset);
-  pending.kind = kind;
-  tm->RegisterPendingAppend(txn, std::move(pending));
+  pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
+  RegisterPendingWrite(context, table.catalog, std::move(pending));
 }
 
 void RegisterLancePinnedTransaction(ClientContext &context,
@@ -2769,13 +2788,17 @@ void RegisterLancePinnedTransaction(ClientContext &context,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
                                     void *lance_transaction,
                                     LanceWriteKind kind) {
-  // Keep the dataset's store, credentials and commit handler until commit or
-  // rollback. Resolving the namespace again could target a replacement table.
-  auto display_uri = dataset->DisplayUri();
-  RegisterLancePendingAppend(context, table.catalog, std::move(display_uri), {},
-                             {},
-                             LanceBuildDatasetCacheKeyForTable(context, table),
-                             lance_transaction, std::move(dataset), kind);
+  LancePendingAppend pending;
+  pending.transaction.reset(lance_transaction);
+  pending.kind = kind;
+  if (kind == LanceWriteKind::INDEX) {
+    pending.index_table = table.schema.GetQualifiedName(table.name).ToString();
+  }
+  pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
+  pending.path = dataset->DisplayUri();
+  // Commit with the statement's store, credentials and namespace authority.
+  pending.pinned_dataset = std::move(dataset);
+  RegisterPendingWrite(context, table.catalog, std::move(pending));
 }
 
 void LanceRejectWriteAfterPendingWrite(ClientContext &context,
@@ -2783,9 +2806,10 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
                                        LanceWriteKind kind) {
   auto &txn = Transaction::Get(context, table.catalog);
   auto *tm = dynamic_cast<LanceTransactionManager *>(&txn.manager);
-  if (!tm ||
-      !tm->HasConflictingWrite(
-          txn, LanceBuildDatasetCacheKeyForTable(context, table), kind)) {
+  auto key = kind == LanceWriteKind::DELETE || kind == LanceWriteKind::REWRITE
+                 ? LanceBuildDatasetCacheKeyForTable(context, table)
+                 : string();
+  if (!tm || !tm->HasConflictingWrite(txn, key, kind)) {
     return;
   }
   throw NotImplementedException(
@@ -2797,6 +2821,14 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
       "after DELETE, may follow an earlier write to the same Lance table. "
       "Commit the transaction first, or run this statement in its own "
       "transaction");
+}
+
+void *LanceGetPendingIndex(ClientContext &context, Catalog &catalog,
+                           const string &qualified_table,
+                           shared_ptr<LanceDatasetCacheEntry> &dataset) {
+  auto &txn = Transaction::Get(context, catalog);
+  return txn.manager.Cast<LanceTransactionManager>().GetPendingIndex(
+      txn, qualified_table, dataset);
 }
 
 // Checks every attached Lance catalog, not only the one a caller targets: the
