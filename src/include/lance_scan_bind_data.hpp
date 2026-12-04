@@ -20,7 +20,8 @@ struct LanceScanBindData : public TableFunctionData {
   shared_ptr<LanceDatasetCacheEntry> dataset_entry;
   void *dataset = nullptr;
   bool dataset_cache_hit = false;
-  ArrowSchemaWrapper schema_root;
+  // Physical nested field names belong to this immutable scan snapshot.
+  shared_ptr<ArrowSchemaWrapper> schema_root;
   ArrowSchemaWrapper scan_schema_root;
   ArrowTableSchema arrow_table;
   ArrowTableSchema scan_arrow_table;

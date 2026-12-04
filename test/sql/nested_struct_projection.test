@@ -1,0 +1,108 @@
+# name: test/sql/nested_struct_projection.test
+# description: Native scans read the referenced STRUCT fields and retain SQL field identity and validity
+# group: [sql]
+
+require lance
+
+statement ok
+CREATE TABLE nested_input(id INTEGER, payload STRUCT(wide INTEGER[3], "MiX" INTEGER, inner_field STRUCT("a.b" INTEGER, other INTEGER)));
+
+statement ok
+INSERT INTO nested_input VALUES
+  (1, {'wide': [7,8,9], 'MiX': 10, 'inner_field': {'a.b': 11, 'other': 17}}),
+  (2, NULL),
+  (3, {'wide': NULL, 'MiX': NULL, 'inner_field': {'a.b': NULL, 'other': 23}}),
+  (4, {'wide': [4,5,6], 'MiX': 40, 'inner_field': NULL});
+
+statement ok
+COPY nested_input TO '{TEST_DIR}/nested_projection/t.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ATTACH '{TEST_DIR}/nested_projection' AS ns (TYPE LANCE);
+
+query II
+EXPLAIN ANALYZE SELECT payload.mix FROM '{TEST_DIR}/nested_projection/t.lance';
+----
+analyzed_plan	<REGEX>:[\s\S]*Lance Projection: payload\.MiX[\s\S]*
+
+query II
+EXPLAIN ANALYZE SELECT payload.mix FROM ns.t;
+----
+analyzed_plan	<REGEX>:[\s\S]*Lance Projection: payload\.MiX[\s\S]*
+
+query IIII
+SELECT id, payload.inner_field."a.b", payload.mix, payload.inner_field."a.b"
+FROM ns.t ORDER BY id;
+----
+1	11	10	11
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+4	NULL	40	NULL
+
+query II
+SELECT id, payload.mix FROM '{TEST_DIR}/nested_projection/t.lance'
+WHERE payload.inner_field.other IN (17,23) ORDER BY id;
+----
+1	10
+3	NULL
+
+query III
+SELECT id, payload IS NULL, payload.inner_field IS NULL FROM ns.t ORDER BY id;
+----
+1	false	false
+2	true	true
+3	false	false
+4	false	true
+
+query I
+SELECT count(*) FROM ns.t JOIN nested_input USING(id)
+WHERE t.payload IS NOT DISTINCT FROM nested_input.payload
+  AND t.payload.mix IS NOT DISTINCT FROM nested_input.payload.mix;
+----
+4
+
+query II
+SELECT id, payload.mix FROM ns.t LIMIT 2;
+----
+1	10
+2	NULL
+
+query I
+SELECT payload.mix FROM '{TEST_DIR}/nested_projection/t.lance' WHERE _rowid = 3;
+----
+40
+
+query III
+SELECT _rowaddr, payload.mix, _rowid FROM '{TEST_DIR}/nested_projection/t.lance' ORDER BY id;
+----
+0	10	0
+1	NULL	1
+2	NULL	2
+3	40	3
+
+# Late materialization copies the scan's bind data. Without a dynamic take,
+# the copy must still resolve physical field names against the same snapshot.
+statement ok
+COPY (SELECT i AS id, (i * 7919) % 4096 AS score,
+             {'keep': i + 1, 'other': repeat('x', 128)} AS payload
+      FROM range(4096) r(i))
+TO '{TEST_DIR}/nested_topn.lance' (FORMAT lance, max_rows_per_file 512);
+
+statement ok
+SET disabled_optimizers = 'join_filter_pushdown';
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT payload.keep FROM '{TEST_DIR}/nested_topn.lance' ORDER BY score LIMIT 3;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Join Type": "SEMI"[\s\S]*
+
+query I
+SELECT payload.keep FROM '{TEST_DIR}/nested_topn.lance' ORDER BY score LIMIT 3;
+----
+1
+16
+31
+
+statement ok
+RESET disabled_optimizers;

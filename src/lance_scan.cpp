@@ -52,6 +52,7 @@
 #include "lance_scan_bind_data.hpp"
 #include "lance_table_entry.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -172,6 +173,58 @@ static bool TryBuildLanceColumnIndexPath(const vector<string> &names,
 
   out_path = FormatLanceFieldPath(segments);
   return !out_path.empty();
+}
+
+// FULL_READ child indexes are advisory. DuckDB still owns the extract and
+// expects the bound STRUCT, including the positions of its unread siblings.
+static LogicalType ProjectStructFields(const LogicalType &type,
+                                       const ArrowSchema &field,
+                                       const ColumnIndex &index,
+                                       vector<string> &segments,
+                                       vector<string> &paths) {
+  if (type.id() == LogicalTypeId::STRUCT && index.HasChildren() &&
+      field.format && strcmp(field.format, "+s") == 0 &&
+      field.n_children == int64_t(StructType::GetChildCount(type)) &&
+      !StructType::IsUnnamed(type)) {
+    vector<const ColumnIndex *> selected(StructType::GetChildCount(type),
+                                         nullptr);
+    bool compatible = true;
+    for (auto &child : index.GetChildIndexes()) {
+      if (!child.HasPrimaryIndex() ||
+          child.GetPrimaryIndex() >= selected.size()) {
+        compatible = false;
+        break;
+      }
+      selected[child.GetPrimaryIndex()] = &child;
+    }
+    // The named STRUCT cast must be able to identify every target child,
+    // including unread siblings. Lance permits case-distinct names.
+    identifier_set_t names;
+    for (idx_t i = 0; compatible && i < selected.size(); i++) {
+      auto &name = StructType::GetChildName(type, i);
+      compatible = field.children[i]->name &&
+                   name.GetIdentifierName() == field.children[i]->name &&
+                   names.insert(name).second;
+    }
+    if (compatible) {
+      child_list_t<LogicalType> children;
+      for (idx_t i = 0; i < selected.size(); i++) {
+        if (!selected[i]) {
+          continue;
+        }
+        segments.emplace_back(field.children[i]->name);
+        auto child_type = ProjectStructFields(StructType::GetChildType(type, i),
+                                              *field.children[i], *selected[i],
+                                              segments, paths);
+        children.emplace_back(StructType::GetChildName(type, i),
+                              std::move(child_type));
+        segments.pop_back();
+      }
+      return LogicalType::STRUCT(std::move(children));
+    }
+  }
+  paths.push_back(FormatLanceFieldPath(segments));
+  return type;
 }
 
 static unique_ptr<BaseStatistics>
@@ -365,8 +418,8 @@ unique_ptr<FunctionData> LanceScanBindData::Copy() const {
   result->dataset_entry = dataset_entry;
   result->dataset = dataset;
   result->dataset_cache_hit = dataset_cache_hit;
-  // ArrowTableSchema owns its conversion types. Share those, not the Arrow C
-  // schema release callbacks used to populate them during binding.
+  // A copied scan needs the same physical field mapping and conversion types.
+  result->schema_root = schema_root;
   result->arrow_table = arrow_table;
   result->scan_arrow_table = scan_arrow_table;
   result->names = names;
@@ -523,12 +576,10 @@ static bool LanceCanLateMaterialize(ClientContext &context) {
   return !Optimizer::OptimizerDisabled(context, OptimizerType::FILTER_PUSHDOWN);
 }
 
-static bool TryLanceExplainDatasetScan(void *dataset,
-                                       const vector<string> *columns,
-                                       const string *filter_ir,
-                                       const optional_idx &pushed_limit,
-                                       idx_t pushed_offset, bool verbose,
-                                       string &out_plan, string &out_error) {
+static bool TryLanceExplainDatasetScan(
+    void *dataset, const vector<string> *columns, bool nested_projection,
+    const string *filter_ir, const optional_idx &pushed_limit,
+    idx_t pushed_offset, bool verbose, string &out_plan, string &out_error) {
   out_plan.clear();
   out_error.clear();
 
@@ -559,8 +610,8 @@ static bool TryLanceExplainDatasetScan(void *dataset,
 
   auto *plan_ptr = lance_explain_dataset_scan_ir(
       dataset, col_ptrs.empty() ? nullptr : col_ptrs.data(), col_ptrs.size(),
-      filter_ptr, NumericCast<size_t>(filter_len), limit_i64, offset_i64,
-      verbose ? 1 : 0);
+      nested_projection, filter_ptr, NumericCast<size_t>(filter_len), limit_i64,
+      offset_i64, verbose ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -647,6 +698,10 @@ struct LanceScanGlobalState : public GlobalTableFunctionState {
 
   vector<column_t> scan_column_ids;
   vector<string> scan_column_names;
+  vector<string> nested_projection;
+  const vector<string> &ReadColumns() const {
+    return nested_projection.empty() ? scan_column_names : nested_projection;
+  }
   string lance_filter_ir;
   bool filter_pushed_down = false;
 
@@ -683,6 +738,7 @@ struct LanceScanLocalState : public ArrowScanLocalState {
         filter_sel(STANDARD_VECTOR_SIZE) {}
 
   DataChunk scan_converted;
+  arrow_column_map_t projected_arrow_columns;
   unique_ptr<LanceNamespaceResult> namespace_result;
   DataChunk deferred_converted;
   shared_ptr<ArrowArrayWrapper> deferred_arrow_owner;
@@ -1212,10 +1268,11 @@ static unique_ptr<FunctionData> LanceScanBind(ClientContext &context,
                       result->file_path + LanceFormatErrorSuffix());
   }
 
-  memset(&result->schema_root.arrow_schema, 0,
-         sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
+  memset(&result->schema_root->arrow_schema, 0,
+         sizeof(result->schema_root->arrow_schema));
+  if (lance_schema_to_arrow(schema_handle,
+                            &result->schema_root->arrow_schema) != 0) {
     lance_free_schema(schema_handle);
     throw IOException(
         "Failed to export Lance schema to Arrow C Data Interface" +
@@ -1223,15 +1280,15 @@ static unique_ptr<FunctionData> LanceScanBind(ClientContext &context,
   }
   lance_free_schema(schema_handle);
   auto schema_coercion =
-      LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
+      LanceCoerceArrowSchemaForDuckDB(&result->schema_root->arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
-      context, result->arrow_table, result->schema_root.arrow_schema);
+      context, result->arrow_table, result->schema_root->arrow_schema);
   result->names =
-      LanceArrowPhysicalFieldNames(result->schema_root.arrow_schema);
+      LanceArrowPhysicalFieldNames(result->schema_root->arrow_schema);
   result->types = result->arrow_table.GetTypes();
   result->json_columns = std::move(schema_coercion.json_columns);
   result->blob_columns =
-      LanceBlobColumnsFromSchema(result->schema_root.arrow_schema);
+      LanceBlobColumnsFromSchema(result->schema_root->arrow_schema);
 
   auto *scan_schema_handle = lance_get_schema_for_scan(result->dataset);
   if (!scan_schema_handle) {
@@ -1316,10 +1373,11 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
         result->file_path + LanceFormatErrorSuffix());
   }
 
-  memset(&result->schema_root.arrow_schema, 0,
-         sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
+  memset(&result->schema_root->arrow_schema, 0,
+         sizeof(result->schema_root->arrow_schema));
+  if (lance_schema_to_arrow(schema_handle,
+                            &result->schema_root->arrow_schema) != 0) {
     lance_free_schema(schema_handle);
     throw IOException(
         "Failed to export Lance schema to Arrow C Data Interface" +
@@ -1327,15 +1385,15 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
   }
   lance_free_schema(schema_handle);
   auto schema_coercion =
-      LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
+      LanceCoerceArrowSchemaForDuckDB(&result->schema_root->arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
-      context, result->arrow_table, result->schema_root.arrow_schema);
+      context, result->arrow_table, result->schema_root->arrow_schema);
   result->names =
-      LanceArrowPhysicalFieldNames(result->schema_root.arrow_schema);
+      LanceArrowPhysicalFieldNames(result->schema_root->arrow_schema);
   result->types = result->arrow_table.GetTypes();
   result->json_columns = std::move(schema_coercion.json_columns);
   result->blob_columns =
-      LanceBlobColumnsFromSchema(result->schema_root.arrow_schema);
+      LanceBlobColumnsFromSchema(result->schema_root->arrow_schema);
 
   auto *scan_schema_handle = lance_get_schema_for_scan(result->dataset);
   if (!scan_schema_handle) {
@@ -1362,6 +1420,55 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
   }
   return_types = result->types;
   return std::move(result);
+}
+
+static void SetNestedProjection(const LanceScanBindData &bind_data,
+                                const TableFunctionInitInput &input,
+                                LanceScanGlobalState &state) {
+  if (!bind_data.schema_root || bind_data.UsesNamespaceQuery() ||
+      state.sampling_pushed_down ||
+      std::none_of(
+          input.column_indexes.begin(), input.column_indexes.end(),
+          [](const ColumnIndex &index) { return index.HasChildren(); })) {
+    return;
+  }
+  // Lance 15 reparses raw top-level names when resolving a partial schema.
+  for (auto &name : state.scan_column_names) {
+    if (name.empty() || name.find_first_of(".`") != string::npos) {
+      return;
+    }
+  }
+  unordered_map<column_t, const ColumnIndex *> hints;
+  for (auto &index : input.column_indexes) {
+    auto entry = hints.emplace(index.GetPrimaryIndex(), &index);
+    if (!entry.second) {
+      // Two scan slots for a root may need different subsets.
+      entry.first->second = nullptr;
+    }
+  }
+  vector<string> paths;
+  bool narrowed = false;
+  for (idx_t i = 0; i < state.scan_column_ids.size(); i++) {
+    auto id = state.scan_column_ids[i];
+    auto hint = hints.find(id);
+    vector<string> segments{state.scan_column_names[i]};
+    if (id >= bind_data.types.size() || hint == hints.end() || !hint->second ||
+        !hint->second->HasChildren() || bind_data.blob_columns[id]) {
+      paths.push_back(FormatLanceFieldPath(segments));
+      continue;
+    }
+    auto &field = *bind_data.schema_root->arrow_schema.children[id];
+    auto &type = state.scan_converted_types[i];
+    auto projected =
+        ProjectStructFields(type, field, *hint->second, segments, paths);
+    if (type != projected) {
+      narrowed = true;
+      type = std::move(projected);
+    }
+  }
+  if (narrowed) {
+    state.nested_projection = std::move(paths);
+  }
 }
 
 static unique_ptr<GlobalTableFunctionState>
@@ -1934,6 +2041,8 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     }
   }
 
+  SetNestedProjection(bind_data, input, scan_state);
+
   if (!scan_state.sampling_pushed_down && bind_data.limit_offset_pushed_down) {
     // Limit/offset pushdown requires that any TableFilterSet predicates are
     // evaluated by Lance. Otherwise limit/offset would apply before filtering.
@@ -2149,8 +2258,9 @@ static bool LanceScanOpenStream(ClientContext &context,
 
   auto *dataset = LanceScanDatasetHandle(bind_data, global_state);
   vector<const char *> columns;
-  columns.reserve(global_state.scan_column_names.size());
-  for (auto &name : global_state.scan_column_names) {
+  const bool nested_projection = !global_state.nested_projection.empty();
+  columns.reserve(global_state.ReadColumns().size());
+  for (auto &name : global_state.ReadColumns()) {
     columns.push_back(name.c_str());
   }
 
@@ -2220,8 +2330,9 @@ static bool LanceScanOpenStream(ClientContext &context,
             : int64_t(-1);
     auto offset_i64 = NumericCast<int64_t>(global_state.pushed_offset);
     stream = lance_create_dataset_stream_ir(
-        dataset, columns.data(), columns.size(), filter_ir, filter_ir_len,
-        limit_i64, offset_i64, local_state.scan_in_order ? 1 : 0);
+        dataset, columns.data(), columns.size(), nested_projection, filter_ir,
+        filter_ir_len, limit_i64, offset_i64,
+        local_state.scan_in_order ? 1 : 0);
     if (!stream && filter_ir) {
       if (global_state.limit_offset_pushed_down &&
           local_state.filter_pushed_down) {
@@ -2233,8 +2344,8 @@ static bool LanceScanOpenStream(ClientContext &context,
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_dataset_stream_ir(
-          dataset, columns.data(), columns.size(), nullptr, 0, limit_i64,
-          offset_i64, local_state.scan_in_order ? 1 : 0);
+          dataset, columns.data(), columns.size(), nested_projection, nullptr,
+          0, limit_i64, offset_i64, local_state.scan_in_order ? 1 : 0);
     }
   } else {
     if (local_state.morsel_pos >= global_state.morsels.size()) {
@@ -2244,8 +2355,8 @@ static bool LanceScanOpenStream(ClientContext &context,
 
     stream = lance_create_fragment_stream_ir(
         dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
-        columns.data(), columns.size(), filter_ir, filter_ir_len,
-        local_state.scan_in_order ? 1 : 0);
+        columns.data(), columns.size(), nested_projection, filter_ir,
+        filter_ir_len, local_state.scan_in_order ? 1 : 0);
     if (!stream && filter_ir) {
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
@@ -2253,7 +2364,7 @@ static bool LanceScanOpenStream(ClientContext &context,
       local_state.filter_pushed_down = false;
       stream = lance_create_fragment_stream_ir(
           dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
-          columns.data(), columns.size(), nullptr, 0,
+          columns.data(), columns.size(), nested_projection, nullptr, 0,
           local_state.scan_in_order ? 1 : 0);
     }
   }
@@ -2306,6 +2417,12 @@ static bool LanceScanLoadNextBatch(LanceScanLocalState &local_state) {
 
     auto expected_count =
         NumericCast<idx_t>(local_state.global_state->scan_column_names.size());
+    const bool import_projection =
+        !local_state.global_state->nested_projection.empty() &&
+        local_state.projected_arrow_columns.empty();
+    if (import_projection) {
+      LanceCoerceArrowSchemaForDuckDB(&tmp_schema);
+    }
     vector<ArrowArray *> old_children;
     old_children.reserve(child_count);
     for (idx_t i = 0; i < child_count; i++) {
@@ -2318,6 +2435,18 @@ static bool LanceScanLoadNextBatch(LanceScanLocalState &local_state) {
       if (it == idx_by_name.end()) {
         throw IOException("Missing expected column in Arrow batch: " +
                           expected);
+      }
+      if (import_projection) {
+        auto arrow_type = ArrowType::GetArrowLogicalType(
+            local_state.context, *tmp_schema.children[it->second]);
+        arrow_type->ThrowIfInvalid();
+        if (arrow_type->GetDuckType(true) !=
+            local_state.global_state->scan_converted_types[i]) {
+          throw IOException("Unexpected projected Lance type for column %s",
+                            expected);
+        }
+        local_state.projected_arrow_columns.emplace(local_state.column_ids[i],
+                                                    std::move(arrow_type));
       }
       new_chunk->arrow_array.children[i] = old_children[it->second];
     }
@@ -2535,8 +2664,12 @@ static void LanceScanFunc(ClientContext &context, TableFunctionInput &data,
       local_state.namespace_result->Scan(local_state,
                                          local_state.scan_converted);
     } else {
-      ArrowTableFunction::ArrowToDuckDB(local_state, arrow_columns,
-                                        local_state.scan_converted);
+      ArrowTableFunction::ArrowToDuckDB(
+          local_state,
+          local_state.projected_arrow_columns.empty()
+              ? arrow_columns
+              : local_state.projected_arrow_columns,
+          local_state.scan_converted);
     }
 
     auto fill_output_from_converted = [&](DataChunk &target) {
@@ -2579,7 +2712,15 @@ static void LanceScanFunc(ClientContext &context, TableFunctionInput &data,
                                    target.data[i], output_size);
           continue;
         }
-        target.data[i].Reference(local_state.scan_converted.data[scan_idx]);
+        auto &source = local_state.scan_converted.data[scan_idx];
+        if (!global_state.nested_projection.empty() &&
+            source.GetType() != target.data[i].GetType()) {
+          // DuckDB's STRUCT cast preserves parent validity and gives unread
+          // fields constant NULL vectors without decoding their payload.
+          VectorOperations::DefaultCast(source, target.data[i], output_size);
+        } else {
+          target.data[i].Reference(source);
+        }
       }
       target.CheckCardinality(output_size);
     };
@@ -2665,7 +2806,7 @@ LanceScanToString(TableFunctionToStringInput &input) {
   string error;
   if (!bind_data.UsesNamespaceQuery()) {
     if (TryLanceExplainDatasetScan(
-            bind_data.dataset, nullptr,
+            bind_data.dataset, nullptr, false,
             filter_ir_msg.empty() ? nullptr : &filter_ir_msg,
             bind_data.pushed_limit, bind_data.pushed_offset,
             bind_data.explain_verbose, plan, error)) {
@@ -2782,7 +2923,7 @@ static void LanceScanGetMetrics(TableFunctionGetMetricsInput &input) {
       to_string(global_state.lance_filter_ir.size());
   if (!global_state.scan_column_names.empty()) {
     result["Lance Projection"] =
-        StringUtil::Join(global_state.scan_column_names, "\n");
+        StringUtil::Join(global_state.ReadColumns(), "\n");
   }
 
   if (global_state.use_namespace_query) {
@@ -2799,7 +2940,7 @@ static void LanceScanGetMetrics(TableFunctionGetMetricsInput &input) {
       string error;
       auto ok = TryLanceExplainDatasetScan(
           LanceScanDatasetHandle(bind_data, global_state),
-          &global_state.scan_column_names,
+          &global_state.ReadColumns(), !global_state.nested_projection.empty(),
           global_state.lance_filter_ir.empty() ? nullptr
                                                : &global_state.lance_filter_ir,
           global_state.pushed_limit, global_state.pushed_offset,
@@ -4449,10 +4590,11 @@ LanceTableEntry::GetScanFunction(ClientContext &context,
                       result->file_path + LanceFormatErrorSuffix());
   }
 
-  memset(&result->schema_root.arrow_schema, 0,
-         sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
+  memset(&result->schema_root->arrow_schema, 0,
+         sizeof(result->schema_root->arrow_schema));
+  if (lance_schema_to_arrow(schema_handle,
+                            &result->schema_root->arrow_schema) != 0) {
     lance_free_schema(schema_handle);
     throw IOException(
         "Failed to export Lance schema to Arrow C Data Interface" +
@@ -4460,9 +4602,9 @@ LanceTableEntry::GetScanFunction(ClientContext &context,
   }
   lance_free_schema(schema_handle);
   auto live = LanceTableSchema::FromArrow(
-      context, result->schema_root.arrow_schema, result->arrow_table);
+      context, result->schema_root->arrow_schema, result->arrow_table);
   result->names =
-      LanceArrowPhysicalFieldNames(result->schema_root.arrow_schema);
+      LanceArrowPhysicalFieldNames(result->schema_root->arrow_schema);
   result->types = result->arrow_table.GetTypes();
   result->json_columns = live.json_columns;
   result->blob_columns = live.blob_columns;

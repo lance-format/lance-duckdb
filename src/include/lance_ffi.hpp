@@ -329,11 +329,13 @@ void lance_free_named_field_stats_list(LanceNamedFieldStats *ptr, size_t len);
 void *lance_create_fragment_stream_ir(void *dataset, uint64_t fragment_id,
                                       int64_t slice_offset, int64_t slice_rows,
                                       const char **columns, size_t columns_len,
+                                      uint8_t nested_projection,
                                       const uint8_t *filter_ir,
                                       size_t filter_ir_len,
                                       uint8_t scan_in_order);
 void *lance_create_dataset_stream_ir(void *dataset, const char **columns,
                                      size_t columns_len,
+                                     uint8_t nested_projection,
                                      const uint8_t *filter_ir,
                                      size_t filter_ir_len, int64_t limit,
                                      int64_t offset, uint8_t scan_in_order);
@@ -436,6 +438,7 @@ void lance_merge_abort(void *merge_handle);
 
 const char *lance_explain_dataset_scan_ir(void *dataset, const char **columns,
                                           size_t columns_len,
+                                          uint8_t nested_projection,
                                           const uint8_t *filter_ir,
                                           size_t filter_ir_len, int64_t limit,
                                           int64_t offset, uint8_t verbose);
