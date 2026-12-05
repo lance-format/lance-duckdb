@@ -435,6 +435,7 @@ fn dataset_add_columns_inner(
 
     let output_schema = parse_arrow_schema(new_columns_schema, "new_columns_schema")?;
     super::write::reject_variable_width_fixed_size_list(output_schema.fields())
+        .and_then(|()| super::write::reject_unstorable_types(output_schema.fields()))
         .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if output_schema.fields().is_empty() {
         return Err(FfiError::new(
@@ -757,6 +758,7 @@ fn dataset_alter_columns_cast_inner(
 
     let type_schema = parse_arrow_schema(new_type_schema, "new_type_schema")?;
     super::write::reject_variable_width_fixed_size_list(type_schema.fields())
+        .and_then(|()| super::write::reject_unstorable_types(type_schema.fields()))
         .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if type_schema.fields().len() != 1 {
         return Err(FfiError::new(

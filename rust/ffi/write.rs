@@ -27,8 +27,8 @@ use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 
 use super::blob::{
-    apply_blob_output_fields, convert_blob_column, plan_blob_conversions, BlobColumnConversion,
-    BlobWriteContext, SourceOptionsMap,
+    apply_blob_output_fields, convert_blob_column, find_nested_blob_input, plan_blob_conversions,
+    BlobColumnConversion, BlobWriteContext, SourceOptionsMap,
 };
 use super::session::record_commit;
 use super::stored_type::{cast_to_stored, needs_stored_cast, stored_field};
@@ -153,6 +153,7 @@ impl WriterState {
             self.append_reference.as_ref(),
             &self.blob_conversions,
         )?;
+        reject_unstorable_types(output_schema.fields())?;
         // Validate buffered input before starting a task that can publish a dataset.
         let mut batches = self
             .buffered_batches
@@ -646,6 +647,60 @@ fn check_fixed_size_list(path: &str, data_type: &DataType) -> Result<(), String>
             check_fixed_size_list(&format!("{path}.{}", child.name()), child.data_type())
         }),
         _ => Ok(()),
+    }
+}
+
+/// Rejects a column whose type Lance cannot store, such as DuckDB's
+/// `INTERVAL` (Arrow `Interval(MonthDayNano)`) or `UNION`.
+///
+/// Lance only checks the types when it builds the dataset schema: at the end
+/// of a small write, or inside the background writer task of a large one,
+/// whose error reaches DuckDB only as "writer background task exited". Running
+/// Lance's own conversion first refuses the schema before any data is written,
+/// and the error names the column.
+///
+/// A column holding the blob input union is left to the blob conversion, which
+/// turns it into a Lance blob column or rejects it.
+pub(super) fn reject_unstorable_types(fields: &Fields) -> Result<(), String> {
+    fields
+        .iter()
+        .filter(|field| find_nested_blob_input(field).is_none())
+        .try_for_each(|field| match unstorable_field(field.name(), field) {
+            None => Ok(()),
+            Some((path, data_type)) => Err(format!(
+                "column '{path}' uses type {}, which Lance cannot store; cast it to a \
+                 supported type, such as VARCHAR, before writing",
+                sql_type_name(&data_type)
+            )),
+        })
+}
+
+/// The innermost field under `field` that Lance cannot convert, with its path.
+fn unstorable_field(path: &str, field: &Field) -> Option<(String, DataType)> {
+    if LanceField::try_from(field).is_ok() {
+        return None;
+    }
+    let in_child =
+        |child: &FieldRef| unstorable_field(&format!("{path}.{}", child.name()), child.as_ref());
+    let nested = match field.data_type() {
+        DataType::Struct(children) => children.iter().find_map(in_child),
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            unstorable_field(path, item.as_ref())
+        }
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(key_value) => key_value.iter().find_map(in_child),
+            _ => None,
+        },
+        _ => None,
+    };
+    nested.or_else(|| Some((path.to_string(), field.data_type().clone())))
+}
+
+fn sql_type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Interval(_) => format!("INTERVAL ({data_type})"),
+        DataType::Union(..) => "UNION".to_string(),
+        _ => data_type.to_string(),
     }
 }
 
@@ -1205,6 +1260,12 @@ fn open_writer_inner(
                 existing_schema = Some(existing);
             }
         }
+    }
+    // An append is checked in `WriterState::start`, once its columns take the
+    // destination's types (an INTERVAL appended to a duration column is cast).
+    if append_reference.is_none() {
+        reject_unstorable_types(schema.fields())
+            .map_err(|message| FfiError::new(ErrorCode::DatasetWriteOpen, message))?;
     }
     if let (Some(requested), Some(existing)) = (stable_row_ids, existing_stable_row_ids) {
         if requested != existing {
@@ -1864,6 +1925,7 @@ fn validate_write_schema_inner(schema: *const c_void) -> FfiResult<()> {
         ));
     };
     reject_variable_width_fixed_size_list(fields)
+        .and_then(|()| reject_unstorable_types(fields))
         .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))
 }
 
@@ -2061,6 +2123,99 @@ mod fixed_size_list_guard_tests {
             true
         ))))
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod unstorable_type_tests {
+    use super::*;
+    use arrow_schema::{IntervalUnit, TimeUnit, UnionFields, UnionMode};
+
+    fn check(data_type: DataType) -> Result<(), String> {
+        reject_unstorable_types(&Fields::from(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("c", data_type, true),
+        ]))
+    }
+
+    fn list(item: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new("item", item, true)))
+    }
+
+    #[test]
+    fn names_the_unstorable_column() {
+        let interval = DataType::Interval(IntervalUnit::MonthDayNano);
+        let err = check(interval.clone()).unwrap_err();
+        assert!(err.contains("column 'c' uses type INTERVAL"), "{err}");
+        assert!(check(list(interval.clone())).unwrap_err().contains("'c'"));
+        let nested = DataType::Struct(Fields::from(vec![
+            Field::new("ok", DataType::Utf8, true),
+            Field::new("bad", list(interval.clone()), true),
+        ]));
+        let err = check(nested).unwrap_err();
+        assert!(err.contains("'c.bad'"), "{err}");
+        let map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", interval, true),
+                ])),
+                false,
+            )),
+            false,
+        );
+        assert!(check(map).unwrap_err().contains("'c.value'"));
+        let union = DataType::Union(
+            UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Utf8, true),
+                ],
+            )
+            .unwrap(),
+            UnionMode::Dense,
+        );
+        assert!(check(union).unwrap_err().contains("type UNION"));
+    }
+
+    #[test]
+    fn keeps_storable_types() {
+        for data_type in [
+            DataType::Duration(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            DataType::Decimal128(38, 0),
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+            list(DataType::Float32),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+        ] {
+            assert!(check(data_type.clone()).is_ok(), "{data_type}");
+        }
+    }
+
+    #[test]
+    fn leaves_blob_input_to_the_blob_conversion() {
+        let descriptor = DataType::Struct(Fields::from(vec![
+            Field::new("uri", DataType::Utf8, true),
+            Field::new("position", DataType::UInt64, true),
+            Field::new("size", DataType::UInt64, true),
+        ]));
+        let blob_input = DataType::Union(
+            UnionFields::try_new(
+                vec![0, 1, 2],
+                vec![
+                    Field::new("bytes", DataType::Binary, true),
+                    Field::new("reference", descriptor.clone(), true),
+                    Field::new("ingest", descriptor, true),
+                ],
+            )
+            .unwrap(),
+            UnionMode::Sparse,
+        );
+        assert!(super::super::blob::is_blob_input_type(&blob_input));
+        assert!(check(blob_input).is_ok());
     }
 }
 

@@ -207,7 +207,7 @@ pub(crate) fn is_blob_input_type(data_type: &DataType) -> bool {
     names == ["bytes", "reference", "ingest"]
 }
 
-fn find_nested_blob_input(field: &Field) -> Option<String> {
+pub(crate) fn find_nested_blob_input(field: &Field) -> Option<String> {
     match field.data_type() {
         DataType::Union(_, _) if is_blob_input_type(field.data_type()) => {
             Some(field.name().clone())

@@ -1,0 +1,72 @@
+# name: test/sql/write_unstorable_types.test
+# description: A column type Lance cannot store is rejected before any data is written, naming the column
+# group: [sql]
+
+require lance
+
+# Lance has no INTERVAL or UNION type. Without the up-front check, a small write
+# fails only when it is finalized and a large one with "writer background task
+# exited", after the whole input has been read.
+
+statement ok
+ATTACH '{TEST_DIR}/unstorable_ns' AS ns (TYPE LANCE);
+
+statement error
+COPY (SELECT 1 AS id, INTERVAL 1 DAY AS v) TO '{TEST_DIR}/unstorable_ns/bad_copy.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+statement error
+COPY (SELECT i AS id, 'x' || i AS s, to_seconds(i) AS v FROM range(300000) t(i)) TO '{TEST_DIR}/unstorable_ns/bad_large.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+statement error
+COPY (SELECT union_value(a := 1)::UNION(a INTEGER, b VARCHAR) AS u) TO '{TEST_DIR}/unstorable_ns/bad_union.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'u' uses type UNION.*cannot store.*
+
+statement error
+COPY (SELECT [INTERVAL 1 DAY] AS l) TO '{TEST_DIR}/unstorable_ns/bad_list.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 'l' uses type INTERVAL.*cannot store.*
+
+statement error
+COPY (SELECT {'ok': 1, 'bad': INTERVAL 1 DAY} AS s) TO '{TEST_DIR}/unstorable_ns/bad_struct.lance' (FORMAT lance, mode 'overwrite');
+----
+<REGEX>:.*column 's.bad' uses type INTERVAL.*cannot store.*
+
+statement error
+COPY (SELECT 1 AS id, INTERVAL 1 DAY AS v) TO '{TEST_DIR}/unstorable_ns/bad_append.lance' (FORMAT lance, mode 'append');
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+statement error
+CREATE TABLE ns.main.bad_ctas AS SELECT 1 AS id, INTERVAL 1 DAY AS v;
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+statement error
+CREATE TABLE ns.main.declared (id INTEGER, v INTERVAL);
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+# Nothing was created by the rejected statements.
+
+query I
+SELECT count(*) FROM (SHOW TABLES FROM ns.main);
+----
+0
+
+statement ok
+CREATE TABLE ns.main.t AS SELECT 1 AS id;
+
+statement error
+ALTER TABLE ns.main.t ADD COLUMN v INTERVAL;
+----
+<REGEX>:.*column 'v' uses type INTERVAL.*cannot store.*
+
+query I
+SELECT * FROM ns.main.t;
+----
+1
