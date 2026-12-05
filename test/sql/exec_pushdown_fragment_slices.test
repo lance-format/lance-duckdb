@@ -1,0 +1,84 @@
+# name: test/sql/exec_pushdown_fragment_slices.test
+# description: With fewer fragments than threads, a pushed aggregate splits fragments into row slices and keeps DuckDB's results, deletions included
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/exec_slices_ns' AS ns (TYPE LANCE);
+
+# One fragment of 600,000 rows, and three of 200,000: at 12 threads each is
+# split into slices of at least 131,072 physical rows. v is a multiple of 0.25,
+# so its sums are exact.
+statement ok
+CREATE TABLE ns.main.one AS
+SELECT i::BIGINT AS id, (i % 50)::BIGINT AS g, (i % 3)::VARCHAR AS s,
+       (i % 100)::DOUBLE / 4 AS v, (i % 1000)::BIGINT AS x
+FROM range(600000) r(i);
+
+statement ok
+COPY (
+  SELECT i::BIGINT AS id, (i % 50)::BIGINT AS g, (i % 3)::VARCHAR AS s,
+         (i % 100)::DOUBLE / 4 AS v, (i % 1000)::BIGINT AS x
+  FROM range(600000) r(i)
+) TO '{TEST_DIR}/exec_slices_ns/three.lance' (FORMAT lance, max_rows_per_file 200000);
+
+# Deletions inside, across and at the edges of slices.
+statement ok
+DELETE FROM ns.main.one WHERE id % 7 = 0 OR id BETWEEN 131000 AND 132000 OR id < 5 OR id >= 599990;
+
+statement ok
+DELETE FROM ns.main.three WHERE id % 11 = 0 OR id BETWEEN 199990 AND 200010;
+
+statement ok
+CREATE TABLE native_one AS SELECT * FROM ns.main.one;
+
+statement ok
+CREATE TABLE native_three AS SELECT * FROM ns.main.three;
+
+foreach threads 1 4 12
+
+statement ok
+SET threads = ${threads};
+
+query II
+EXPLAIN (FORMAT JSON) SELECT g, sum(x) FROM ns.main.one GROUP BY g;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+
+foreach t one three
+
+query I
+SELECT count(*) FROM (
+  (SELECT g, s, sum(x), sum(v), count(*), min(x), max(id) FROM ns.main.${t} GROUP BY g, s
+   EXCEPT
+   SELECT g, s, sum(x), sum(v), count(*), min(x), max(id) FROM native_${t} GROUP BY g, s)
+  UNION ALL
+  (SELECT g, s, sum(x), sum(v), count(*), min(x), max(id) FROM native_${t} GROUP BY g, s
+   EXCEPT
+   SELECT g, s, sum(x), sum(v), count(*), min(x), max(id) FROM ns.main.${t} GROUP BY g, s)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+  (SELECT g, sum(x), count(*) FROM ns.main.${t} WHERE s = '1' AND x > 500 GROUP BY g
+   EXCEPT
+   SELECT g, sum(x), count(*) FROM native_${t} WHERE s = '1' AND x > 500 GROUP BY g)
+  UNION ALL
+  (SELECT g, sum(x), count(*) FROM native_${t} WHERE s = '1' AND x > 500 GROUP BY g
+   EXCEPT
+   SELECT g, sum(x), count(*) FROM ns.main.${t} WHERE s = '1' AND x > 500 GROUP BY g)
+);
+----
+0
+
+endloop
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM ns.main.one), (SELECT count(*) FROM ns.main.three);
+----
+513415	545435
