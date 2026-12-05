@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema};
@@ -20,6 +21,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{internal_err, DataFusionError, Result as DFResult};
 use datafusion_expr::Expr;
 use futures::StreamExt;
+use lance::dataset::scanner::FragmentSlice;
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_table::format::Fragment;
 
 use crate::error::{clear_last_error, datafusion_error_code, set_last_error, ErrorCode};
@@ -30,13 +33,92 @@ use super::memory_pool::LanceMemoryPoolCallbacks;
 use super::types::{DatasetHandle, SchemaHandle, StreamHandle};
 use super::util::{dataset_handle, slice_from_ptr, FfiError, FfiResult};
 
+/// A fragment, or one physical row range of it, that a partition scans.
+#[derive(Debug)]
+struct WorkUnit {
+    fragment: Fragment,
+    /// `None` scans the whole fragment.
+    slice: Option<FragmentSlice>,
+}
+
+/// The work units of one pushed aggregate, shared by its partitions. Each
+/// partition takes the next unit when it finishes one, so a partition that
+/// drew a large or slow unit does not leave the others idle.
+#[derive(Debug)]
+struct WorkQueue {
+    units: Vec<WorkUnit>,
+    next: AtomicUsize,
+}
+
+impl WorkQueue {
+    fn take(&self) -> Option<&WorkUnit> {
+        self.units.get(self.next.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Streams one Lance scan into `tx`: of `unit` when given, else of the whole
+/// dataset. Returns false once the consumer is gone or the scan failed.
+async fn scan_into(
+    dataset: &Arc<lance::Dataset>,
+    projection: &Arc<[String]>,
+    filter: &Option<Expr>,
+    unit: Option<&WorkUnit>,
+    batch_readahead: Option<usize>,
+    tx: &tokio::sync::mpsc::Sender<DFResult<arrow::array::RecordBatch>>,
+) -> DFResult<bool> {
+    let mut scan = dataset.scan();
+    scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+    scan.project(projection.as_ref())
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    if let Some(filter) = filter {
+        scan.filter_expr(filter.clone());
+    }
+    if let Some(unit) = unit {
+        scan.with_fragments(vec![unit.fragment.clone()]);
+        if let Some(slice) = &unit.slice {
+            scan.with_fragment_slices(std::slice::from_ref(slice))
+                .await
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        }
+    }
+    scan.scan_in_order(false);
+    if let Some(batch_readahead) = batch_readahead {
+        scan.batch_readahead(batch_readahead);
+    }
+    let mut stream = scan
+        .try_into_stream()
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(batch) => {
+                if tx.send(Ok(batch)).await.is_err() {
+                    // Consumer dropped early.
+                    return Ok(false);
+                }
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(Err(DataFusionError::Execution(err.to_string())))
+                    .await;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Debug)]
 struct LanceExecPartition {
     dataset: Arc<lance::Dataset>,
     schema: Arc<Schema>,
     projection: Arc<[String]>,
     filter: Option<Expr>,
-    fragments: Option<Vec<Fragment>>,
+    /// The work units this partition shares with the others (see
+    /// `split_fragments`); `None` scans the whole dataset with Lance's defaults.
+    work: Option<Arc<WorkQueue>>,
+    /// This partition's share of Lance's batch decode fan-out.
+    batch_readahead: Option<usize>,
 }
 
 impl PartitionStream for LanceExecPartition {
@@ -67,41 +149,27 @@ impl PartitionStream for LanceExecPartition {
         let dataset = self.dataset.clone();
         let projection = self.projection.clone();
         let filter = self.filter.clone();
-        let fragments = self.fragments.clone();
+        let work = self.work.clone();
+        let batch_readahead = self.batch_readahead;
 
         builder.spawn_on(
             async move {
-                let mut scan = dataset.scan();
-                scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
-                scan.project(projection.as_ref())
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                if let Some(filter) = &filter {
-                    scan.filter_expr(filter.clone());
-                }
-                if let Some(fragments) = &fragments {
-                    scan.with_fragments(fragments.clone());
-                }
-                scan.scan_in_order(false);
-
-                let mut stream = scan
-                    .try_into_stream()
-                    .await
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(batch) => {
-                            if tx.send(Ok(batch)).await.is_err() {
-                                // Consumer dropped early.
-                                return Ok(());
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx
-                                .send(Err(DataFusionError::Execution(err.to_string())))
-                                .await;
-                            return Ok(());
-                        }
+                let Some(work) = work else {
+                    scan_into(&dataset, &projection, &filter, None, batch_readahead, &tx).await?;
+                    return Ok(());
+                };
+                while let Some(unit) = work.take() {
+                    if !scan_into(
+                        &dataset,
+                        &projection,
+                        &filter,
+                        Some(unit),
+                        batch_readahead,
+                        &tx,
+                    )
+                    .await?
+                    {
+                        break;
                     }
                 }
                 Ok(())
@@ -153,6 +221,13 @@ impl TableProvider for LanceExecTableProvider {
     }
 }
 
+/// One partition per DuckDB thread, all taking work units from one queue.
+///
+/// A scan's defaults are sized for the whole machine: it reads several
+/// fragments at once and decodes up to one batch per core. Each unit is its own
+/// scan of one fragment, as in DuckDB's own scan of the dataset, and decodes
+/// the partition's share of the batches, so the partitions together decode
+/// about as many batches as one scan would.
 fn split_fragments(
     dataset: Arc<lance::Dataset>,
     schema: Arc<Schema>,
@@ -160,33 +235,109 @@ fn split_fragments(
     filter: Option<Expr>,
     target_partitions: usize,
 ) -> Vec<Arc<LanceExecPartition>> {
-    let all_fragments = dataset.fragments().as_ref().clone();
-    let n = target_partitions.min(all_fragments.len());
+    let units = work_units(dataset.fragments(), target_partitions);
+    let n = target_partitions.min(units.len());
     if n <= 1 {
         return vec![Arc::new(LanceExecPartition {
-            dataset: dataset.clone(),
-            schema: schema.clone(),
-            projection: projection.clone(),
-            filter: filter.clone(),
-            fragments: None,
+            dataset,
+            schema,
+            projection,
+            filter,
+            work: None,
+            batch_readahead: None,
         })];
     }
-    let mut buckets: Vec<Vec<Fragment>> = vec![Vec::new(); n];
-    for (i, frag) in all_fragments.iter().enumerate() {
-        buckets[i % n].push(frag.clone());
-    }
-    buckets
-        .into_iter()
-        .map(|fragments| {
+    let batch_readahead = (get_num_compute_intensive_cpus() / n).max(1);
+    let work = Arc::new(WorkQueue {
+        units,
+        next: AtomicUsize::new(0),
+    });
+    (0..n)
+        .map(|_| {
             Arc::new(LanceExecPartition {
                 dataset: dataset.clone(),
                 schema: schema.clone(),
                 projection: projection.clone(),
                 filter: filter.clone(),
-                fragments: Some(fragments),
+                work: Some(work.clone()),
+                batch_readahead: Some(batch_readahead),
             })
         })
         .collect()
+}
+
+/// The work units for `target_partitions` partitions: whole fragments, except
+/// that a fragment larger than a slice is split into physical row ranges (see
+/// `slice_fragments`). Without the split, fewer fragments than partitions, or
+/// one fragment much larger than the rest, would leave partitions idle.
+fn work_units(fragments: &[Fragment], target_partitions: usize) -> Vec<WorkUnit> {
+    let Some(slices) = slice_fragments(fragments, target_partitions) else {
+        return fragments
+            .iter()
+            .map(|fragment| WorkUnit {
+                fragment: fragment.clone(),
+                slice: None,
+            })
+            .collect();
+    };
+    // `slice_fragments` lists each fragment's slices in fragment order.
+    let mut fragments = fragments.iter().peekable();
+    slices
+        .into_iter()
+        .map(|slice| {
+            while fragments
+                .peek()
+                .is_some_and(|f| f.id != u64::from(slice.fragment_id))
+            {
+                fragments.next();
+            }
+            let fragment = (*fragments.peek().expect("a slice of a listed fragment")).clone();
+            let whole = slice.row_offset == 0
+                && fragment.physical_rows.map(|rows| rows as u64) == Some(slice.row_count);
+            WorkUnit {
+                fragment,
+                slice: (!whole).then_some(slice),
+            }
+        })
+        .collect()
+}
+
+/// Smallest slice, and slices per partition, as DuckDB's own scan of the
+/// dataset uses (`LANCE_MIN_SLICE_ROWS`, `LANCE_SLICES_PER_THREAD`).
+const MIN_SLICE_ROWS: u64 = 131_072;
+const SLICES_PER_PARTITION: u64 = 2;
+
+/// Splits fragments into physical row ranges for `target_partitions`
+/// partitions, as DuckDB's own scan of the dataset splits them into tasks.
+/// Lance intersects each range with the fragment's deletion vector. Returns
+/// `None` when a fragment's physical row count is unknown (legacy metadata) or
+/// when splitting yields no more units than whole fragments.
+fn slice_fragments(fragments: &[Fragment], target_partitions: usize) -> Option<Vec<FragmentSlice>> {
+    let mut sizes = Vec::with_capacity(fragments.len());
+    for fragment in fragments {
+        let id = u32::try_from(fragment.id).ok()?;
+        sizes.push((id, fragment.physical_rows? as u64));
+    }
+    let total: u64 = sizes.iter().map(|(_, rows)| rows).sum();
+    let target_slices = target_partitions as u64 * SLICES_PER_PARTITION;
+    let slice_rows = MIN_SLICE_ROWS.max(total.div_ceil(target_slices.max(1)));
+    let mut slices = Vec::new();
+    for (fragment_id, rows) in sizes {
+        let mut row_offset = 0;
+        loop {
+            let row_count = slice_rows.min(rows - row_offset);
+            slices.push(FragmentSlice {
+                fragment_id,
+                row_offset,
+                row_count,
+            });
+            row_offset += row_count;
+            if row_offset >= rows {
+                break;
+            }
+        }
+    }
+    (slices.len() > fragments.len()).then_some(slices)
 }
 
 fn projected_schema(handle: &DatasetHandle, projection: &[String]) -> Result<Arc<Schema>, String> {
@@ -644,6 +795,131 @@ mod tests {
                 ("n", DataType::Int64),
             ]
         );
+    }
+
+    fn fragment(id: u64, physical_rows: Option<usize>) -> Fragment {
+        let mut fragment = Fragment::new(id);
+        fragment.physical_rows = physical_rows;
+        fragment
+    }
+
+    /// Slices cover each fragment's physical rows exactly once, in order.
+    fn assert_covers(fragments: &[Fragment], slices: &[FragmentSlice]) {
+        for f in fragments {
+            let mut next = 0;
+            for s in slices.iter().filter(|s| u64::from(s.fragment_id) == f.id) {
+                assert_eq!(s.row_offset, next, "gap or overlap in fragment {}", f.id);
+                next += s.row_count;
+            }
+            assert_eq!(
+                next,
+                f.physical_rows.unwrap() as u64,
+                "fragment {} not covered",
+                f.id
+            );
+        }
+    }
+
+    #[test]
+    fn slices_cover_every_row_once() {
+        let fragments = [
+            fragment(3, Some(1_000_000)),
+            fragment(7, Some(300_001)),
+            fragment(9, Some(0)),
+        ];
+        let slices = slice_fragments(&fragments, 8).unwrap();
+        assert_covers(&fragments, &slices);
+        // 1,300,001 rows over 16 slices: slices of max(131072, 81251) rows.
+        assert!(slices.iter().all(|s| s.row_count <= MIN_SLICE_ROWS));
+        assert_eq!(slices.len(), 8 + 3 + 1);
+    }
+
+    #[test]
+    fn one_large_fragment_gives_two_slices_per_partition() {
+        let fragments = [fragment(0, Some(60_000_000))];
+        let slices = slice_fragments(&fragments, 12).unwrap();
+        assert_covers(&fragments, &slices);
+        assert_eq!(slices.len(), 24);
+    }
+
+    #[test]
+    fn keeps_whole_fragments_when_slicing_does_not_help_or_rows_are_unknown() {
+        // Fragments already smaller than a slice.
+        let small = [fragment(0, Some(100_000)), fragment(1, Some(100_000))];
+        assert!(slice_fragments(&small, 8).is_none());
+        // Legacy metadata without a physical row count.
+        let legacy = [fragment(0, Some(1_000_000)), fragment(1, None)];
+        assert!(slice_fragments(&legacy, 8).is_none());
+    }
+
+    #[test]
+    fn work_units_split_only_large_fragments_and_keep_their_order() {
+        // One large fragment among small ones, as after appends.
+        let fragments = [
+            fragment(4, Some(100_000)),
+            fragment(5, Some(3_000_000)),
+            fragment(8, Some(50_000)),
+        ];
+        let units = work_units(&fragments, 4);
+        let ids: Vec<u64> = units.iter().map(|u| u.fragment.id).collect();
+        // 3,150,000 rows over 8 slices: slices of 393,750 rows.
+        assert_eq!(ids, [4, 5, 5, 5, 5, 5, 5, 5, 5, 8]);
+        assert!(units[0].slice.is_none() && units[9].slice.is_none());
+        let slices: Vec<FragmentSlice> = units.iter().filter_map(|u| u.slice).collect();
+        assert_covers(&fragments[1..2], &slices);
+        // Nothing to split: whole fragments.
+        let even = [fragment(0, Some(100_000)), fragment(1, Some(100_000))];
+        assert!(work_units(&even, 4).iter().all(|u| u.slice.is_none()));
+    }
+
+    /// Four fragments and twelve threads: every thread gets a partition, and the
+    /// partial aggregates still add up to the totals.
+    #[test]
+    fn few_fragments_are_split_across_all_partitions() {
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let (rows, groups) = (1_200_000, 1_000);
+        let handle = write_dataset(&dir.path_str(), rows, groups);
+        assert_eq!(handle.dataset.fragments().len(), 4);
+        let ctx = exec_session(Arc::new(GreedyMemoryPool::new(usize::MAX)), 12).unwrap();
+        let plan = runtime::block_on(build_exec_plan(&handle, &sum_count_by_g(), &ctx, 12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan.properties().output_partitioning().partition_count(),
+            12
+        );
+
+        let batches = runtime::block_on(datafusion::physical_plan::collect(plan, ctx.task_ctx()))
+            .unwrap()
+            .unwrap();
+        let mut totals: HashMap<i64, (f64, i64)> = HashMap::new();
+        for batch in &batches {
+            let g = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let s = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let n = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let total = totals.entry(g.value(row)).or_default();
+                total.0 += s.value(row);
+                total.1 += n.value(row);
+            }
+        }
+        assert_eq!(totals.len(), groups as usize);
+        let per_group = rows / groups;
+        assert!(totals
+            .values()
+            .all(|&(s, n)| s == per_group as f64 && n == per_group));
     }
 
     /// The groups need more memory than the pool holds, and spilling is
