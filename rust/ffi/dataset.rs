@@ -33,6 +33,17 @@ pub struct LanceFieldStats {
 /// Manifest string of the legacy (V1) data storage format.
 const LEGACY_FILE_FORMAT_VERSION: &str = "0.1";
 
+/// Whether Lance can scan physical row ranges (`FragmentSlice`) of this
+/// dataset's fragments. Lance rejects them on legacy (V1) storage.
+pub(super) fn supports_fragment_slices(dataset: &lance::Dataset) -> bool {
+    dataset
+        .manifest
+        .data_storage_format
+        .lance_file_format()
+        .to_manifest_string()
+        != LEGACY_FILE_FORMAT_VERSION
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LanceFragmentStats {
@@ -932,14 +943,7 @@ fn dataset_list_fragment_stats_inner(
     }
     let handle = unsafe { super::util::dataset_handle(dataset)? };
 
-    // Lance rejects physical slices on legacy (V1) storage.
-    let sliceable = handle
-        .dataset
-        .manifest
-        .data_storage_format
-        .lance_file_format()
-        .to_manifest_string()
-        != LEGACY_FILE_FORMAT_VERSION;
+    let sliceable = supports_fragment_slices(&handle.dataset);
 
     let mut out: Vec<LanceFragmentStats> = Vec::with_capacity(handle.dataset.fragments().len());
     for frag in handle.dataset.fragments().iter() {
