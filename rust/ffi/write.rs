@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -27,8 +27,9 @@ use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 
 use super::blob::{
-    apply_blob_output_fields, convert_blob_column, find_nested_blob_input, plan_blob_conversions,
-    BlobColumnConversion, BlobWriteContext, SourceOptionsMap,
+    apply_blob_output_fields, convert_blob_column, find_nested_blob_input, ingest_windows,
+    plan_blob_conversions, BlobColumnConversion, BlobColumnTarget, BlobWriteContext, IngestWindow,
+    SourceOptionsMap,
 };
 use super::session::record_commit;
 use super::stored_type::{cast_to_stored, needs_stored_cast, stored_field};
@@ -82,10 +83,6 @@ struct WriterHandle {
     input_schema: SchemaRef,
     data_type: DataType,
     state: Mutex<WriterState>,
-    batches_sent: AtomicU64,
-    /// The background writer's failure, recorded so a failed channel send can
-    /// report the real cause instead of only "writer background task exited".
-    writer_error: Arc<Mutex<Option<String>>>,
 }
 
 struct WriterResult(Box<lance::dataset::transaction::Transaction>);
@@ -128,6 +125,7 @@ struct WriterState {
     blob_conversions: Vec<BlobColumnConversion>,
     blob_context: BlobWriteContext,
     buffered_batches: Vec<(RecordBatch, SourceOptionsMap)>,
+    input_error: Option<String>,
     writer_error: Arc<Mutex<Option<String>>>,
 
     output_schema: Option<SchemaRef>,
@@ -136,103 +134,174 @@ struct WriterState {
 }
 
 impl WriterState {
-    fn start(
+    fn ensure_open(&self) -> Result<(), String> {
+        if let Some(error) = &self.input_error {
+            return Err(error.clone());
+        }
+        if self.output_schema.is_some() && self.output_sender.is_none() {
+            return Err("writer is already finished".into());
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, error: String) -> String {
+        // A previous window may already be staged. After an input failure,
+        // finish must discard that prefix even if a caller retries.
+        self.input_error = Some(error.clone());
+        self.output_sender.take();
+        self.buffered_batches.clear();
+        error
+    }
+
+    fn stage(
         &mut self,
-        input_schema: &SchemaRef,
-        write_empty: bool,
-    ) -> Result<Vec<RecordBatch>, String> {
-        let conversions: Vec<VectorConversion> = self
-            .vector_candidates
-            .iter()
-            .filter(|c| c.dim != 0)
-            .cloned()
-            .collect();
-        let output_schema = build_output_schema(
+        schema: &SchemaRef,
+        batch: RecordBatch,
+        options: &SourceOptionsMap,
+    ) -> Result<(), String> {
+        if self.output_sender.is_some() {
+            return self.send_input(&batch, options);
+        }
+        self.buffered_batches.push((batch, options.clone()));
+        for candidate in &mut self.vector_candidates {
+            if candidate.dim == 0 {
+                for (batch, _) in &self.buffered_batches {
+                    if let Some(dim) = infer_vector_dim_from_array(
+                        batch.column(candidate.col_idx).as_ref(),
+                        candidate.list_kind,
+                    ) {
+                        candidate.dim = dim?;
+                        break;
+                    }
+                }
+            }
+            if candidate.dim != 0 {
+                for (batch, _) in &self.buffered_batches {
+                    validate_list_vector_dim(
+                        batch.column(candidate.col_idx).as_ref(),
+                        candidate.list_kind,
+                        candidate.dim,
+                    )?;
+                }
+            }
+        }
+        if self.vector_candidates.iter().all(|c| c.dim != 0)
+            || self.buffered_batches.len() >= MAX_VECTOR_DIM_INFERENCE_BATCHES
+        {
+            self.start(schema, false)?;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, input_schema: &SchemaRef, write_empty: bool) -> Result<(), String> {
+        let conversions = self.resolved_vectors();
+        let schema = build_output_schema(
             input_schema,
             &conversions,
             self.append_reference.as_ref(),
             &self.blob_conversions,
         )?;
-        reject_unstorable_types(output_schema.fields())?;
-        // Validate buffered input before starting a task that can publish a dataset.
-        let mut batches = self
-            .buffered_batches
-            .iter()
-            .map(|(batch, source_options)| {
-                convert_record_batch(
-                    batch,
-                    &output_schema,
-                    &conversions,
-                    &self.blob_conversions,
-                    &self.blob_context,
-                    source_options,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if write_empty {
-            batches.push(RecordBatch::new_empty(output_schema.clone()));
-        }
+        reject_unstorable_types(schema.fields())?;
         let (sender, receiver) = sync_channel::<RecordBatch>(2);
-        let join = spawn_writer_thread(
+        self.output_join = Some(spawn_writer_thread(
             self.path.clone(),
             self.params.clone(),
-            output_schema.clone(),
+            schema.clone(),
             receiver,
             self.writer_error.clone(),
-        );
-        self.buffered_batches.clear();
-        self.output_schema = Some(output_schema);
+        ));
+        self.output_schema = Some(schema.clone());
         self.output_sender = Some(sender);
-        self.output_join = Some(join);
-        Ok(batches)
+        // Every writer stages an uncommitted transaction. Finish publishes only
+        // after all source batches have converted and drained successfully.
+        for (batch, options) in std::mem::take(&mut self.buffered_batches) {
+            self.send_input(&batch, &options)?;
+        }
+        if write_empty {
+            self.send(RecordBatch::new_empty(schema))?;
+        }
+        Ok(())
+    }
+
+    fn resolved_vectors(&self) -> Vec<VectorConversion> {
+        self.vector_candidates
+            .iter()
+            .filter(|c| c.dim != 0)
+            .cloned()
+            .collect()
+    }
+
+    fn send(&self, batch: RecordBatch) -> Result<(), String> {
+        self.output_sender
+            .as_ref()
+            .ok_or("writer is not initialized")?
+            .send(batch)
+            .map_err(|_| {
+                self.writer_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|detail| format!("writer background task failed: {detail}"))
+                    .unwrap_or_else(|| "writer background task exited".to_owned())
+            })
+    }
+
+    fn send_input(&self, batch: &RecordBatch, options: &SourceOptionsMap) -> Result<(), String> {
+        let schema = self
+            .output_schema
+            .as_ref()
+            .ok_or("writer is not initialized")?;
+        let conversions = self.resolved_vectors();
+        let columns = self
+            .blob_conversions
+            .iter()
+            .filter(|c| c.target == BlobColumnTarget::BlobV2)
+            .map(|c| c.col_idx);
+        for window in ingest_windows(batch, columns, &self.blob_context, options)? {
+            let sliced;
+            let input = if window.rows.len() == batch.num_rows() {
+                batch
+            } else {
+                sliced = batch.slice(window.rows.start, window.rows.len());
+                &sliced
+            };
+            let out = convert_record_batch(
+                input,
+                schema,
+                &conversions,
+                &self.blob_conversions,
+                &self.blob_context,
+                options,
+                Some(&window),
+            )?;
+            self.send(out)?;
+        }
+        Ok(())
     }
 }
 
 impl WriterHandle {
     fn finish(&self) -> Result<WriterResult, String> {
-        let (sender, join, batches) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let batches = if state.output_sender.is_none() {
-                state.start(
-                    &self.input_schema,
-                    self.batches_sent.load(Ordering::Acquire) == 0,
-                )?
-            } else {
-                Vec::new()
-            };
-            let sender = state
-                .output_sender
-                .take()
-                .ok_or("writer is not initialized")?;
-            let join = state
-                .output_join
-                .take()
-                .ok_or("writer is already finished")?;
-            (sender, join, batches)
-        };
-        let sent = batches.into_iter().try_for_each(|batch| {
-            sender.send(batch).map_err(|_| {
-                let detail = self
-                    .writer_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                match detail {
-                    Some(detail) => format!("writer background task failed: {detail}"),
-                    None => "writer background task exited".to_string(),
+        let (input, join) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let input = state.ensure_open().and_then(|()| {
+                if state.output_sender.is_none() {
+                    let empty = state.buffered_batches.is_empty();
+                    state
+                        .start(&self.input_schema, empty)
+                        .map_err(|e| state.fail(e))?;
                 }
-            })
+                Ok(())
+            });
+            state.output_sender.take();
+            (input, state.output_join.take())
+        };
+        let result = join.map(|join| {
+            join.join()
+                .map_err(|_| "writer thread panicked".to_string())
         });
-        drop(sender);
-        // Always join, including when the worker stopped accepting buffered input.
-        let result = join
-            .join()
-            .map_err(|_| "writer thread panicked".to_string())?;
-        sent?;
-        result
+        input?;
+        result.ok_or("writer is already finished")??
     }
 }
 
@@ -959,6 +1028,7 @@ fn convert_record_batch(
     blob_conversions: &[BlobColumnConversion],
     blob_context: &BlobWriteContext,
     source_options: &SourceOptionsMap,
+    window: Option<&IngestWindow>,
 ) -> Result<RecordBatch, String> {
     let mut cols = input_batch.columns().to_vec();
     // One shared ingest budget for the whole batch conversion, so N ingest
@@ -980,6 +1050,7 @@ fn convert_record_batch(
             source_options,
             &mut remaining_budget,
             conversion.output_field.as_ref(),
+            window.map(|window| (window, conversion.col_idx)),
         )?;
         cols[conversion.col_idx] = converted;
     }
@@ -1416,7 +1487,6 @@ fn open_writer_inner(
         });
     }
 
-    let writer_error = Arc::new(Mutex::new(None));
     Ok(WriterHandle {
         input_schema: schema.clone(),
         data_type,
@@ -1429,13 +1499,12 @@ fn open_writer_inner(
             blob_conversions,
             blob_context,
             buffered_batches: Vec::new(),
-            writer_error: writer_error.clone(),
+            input_error: None,
+            writer_error: Arc::new(Mutex::new(None)),
             output_schema: None,
             output_sender: None,
             output_join: None,
         }),
-        batches_sent: AtomicU64::new(0),
-        writer_error,
     })
 }
 
@@ -1608,119 +1677,15 @@ fn writer_write_batch_inner(
                 FfiError::new(ErrorCode::DatasetWriteBatch, format!("record batch: {err}"))
             })?;
 
-    let (sender, to_send) = {
-        let mut guard = handle
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if guard.output_sender.is_none() {
-            guard
-                .buffered_batches
-                .push((input_batch, source_options.clone()));
-
-            if !guard.vector_candidates.is_empty() {
-                let batches = guard
-                    .buffered_batches
-                    .iter()
-                    .map(|(batch, _)| batch.clone())
-                    .collect::<Vec<_>>();
-                for cand in guard.vector_candidates.iter_mut() {
-                    if cand.dim != 0 {
-                        continue;
-                    }
-                    for batch in batches.iter() {
-                        let arr = batch.column(cand.col_idx).as_ref();
-                        match infer_vector_dim_from_array(arr, cand.list_kind) {
-                            Some(Ok(dim)) => {
-                                cand.dim = dim;
-                                break;
-                            }
-                            Some(Err(e)) => {
-                                return Err(FfiError::new(ErrorCode::DatasetWriteBatch, e));
-                            }
-                            None => {}
-                        }
-                    }
-                }
-
-                let batches = guard
-                    .buffered_batches
-                    .iter()
-                    .map(|(batch, _)| batch.clone())
-                    .collect::<Vec<_>>();
-                for cand in guard.vector_candidates.iter() {
-                    if cand.dim == 0 {
-                        continue;
-                    }
-                    for batch in batches.iter() {
-                        let arr = batch.column(cand.col_idx).as_ref();
-                        if let Err(e) = validate_list_vector_dim(arr, cand.list_kind, cand.dim) {
-                            return Err(FfiError::new(ErrorCode::DatasetWriteBatch, e));
-                        }
-                    }
-                }
-            }
-
-            let can_start = guard.vector_candidates.iter().all(|c| c.dim != 0)
-                || guard.buffered_batches.len() >= MAX_VECTOR_DIM_INFERENCE_BATCHES;
-            if can_start {
-                let out_batches = guard
-                    .start(&handle.input_schema, false)
-                    .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))?;
-                (guard.output_sender.clone(), out_batches)
-            } else {
-                (None, Vec::new())
-            }
-        } else {
-            let sender = guard.output_sender.as_ref().cloned();
-            let schema = guard
-                .output_schema
-                .as_ref()
-                .ok_or_else(|| {
-                    FfiError::new(ErrorCode::DatasetWriteBatch, "writer is not initialized")
-                })?
-                .clone();
-            let conversions: Vec<VectorConversion> = guard
-                .vector_candidates
-                .iter()
-                .filter(|c| c.dim != 0)
-                .cloned()
-                .collect();
-            let out = convert_record_batch(
-                &input_batch,
-                &schema,
-                &conversions,
-                &guard.blob_conversions,
-                &guard.blob_context,
-                source_options,
-            )
-            .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))?;
-            (sender, vec![out])
-        }
-    };
-
-    if let Some(sender) = sender {
-        for batch in to_send {
-            sender.send(batch).map_err(|_| {
-                let detail = handle
-                    .writer_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                FfiError::new(
-                    ErrorCode::DatasetWriteBatch,
-                    detail
-                        .map(|detail| format!("writer background task failed: {detail}"))
-                        .unwrap_or_else(|| "writer background task exited".to_string()),
-                )
-            })?;
-        }
-    }
-
-    handle.batches_sent.fetch_add(1, Ordering::Relaxed);
-
-    Ok(())
+    let mut state = handle.state.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .ensure_open()
+        .and_then(|()| {
+            state
+                .stage(&handle.input_schema, input_batch, source_options)
+                .map_err(|e| state.fail(e))
+        })
+        .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))
 }
 
 #[no_mangle]
@@ -2445,6 +2410,7 @@ mod align_tests {
                 ingest_batch_budget: 0,
             },
             &HashMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2709,6 +2675,98 @@ mod lifecycle_tests {
         // Dropping without finish (the failure path of a later batch) must
         // publish nothing.
         drop(writer);
+        assert!(runtime::block_on(Dataset::open(path.to_str().unwrap()))
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn failed_window_prevents_retry_and_publication() {
+        let dir = TestDirectory(
+            std::env::temp_dir().join(format!("ffi-ingest-failure-{}", rand::random::<u64>())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let source = dir.0.join("source");
+        std::fs::write(&source, b"abc").unwrap();
+        let uri = format!("file://{}", source.display());
+        let members = blob_union_fields();
+        let desc = members
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .unwrap()
+            .1
+            .data_type()
+            .clone();
+        let DataType::Struct(fields) = &desc else {
+            unreachable!()
+        };
+        let ingest = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![uri.as_str(); 2])),
+                Arc::new(arrow_array::UInt64Array::from(vec![0u64, 3])),
+                Arc::new(arrow_array::UInt64Array::from(vec![3u64; 2])),
+            ],
+            None,
+        );
+        let union = UnionArray::try_new(
+            members,
+            vec![2_i8; 2].into(),
+            None,
+            vec![
+                arrow_array::new_null_array(&DataType::Binary, 2),
+                arrow_array::new_null_array(&desc, 2),
+                Arc::new(ingest),
+            ],
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("payload", Arc::new(union) as arrow_array::ArrayRef)])
+                .unwrap();
+        let path = CString::new(dir.0.join("ds.lance").to_str().unwrap()).unwrap();
+        let schema =
+            super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
+        let mut writer = open_writer_inner(
+            WriterKind::Uncommitted,
+            path.as_ptr(),
+            c"create".as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            1024,
+            1024,
+            1024 * 1024,
+            ptr::null(),
+            -1,
+            ptr::null_mut(),
+            &schema as *const _ as *const c_void,
+            [1u8].as_ptr(),
+            1,
+            3,
+        )
+        .unwrap();
+        let handle = &mut writer as *mut WriterHandle as *mut c_void;
+        let send = |batch: RecordBatch| {
+            let array = StructArray::from(batch);
+            let mut exported = arrow::ffi::FFI_ArrowArray::new(&array.to_data());
+            writer_write_batch_inner(
+                handle,
+                &mut exported as *mut _ as *mut c_void,
+                &HashMap::new(),
+            )
+        };
+        let failure = send(batch.clone()).unwrap_err().message;
+        assert!(failure.contains("ingest source"), "{failure}");
+        assert_eq!(send(batch.slice(0, 1)).unwrap_err().message, failure);
+        let mut transaction = ptr::null_mut();
+        assert_eq!(
+            writer_finish_uncommitted_inner(handle, &mut transaction)
+                .unwrap_err()
+                .message,
+            failure
+        );
+        assert!(transaction.is_null());
+        assert_eq!(writer_finish_inner(handle).unwrap_err().message, failure);
         assert!(runtime::block_on(Dataset::open(path.to_str().unwrap()))
             .unwrap()
             .is_err());

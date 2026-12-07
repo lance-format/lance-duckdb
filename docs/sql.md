@@ -228,8 +228,9 @@ WHEN NOT MATCHED THEN
 
 Ingest is materialized with a per-batch budget derived from DuckDB's
 `memory_limit` (`memory_limit / 8`, shared by all blob columns and all ingest
-rows of one batch). An object or range larger than that budget fails with an
-explicit error; use `lance_blob_ref` for large external objects or raise
+rows of one batch). Writes split the input into consecutive batches of complete
+rows that fit the budget. If the ingest sources in a single row exceed it, the
+statement fails. Use `lance_blob_ref` for large external objects or raise
 `memory_limit`. The budget bounds one batch conversion, not the total query
 or process RSS: buffered batches and downstream operators can hold additional
 memory.

@@ -107,7 +107,19 @@ public:
     lock_guard<mutex> guard(gstate.lock);
 
     if (return_chunk) {
-      NormalizeIngestRowsInChunk(context.client, chunk);
+      LanceForEachIngestBatch(context.client, chunk,
+                              [&](DataChunk &batch, idx_t) {
+                                AppendBatch(context, gstate, batch);
+                              });
+    } else {
+      AppendBatch(context, gstate, chunk);
+    }
+    return SinkResultType::NEED_MORE_INPUT;
+  }
+
+  void AppendBatch(ExecutionContext &context, LanceInsertGlobalState &gstate,
+                   DataChunk &chunk) const {
+    if (return_chunk) {
       vector<idx_t> assigned_columns;
       for (idx_t i = 0; i < column_types.size(); i++) {
         assigned_columns.push_back(i);
@@ -180,7 +192,6 @@ public:
                         LanceFormatErrorSuffix());
     }
     gstate.insert_count += chunk.size();
-    return SinkResultType::NEED_MORE_INPUT;
   }
 
   SinkCombineResultType Combine(ExecutionContext &,
