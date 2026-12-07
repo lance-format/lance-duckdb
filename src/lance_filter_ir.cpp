@@ -596,7 +596,7 @@ ProbeLanceTableFilterIR(LogicalGet &get, const vector<string> &names,
   TableFunctionInitInput probe_input(get.bind_data.get(), get.GetColumnIds(),
                                      projection_ids, &get.table_filters);
   return BuildLanceTableFilterIRParts(names, types, json_columns, probe_input,
-                                      names.size(), false);
+                                      {LanceFilterLayout::Scan}, false);
 }
 
 // The filters DuckDB planned for a table scan. `input.filters` also carries the
@@ -616,15 +616,29 @@ GetLancePlannedTableFilters(const TableFunctionInitInput &input,
   return scan.table_filters.get();
 }
 
-static bool IsSearchMetric(idx_t column, idx_t physical_column_count,
-                           idx_t field_count) {
-  return column >= physical_column_count && column + 1 < field_count;
+bool LanceFilterColumns::Excludes(idx_t column,
+                                  const vector<string> &names) const {
+  switch (layout) {
+  case LanceFilterLayout::Scan:
+    return false;
+  case LanceFilterLayout::StandaloneSearch: {
+    // Standalone readers project their metric by name. DuckDB must recheck
+    // these columns on the returned rows.
+    const auto &name = names[column];
+    return name == "_distance" || name == "_score" || name == "_hybrid_score";
+  }
+  case LanceFilterLayout::HybridSearch:
+    // Hybrid winner projection distinguishes physical fields from generated
+    // metrics. The final virtual row ID remains eligible for pushdown.
+    return column >= physical_count && column + 1 < names.size();
+  }
+  throw InternalException("Unknown Lance filter layout");
 }
 
 LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
     const vector<string> &names, const vector<LogicalType> &types,
     const vector<string> &json_columns, const TableFunctionInitInput &input,
-    idx_t physical_column_count, bool include_runtime_hints,
+    LanceFilterColumns columns, bool include_runtime_hints,
     bool exclude_runtime_filters) {
   LanceFilterIRBuildResult result;
   const TableFilterSet *filters = input.filters.get();
@@ -663,7 +677,7 @@ LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
       result.all_prefilterable_filters_pushed = false;
       continue;
     }
-    if (IsSearchMetric(col_id, physical_column_count, names.size())) {
+    if (columns.Excludes(col_id, names)) {
       result.all_filters_pushed = false;
       continue;
     }
@@ -722,7 +736,7 @@ LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
         supported = false;
         break;
       }
-      if (IsSearchMetric(column_id, physical_column_count, names.size())) {
+      if (columns.Excludes(column_id, names)) {
         computed = true;
         supported = false;
         break;
@@ -782,7 +796,7 @@ static idx_t ResolveLanceColumnId(const ColumnIndex &col_index,
 static bool TryBuildLanceExprColumnRefIR(
     const LogicalGet &get, const vector<string> &names,
     const vector<LogicalType> &types, const vector<string> &json_columns,
-    idx_t physical_column_count, const Expression &expr, string &out_ir) {
+    LanceFilterColumns columns, const Expression &expr, string &out_ir) {
   vector<string> segments;
   LogicalType leaf_type;
 
@@ -806,7 +820,7 @@ static bool TryBuildLanceExprColumnRefIR(
       auto &col_index = column_ids[colref.Binding().column_index];
       auto col_id = ResolveLanceColumnId(col_index, names);
       if (col_id >= names.size() || col_id >= types.size() ||
-          IsSearchMetric(col_id, physical_column_count, names.size())) {
+          columns.Excludes(col_id, names)) {
         return false;
       }
 
@@ -865,7 +879,7 @@ static bool TryBuildLanceExprColumnRefIR(
       auto &col_index = column_ids[ref.Index()];
       auto col_id = ResolveLanceColumnId(col_index, names);
       if (col_id >= names.size() || col_id >= types.size() ||
-          IsSearchMetric(col_id, physical_column_count, names.size())) {
+          columns.Excludes(col_id, names)) {
         return false;
       }
 
@@ -1016,7 +1030,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
                                const vector<string> &names,
                                const vector<LogicalType> &types,
                                const vector<string> &json_columns,
-                               idx_t physical_column_count,
+                               LanceFilterColumns columns,
                                const Expression &expr, string &out_ir) {
   if (BoundCastExpression::IsCast(expr)) {
     auto &cast = expr.Cast<BoundFunctionExpression>();
@@ -1046,12 +1060,10 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       return false;
     }
     string lhs_ir, rhs_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count, *cmp.GetChildren()[0],
-                                   lhs_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count, *cmp.GetChildren()[1],
-                                   rhs_ir)) {
+    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
+                                   *cmp.GetChildren()[0], lhs_ir) ||
+        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
+                                   *cmp.GetChildren()[1], rhs_ir)) {
       return false;
     }
     return TryEncodeLanceFilterIRComparison(op, lhs_ir, rhs_ir, out_ir);
@@ -1067,14 +1079,11 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       return false;
     }
     string input_ir, lower_ir, upper_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count,
+    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                    *between.GetChildren()[0], input_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count,
+        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                    *between.GetChildren()[1], lower_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count,
+        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                    *between.GetChildren()[2], upper_ir)) {
       return false;
     }
@@ -1098,13 +1107,13 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   case ExpressionClass::BOUND_COLUMN_REF:
   case ExpressionClass::BOUND_REF:
     return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                        physical_column_count, expr, out_ir);
+                                        columns, expr, out_ir);
   case ExpressionClass::BOUND_FUNCTION: {
     auto &func = expr.Cast<BoundFunctionExpression>();
     if (func.Function().GetName().GetIdentifierName() == "struct_extract" ||
         func.Function().GetName().GetIdentifierName() == "struct_extract_at") {
       return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                          physical_column_count, expr, out_ir);
+                                          columns, expr, out_ir);
     }
 
     // DuckDB's lower()/upper() map one code point to one code point;
@@ -1122,8 +1131,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1152,8 +1160,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1186,8 +1193,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
 
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1249,8 +1255,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
 
     string input_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   physical_column_count,
+    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                    *func.GetChildren()[0], input_ir)) {
       return false;
     }
@@ -1304,8 +1309,8 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     children.reserve(conj.GetChildren().size());
     for (auto &child : conj.GetChildren()) {
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count, *child, child_ir)) {
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
+                                     *child, child_ir)) {
         return false;
       }
       children.push_back(std::move(child_ir));
@@ -1319,8 +1324,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *op.GetChildren()[0], child_ir)) {
         return false;
       }
@@ -1333,8 +1337,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *op.GetChildren()[0], child_ir)) {
         return false;
       }
@@ -1350,8 +1353,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string lhs_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     physical_column_count,
+      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *op.GetChildren()[0], lhs_ir)) {
         return false;
       }
