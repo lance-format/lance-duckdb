@@ -570,6 +570,12 @@ static bool CollectLancePushedFilterIRParts(
       mark_unencodable(*expr);
       continue;
     }
+    string filter_ir;
+    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
+                                   *expr, filter_ir)) {
+      mark_unencodable(*expr);
+      continue;
+    }
     if (BoundComparisonExpression::IsComparison(*expr)) {
       auto &cmp = expr->Cast<BoundFunctionExpression>();
       if (cmp.GetExpressionType() == ExpressionType::COMPARE_DISTINCT_FROM ||
@@ -601,9 +607,8 @@ static bool CollectLancePushedFilterIRParts(
                  node->GetExpressionClass() == ExpressionClass::BOUND_REF;
         };
 
-        // Exempt from completeness: these comparisons are routed through
-        // `pushdown_expression` into TableFilters and reach Lance as prefilter
-        // SQL, so nothing is lost.
+        // DuckDB supplies pushable column-constant DISTINCT comparisons as
+        // table filters. Skip adding a second copy of the same predicate.
         if ((is_column(cmp.GetChildren()[0]) &&
              is_constant(cmp.GetChildren()[1])) ||
             (is_column(cmp.GetChildren()[1]) &&
@@ -611,12 +616,6 @@ static bool CollectLancePushedFilterIRParts(
           continue;
         }
       }
-    }
-    string filter_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *expr, filter_ir)) {
-      mark_unencodable(*expr);
-      continue;
     }
     out_parts.push_back(std::move(filter_ir));
   }
