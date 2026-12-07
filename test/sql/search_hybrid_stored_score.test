@@ -1,0 +1,101 @@
+# name: test/sql/search_hybrid_stored_score.test
+# description: Hybrid search distinguishes stored columns from the scores it adds
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT i AS id, [i,0]::FLOAT[2] AS vec, 'orchid' AS body, 123 + i AS _hybrid_score,
+             (91 + i)::FLOAT AS _distance, (81 + i)::FLOAT AS _score
+      FROM range(2) t(i)) TO '{TEST_DIR}/stored_scores.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX words ON '{TEST_DIR}/stored_scores.lance' (body) USING INVERTED;
+
+statement ok
+CREATE MACRO hits(pre) AS TABLE
+    SELECT * FROM lance_hybrid_search('{TEST_DIR}/stored_scores.lance', 'vec',
+        [0,0]::FLOAT[2], 'body', 'orchid', k=1, alpha=1, use_index=false, prefilter=pre);
+
+query II
+SELECT _hybrid_score_1, _hybrid_score FROM hits(false);
+----
+1	123
+
+query I
+SELECT _hybrid_score_1 FROM hits(false);
+----
+1
+
+query II
+SELECT _rowid, _hybrid_score_1 FROM lance_hybrid_search(
+    '{TEST_DIR}/stored_scores.lance', 'vec', [0,0]::FLOAT[2], 'body', 'orchid', k=1, alpha=1, use_index=false);
+----
+0	1
+
+query I
+SELECT _hybrid_score FROM hits(false);
+----
+123
+
+query IIII
+SELECT _distance, _distance_1, _score, _score_1 > 0 FROM hits(false);
+----
+91	0	81	true
+
+query II
+SELECT id, _hybrid_score FROM hits(true) WHERE _hybrid_score = 124;
+----
+1	124
+
+query I
+SELECT id FROM hits(false) WHERE _hybrid_score = 124;
+----
+
+# Standalone search returns the native generated metric in a colliding output slot.
+# A residual predicate must see that same value.
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE MACRO vectors(pre) AS TABLE
+    SELECT * FROM lance_vector_search('ns.main.stored_scores', 'vec',
+        [0,0]::FLOAT[2], k=1, use_index=false, prefilter=pre)
+    AS v(id, vec, body, _hybrid_score, _distance, _score, native_distance);
+
+statement ok
+CREATE MACRO words_found(pre) AS TABLE
+    SELECT * FROM lance_fts('ns.main.stored_scores', 'body', 'orchid', k=2, prefilter=pre)
+    AS f(id, vec, body, _hybrid_score, _distance, _score, native_score);
+
+query II
+SELECT id, _distance FROM vectors(false) WHERE _distance = 91;
+----
+
+query II
+SELECT id, _distance FROM vectors(false) WHERE _distance = 0;
+----
+0	0
+
+query II
+SELECT id, _distance FROM vectors(false) WHERE _distance IS NOT DISTINCT FROM 91::FLOAT;
+----
+
+query I
+SELECT id FROM words_found(false) WHERE _score >= 81;
+----
+
+query I
+SELECT count(*) FROM words_found(false) WHERE _score > 0 AND _score < 1;
+----
+2
+
+statement error
+SELECT id FROM vectors(true) WHERE _distance = 91;
+----
+cannot be pushed
+
+statement error
+SELECT id FROM words_found(true) WHERE _score = 81;
+----
+cannot be pushed

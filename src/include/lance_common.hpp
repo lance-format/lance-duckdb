@@ -25,8 +25,6 @@ public:
   LanceInterruptScope &operator=(const LanceInterruptScope &) = delete;
 };
 
-bool IsComputedSearchColumn(const string &name);
-
 void ApplyDuckDBFilters(ClientContext &context, TableFilterSet &filters,
                         DataChunk &chunk, SelectionVector &sel);
 
