@@ -656,7 +656,7 @@ fn rank_hybrid(
     alpha: f32,
     k: usize,
 ) -> Vec<HybridRow> {
-    let alpha = alpha.clamp(0.0, 1.0);
+    let alpha = f64::from(alpha.clamp(0.0, 1.0));
 
     let (dist_min, dist_max) = finite_min_max(vector_rows.iter().map(|(_, v)| *v));
     let (score_min, score_max) = finite_min_max(fts_rows.iter().map(|(_, v)| *v));
@@ -689,14 +689,15 @@ fn rank_hybrid(
     let mut ranked: Vec<HybridRow> = merged
         .into_iter()
         .map(|(rowid, (dist, score))| {
-            let mut hybrid = 0.0_f32;
+            let mut hybrid = 0.0;
             if let Some(d) = dist {
-                hybrid += alpha * distance_similarity(d, dist_min, dist_max);
+                hybrid += alpha * normalize_value(d, dist_max, dist_min);
             }
             if let Some(s) = score {
                 hybrid += (1.0 - alpha) * normalize_value(s, score_min, score_max);
             }
-            (rowid, dist, score, hybrid)
+            // Break ties on the same Float32 score that SQL returns.
+            (rowid, dist, score, hybrid as f32)
         })
         .collect();
 
@@ -776,21 +777,15 @@ fn finite_min_max(values: impl Iterator<Item = f32>) -> (f32, f32) {
     }
 }
 
-fn normalize_value(v: f32, min_v: f32, max_v: f32) -> f32 {
+fn normalize_value(v: f32, zero: f32, one: f32) -> f64 {
     if !v.is_finite() {
         return 0.0;
     }
-    if (max_v - min_v).abs() < f32::EPSILON {
+    if zero == one {
         return 0.5;
     }
-    ((v - min_v) / (max_v - min_v)).clamp(0.0, 1.0)
-}
-
-fn distance_similarity(dist: f32, min_v: f32, max_v: f32) -> f32 {
-    if !dist.is_finite() {
-        return 0.0;
-    }
-    1.0 - normalize_value(dist, min_v, max_v)
+    let zero = f64::from(zero);
+    (f64::from(v) - zero) / (f64::from(one) - zero)
 }
 
 fn cmp_desc_f32(a: f32, b: f32) -> std::cmp::Ordering {
@@ -810,7 +805,28 @@ fn cmp_desc_f32(a: f32, b: f32) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::rank_hybrid;
+    use super::{normalize_value, rank_hybrid};
+
+    #[test]
+    fn hybrid_normalizes_the_full_finite_component_range() {
+        for (zero, one) in [(-f32::MAX, f32::MAX), (f32::MAX, -f32::MAX)] {
+            assert_eq!(normalize_value(zero, zero, one), 0.0);
+            assert_eq!(normalize_value(0.0, zero, one), 0.5);
+            assert_eq!(normalize_value(one, zero, one), 1.0);
+        }
+        assert_eq!(normalize_value(1.0, 1.0, 1.0), 0.5);
+        assert_eq!(normalize_value(f32::NAN, 1.0, 1.0), 0.0);
+        assert_eq!(normalize_value(f32::INFINITY, 1.0, 0.0), 0.0);
+        assert_eq!(normalize_value(-1e-9, 0.0, -1.0) as f32, 1e-9);
+    }
+
+    #[test]
+    fn hybrid_breaks_ties_on_the_returned_score() {
+        let text = vec![(0, -1e-9), (1, 1e-9), (2, 1.0), (3, -1.0)];
+        let ranked = rank_hybrid(Vec::new(), text, 0.0, 2);
+        assert_eq!((ranked[0].0, ranked[0].3), (2, 1.0));
+        assert_eq!((ranked[1].0, ranked[1].3), (0, 0.5));
+    }
 
     #[test]
     fn hybrid_ties_are_ordered_by_row_id() {
