@@ -1,0 +1,58 @@
+# name: test/sql/search_score_prefilter.test
+# description: DISTINCT predicates on search scores obey required prefilter semantics
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/search_score_prefilter' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.docs AS SELECT * FROM (VALUES
+  (0::BIGINT, 'puppy puppy puppy puppy', [0, 0]::FLOAT[2]),
+  (1::BIGINT, 'a puppy with several other words', [1, 0]::FLOAT[2])
+) t(id, text, vec);
+
+statement ok
+CREATE INDEX text_idx ON ns.main.docs (text) USING INVERTED;
+
+# These scores are available only after candidate selection.
+statement error
+SELECT id FROM lance_vector_search('ns.main.docs', 'vec', [0, 0]::FLOAT[2],
+  k = 1, use_index = false, prefilter = true) WHERE _distance IS DISTINCT FROM 0::FLOAT;
+----
+cannot be pushed to Lance as a required prefilter
+
+statement error
+SELECT id FROM lance_fts('ns.main.docs', 'text', 'puppy', k = 1, prefilter = true)
+WHERE _score IS NOT DISTINCT FROM -1::FLOAT;
+----
+cannot be pushed to Lance as a required prefilter
+
+query I
+SELECT count(*) FROM lance_vector_search('ns.main.docs', 'vec', [0, 0]::FLOAT[2],
+  k = 1, use_index = false, prefilter = false) WHERE _distance IS DISTINCT FROM 0::FLOAT;
+----
+0
+
+query I
+SELECT count(*) FROM lance_fts('ns.main.docs', 'text', 'puppy', k = 1, prefilter = false)
+WHERE _score IS NOT DISTINCT FROM -1::FLOAT;
+----
+0
+
+# The same comparisons on a stored column promote the second hit into the top-k.
+query I
+SELECT id FROM lance_vector_search('ns.main.docs', 'vec', [0, 0]::FLOAT[2],
+  k = 1, use_index = false, prefilter = true) WHERE id IS DISTINCT FROM 0::BIGINT;
+----
+1
+
+query I
+SELECT id FROM lance_fts('ns.main.docs', 'text', 'puppy', k = 1, prefilter = true)
+WHERE id IS NOT DISTINCT FROM 1::BIGINT;
+----
+1
+
+statement ok
+DETACH ns;
