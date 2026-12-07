@@ -64,3 +64,18 @@ statement error
 SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v1'));
 ----
 corrupt file
+
+# Within a single batch, damage older than a matching version is irrelevant.
+# Damage newer than the match leaves the answer unknown.
+statement ok
+COPY (SELECT 'damaged' AS x) TO '{TEST_DIR}/deep.lance/_versions/18446744073709551601.manifest' (FORMAT CSV, HEADER false);
+
+query I
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v15'));
+----
+15
+
+statement error
+SELECT count(*) FROM ns.main.deep AT (TIMESTAMP => getvariable('after_v13'));
+----
+corrupt file

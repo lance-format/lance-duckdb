@@ -4,6 +4,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
+use futures::stream::FuturesOrdered;
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
@@ -405,8 +406,8 @@ const TIMESTAMP_SCAN_CHUNK: usize = 16;
 ///
 /// Commit clocks need not be monotonic across concurrent writers, so the result
 /// is the greatest qualifying version, exactly what a full listing would pick,
-/// without reading the older manifests that cannot change it. `versions` must
-/// be ascending.
+/// without waiting for older speculative reads that cannot change it.
+/// `versions` must be ascending.
 async fn newest_version_at_cutoff<E, F, Fut>(
     versions: &[u64],
     cutoff: &TimestampCutoff,
@@ -417,20 +418,20 @@ where
     F: Fn(u64) -> Fut,
     Fut: std::future::Future<Output = Result<chrono::DateTime<chrono::Utc>, E>>,
 {
-    let candidates: Vec<u64> = versions.iter().copied().filter(|v| *v < head).collect();
-    for chunk in candidates.rchunks(TIMESTAMP_SCAN_CHUNK) {
-        let stamps = futures::future::try_join_all(chunk.iter().map(|version| {
-            let read = read_timestamp(*version);
-            async move { read.await.map(|timestamp| (*version, timestamp)) }
-        }))
-        .await?;
-        let hit = stamps
+    let end = versions.partition_point(|&version| version < head);
+    for chunk in versions[..end].rchunks(TIMESTAMP_SCAN_CHUNK) {
+        let mut stamps: FuturesOrdered<_> = chunk
             .iter()
-            .filter(|(_, timestamp)| cutoff.includes(*timestamp))
-            .map(|(version, _)| *version)
-            .max();
-        if hit.is_some() {
-            return Ok(hit);
+            .rev()
+            .map(|&version| {
+                let read = read_timestamp(version);
+                async move { read.await.map(|timestamp| (version, timestamp)) }
+            })
+            .collect();
+        while let Some((version, timestamp)) = stamps.try_next().await? {
+            if cutoff.includes(timestamp) {
+                return Ok(Some(version));
+            }
         }
     }
     Ok(None)
@@ -1693,6 +1694,23 @@ mod tests {
         let reads = reads.into_inner().unwrap();
         assert_eq!(reads.len(), TIMESTAMP_SCAN_CHUNK);
         assert!(reads.iter().all(|version| *version >= 84 && *version < 100));
+    }
+
+    #[test]
+    fn newest_version_scan_only_waits_for_reads_that_can_change_the_answer() {
+        use futures::FutureExt;
+
+        let cutoff = TimestampCutoff::new(2_000_000, 0);
+        let lookup = |pending_version| {
+            newest_version_at_cutoff(&[1, 2, 3], &cutoff, 4, move |version| async move {
+                if version == pending_version {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, std::io::Error>(scan_stamp(version as i64))
+            })
+        };
+        assert_eq!(lookup(1).now_or_never().unwrap().unwrap(), Some(2));
+        assert!(lookup(3).now_or_never().is_none());
     }
 
     #[test]
