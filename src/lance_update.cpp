@@ -176,15 +176,24 @@ public:
     }
     value_chunk.data[set_chunk_indices.size()].Reference(
         chunk.data[rowid_chunk_index]);
-    // Materialize ingest rows exactly once; the same values feed the writer.
-    NormalizeIngestRowsInChunk(context.client, value_chunk);
+    LanceForEachIngestBatch(context.client, value_chunk,
+                            [&](DataChunk &batch, idx_t) {
+                              AddValueBatch(context, gstate, batch);
+                            });
+    gstate.rows_updated += chunk.size();
+    return SinkResultType::NEED_MORE_INPUT;
+  }
+
+  void AddValueBatch(ExecutionContext &context,
+                     LanceUpdateValueGlobalState &gstate,
+                     DataChunk &value_chunk) const {
 
     if (return_chunk) {
       vector<uint64_t> row_ids;
       UnifiedVectorFormat ids;
-      chunk.data[rowid_chunk_index].ToUnifiedFormat(ids);
+      value_chunk.data[set_chunk_indices.size()].ToUnifiedFormat(ids);
       auto data = UnifiedVectorFormat::GetData<int64_t>(ids);
-      for (idx_t i = 0; i < chunk.size(); i++) {
+      for (idx_t i = 0; i < value_chunk.size(); i++) {
         auto index = ids.sel->get_index(i);
         if (!ids.validity.RowIsValid(index) || data[index] < 0) {
           throw InternalException("Lance UPDATE received an invalid row id");
@@ -232,8 +241,6 @@ public:
       throw IOException("Failed to add Lance UPDATE value batch" +
                         LanceFormatErrorSuffix());
     }
-    gstate.rows_updated += chunk.size();
-    return SinkResultType::NEED_MORE_INPUT;
   }
 
   SinkCombineResultType Combine(ExecutionContext &,

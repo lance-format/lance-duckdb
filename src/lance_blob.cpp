@@ -1,10 +1,13 @@
 #include "lance_blob.hpp"
 
 #include "lance_common.hpp"
+#include "lance_arrow_compat.hpp"
+#include "duckdb/common/arrow/arrow_converter.hpp"
 #include "lance_ffi.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -145,88 +148,83 @@ static Value MakeUriInput(LanceBlobKind kind, const string &uri, bool has_range,
       .DefaultCastAs(LanceBlobInputType());
 }
 
-Value LanceMakeBytesBlobInputValue(const string &bytes) {
-  // This value comes from an already-materialized binary buffer. Constructing
-  // a VARCHAR first would reinterpret backslash escapes and reject non-UTF8
-  // bytes during the cast to BLOB.
-  return MakeBytesInput(Value::BLOB_RAW(bytes));
-}
-
-idx_t NormalizeIngestRowsInChunk(ClientContext &context, DataChunk &chunk) {
-  vector<idx_t> blob_columns;
-  for (idx_t column_idx = 0; column_idx < chunk.ColumnCount(); column_idx++) {
-    if (LanceIsBlobInput(chunk.data[column_idx].GetType())) {
-      blob_columns.push_back(column_idx);
-    }
-  }
-  if (blob_columns.empty()) {
-    return 0;
-  }
-
+void LanceForEachIngestBatch(
+    ClientContext &context, DataChunk &chunk,
+    const std::function<void(DataChunk &, idx_t)> &consume) {
   LanceBatchSourceOptions source_options;
-  LanceCollectIngestSourceOptions(context, chunk, source_options);
+  vector<idx_t> columns;
+  LanceCollectIngestSourceOptions(context, chunk, source_options, &columns);
   if (source_options.uris.empty()) {
-    return 0;
+    consume(chunk, 0);
+    return;
   }
-  LanceBlobSourceOptionArrays option_arrays;
-  BuildLanceBlobSourceOptionArrays(source_options, option_arrays);
 
-  auto remaining_budget = LanceBlobIngestBatchBudget(context);
-  idx_t materialized = 0;
-  for (auto column_idx : blob_columns) {
-    vector<pair<idx_t, string>> replacements;
-    for (idx_t row = 0; row < chunk.size(); row++) {
-      LanceBlobInput input;
-      string error;
-      if (!LanceNormalizeBlobInput(chunk.GetValue(column_idx, row), input,
-                                   error)) {
-        continue;
-      }
-      if (input.kind != LanceBlobKind::INGEST) {
-        continue;
-      }
-      uint64_t position = input.position;
-      uint64_t size = input.size;
-      const uint8_t *position_ptr =
-          input.has_range ? reinterpret_cast<const uint8_t *>(&position)
-                          : nullptr;
-      const uint8_t *size_ptr =
-          input.has_range ? reinterpret_cast<const uint8_t *>(&size) : nullptr;
-      const uint8_t *bytes = nullptr;
-      size_t len = 0;
-      auto rc = lance_blob_read_source(
-          input.uri.c_str(), position_ptr, size_ptr, option_arrays.Uris(),
-          option_arrays.KeyOffsets(), option_arrays.ValueOffsets(),
-          option_arrays.Counts(), option_arrays.counts.size(),
-          static_cast<uint64_t>(remaining_budget),
-          LanceGetSessionHandle(context), &bytes, &len);
-      if (rc != 0) {
-        throw IOException("Failed to materialize Lance Blob ingest value" +
-                          LanceFormatErrorSuffix());
-      }
-      string data(reinterpret_cast<const char *>(bytes), len);
-      lance_free_blob_bytes(bytes, len);
-      if (len > remaining_budget) {
-        throw IOException(
-            "Lance Blob ingest value exceeded the per-batch materialization "
-            "budget");
-      }
-      remaining_budget -= len;
-      replacements.emplace_back(row, std::move(data));
-    }
-    if (replacements.empty()) {
-      continue;
-    }
-    // Materialize dictionary/selection-backed inputs before replacing the
-    // union member. VectorStructBuffer::SetValue requires a flat vector.
-    chunk.data[column_idx].Flatten();
-    for (auto &replacement : replacements) {
-      chunk.data[column_idx].SetValue(
-          replacement.first, LanceMakeBytesBlobInputValue(replacement.second));
-      materialized++;
-    }
+  vector<LogicalType> types;
+  vector<string> names;
+  for (auto col : columns) {
+    types.push_back(chunk.data[col].GetType());
+    names.push_back(to_string(col));
   }
-  return materialized;
+  DataChunk inputs;
+  inputs.InitializeEmpty(types);
+  inputs.ReferenceColumns(chunk, columns);
+  auto props = context.GetClientProperties();
+  ArrowSchemaWrapper schema;
+  ArrowConverter::ToArrowSchema(&schema.arrow_schema, types, names, props);
+  ArrowArrayWrapper array;
+  unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>> extensions;
+  ArrowConverter::ToArrowArray(inputs, &array.arrow_array, props, extensions);
+  LanceBlobSourceOptionArrays options;
+  BuildLanceBlobSourceOptionArrays(source_options, options);
+  ArrowArrayStreamWrapper stream;
+  if (lance_blob_ingest_batches(
+          &schema.arrow_schema, &array.arrow_array, options.Uris(),
+          options.KeyOffsets(), options.ValueOffsets(), options.Counts(),
+          options.counts.size(), LanceBlobIngestBatchBudget(context),
+          LanceGetSessionHandle(context), &stream.arrow_array_stream) != 0) {
+    throw IOException("Failed to materialize Lance Blob ingest value" +
+                      LanceFormatErrorSuffix());
+  }
+
+  ArrowSchemaWrapper output_schema;
+  stream.GetSchema(output_schema);
+  const vector<LogicalType> binary_types(columns.size(), LogicalType::BLOB);
+  idx_t start = 0;
+  while (start < chunk.size()) {
+    ArrowArrayWrapper next;
+    if (stream.arrow_array_stream.get_next(&stream.arrow_array_stream,
+                                           &next.arrow_array)) {
+      throw IOException("Failed to materialize Lance Blob ingest value: %s",
+                        stream.GetError());
+    }
+    if (!next.arrow_array.release || next.arrow_array.length <= 0 ||
+        NumericCast<idx_t>(next.arrow_array.length) > chunk.size() - start) {
+      throw InternalException(
+          "Lance ingest stream returned an invalid row count");
+    }
+    DataChunk bytes;
+    LanceImportArrowChunk(context, next, output_schema.arrow_schema, bytes,
+                          binary_types);
+    DataChunk batch;
+    batch.InitializeEmpty(chunk.GetTypes());
+    batch.Slice(chunk, start, start + bytes.size());
+    for (idx_t i = 0; i < columns.size(); i++) {
+      if (!VectorOperations::HasNotNull(bytes.data[i])) {
+        continue;
+      }
+      auto col = columns[i];
+      Vector normalized(types[i], bytes.size());
+      FlatVector::SetSize(normalized, count_t(bytes.size()));
+      for (idx_t row = 0; row < bytes.size(); row++) {
+        auto value = bytes.GetValue(i, row);
+        normalized.SetValue(row, value.IsNull() ? batch.GetValue(col, row)
+                                                : MakeBytesInput(value));
+      }
+      batch.data[col].Reference(normalized);
+    }
+    consume(batch, start);
+    start += bytes.size();
+  }
 }
 
 static void ValidateBlobRange(const Value &offset_value,
@@ -388,9 +386,10 @@ idx_t LanceBlobIngestBatchBudget(ClientContext &context) {
   return std::max<idx_t>(max_memory / 8, 1);
 }
 
-static void CollectBlobSourceOptions(ClientContext &context, DataChunk &chunk,
-                                     LanceBatchSourceOptions &out,
-                                     bool include_references) {
+static void
+CollectBlobSourceOptions(ClientContext &context, DataChunk &chunk,
+                         LanceBatchSourceOptions &out, bool include_references,
+                         optional_ptr<vector<idx_t>> ingest_columns = nullptr) {
   out = LanceBatchSourceOptions();
   unordered_set<string> seen;
   for (idx_t col = 0; col < chunk.ColumnCount(); col++) {
@@ -405,6 +404,10 @@ static void CollectBlobSourceOptions(ClientContext &context, DataChunk &chunk,
           (input.kind != LanceBlobKind::INGEST &&
            !(include_references && input.kind == LanceBlobKind::REFERENCE))) {
         continue;
+      }
+      if (ingest_columns &&
+          (ingest_columns->empty() || ingest_columns->back() != col)) {
+        ingest_columns->push_back(col);
       }
       if (!seen.insert(input.uri).second) {
         continue;
@@ -434,9 +437,10 @@ static void CollectBlobSourceOptions(ClientContext &context, DataChunk &chunk,
   }
 }
 
-void LanceCollectIngestSourceOptions(ClientContext &context, DataChunk &chunk,
-                                     LanceBatchSourceOptions &out) {
-  CollectBlobSourceOptions(context, chunk, out, false);
+void LanceCollectIngestSourceOptions(
+    ClientContext &context, DataChunk &chunk, LanceBatchSourceOptions &out,
+    optional_ptr<vector<idx_t>> ingest_columns) {
+  CollectBlobSourceOptions(context, chunk, out, false, ingest_columns);
 }
 
 void LanceCollectMaterializedBlobSourceOptions(ClientContext &context,

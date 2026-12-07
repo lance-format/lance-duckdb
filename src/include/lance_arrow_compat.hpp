@@ -10,6 +10,10 @@
 
 namespace duckdb {
 
+void LanceImportArrowChunk(ClientContext &context, ArrowArrayWrapper &array,
+                           ArrowSchema &schema, DataChunk &out,
+                           const vector<LogicalType> &types);
+
 // Compatibility shim between the Arrow types Lance emits and the subset
 // DuckDB's bundled Arrow consumer supports.
 //

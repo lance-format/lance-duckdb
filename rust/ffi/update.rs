@@ -513,6 +513,7 @@ pub(super) fn convert_blob_batch(
             source_options,
             &mut remaining_budget,
             conversion.output_field.as_ref(),
+            None,
         )?;
     }
     RecordBatch::try_new(output_schema, columns).map_err(|err| err.to_string())

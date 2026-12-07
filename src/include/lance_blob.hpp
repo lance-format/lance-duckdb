@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include <functional>
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -65,8 +66,9 @@ struct LanceBatchSourceOptions {
 // Scan `chunk` for LANCE_BLOB_INPUT ingest values and resolve each distinct
 // source URI against the connection's DuckDB secrets. Non-ingest rows are
 // skipped; malformed values are left for the write boundary to reject.
-void LanceCollectIngestSourceOptions(ClientContext &context, DataChunk &chunk,
-                                     LanceBatchSourceOptions &out);
+void LanceCollectIngestSourceOptions(
+    ClientContext &context, DataChunk &chunk, LanceBatchSourceOptions &out,
+    optional_ptr<vector<idx_t>> ingest_columns = nullptr);
 
 // Materializing Blob inputs also reads reference sources. Apply the same
 // admission and secret lookup to both variants before returning their bytes.
@@ -116,13 +118,11 @@ int32_t LanceWriteBlobBatch(void *writer, ArrowArray *array,
 // BLOB apart from e.g. BIT with lossless conversion disabled.
 vector<uint8_t> LanceBlobFlagsForTypes(const vector<LogicalType> &types);
 
-// Build a `bytes` member LANCE_BLOB_INPUT value from already-materialized data.
-Value LanceMakeBytesBlobInputValue(const string &bytes);
-
-// Materialize every ingest row of the chunk in place, so the same batch can be
-// shared by the writer and RETURNING without reading the source twice.
-// Reference rows are left untouched. Returns the number of replaced rows.
-idx_t NormalizeIngestRowsInChunk(ClientContext &context, DataChunk &chunk);
+// Consume consecutive, byte-bounded slices. Each ingest is materialized once
+// for both the writer and RETURNING. The offset indexes the original rows.
+void LanceForEachIngestBatch(
+    ClientContext &context, DataChunk &chunk,
+    const std::function<void(DataChunk &, idx_t)> &consume);
 
 void RegisterLanceBlobInput(ExtensionLoader &loader);
 void RegisterLanceBlobPlannerExtension(DBConfig &config);

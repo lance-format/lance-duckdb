@@ -23,6 +23,22 @@
 
 namespace duckdb {
 
+void LanceImportArrowChunk(ClientContext &context, ArrowArrayWrapper &array,
+                           ArrowSchema &schema, DataChunk &out,
+                           const vector<LogicalType> &types) {
+  ArrowTableSchema arrow_table;
+  ArrowTableFunction::PopulateArrowTableSchema(context, arrow_table, schema);
+  auto owned = make_uniq<ArrowArrayWrapper>();
+  owned->arrow_array = array.arrow_array;
+  array.arrow_array.release = nullptr;
+  ArrowScanLocalState scan_state(std::move(owned), context);
+  out.Initialize(context, types);
+  out.SetChildCardinality(
+      NumericCast<idx_t>(scan_state.chunk->arrow_array.length));
+  ArrowTableFunction::ArrowToDuckDB(scan_state, arrow_table.GetColumns(), out,
+                                    true, DConstants::INVALID_INDEX);
+}
+
 bool LanceArrowFieldContainsBlob(const ArrowSchema &field) {
   if (field.metadata) {
     ArrowSchemaMetadata metadata(field.metadata);

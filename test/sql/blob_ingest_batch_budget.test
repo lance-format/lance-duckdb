@@ -1,0 +1,169 @@
+# name: test/sql/blob_ingest_batch_budget.test
+# description: Blob ingest packs complete rows within the shared byte budget
+# group: [sql]
+
+require lance
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '64MiB';
+
+statement ok
+COPY (SELECT repeat('a', 5242880)::BLOB) TO '{TEST_DIR}/ingest_a.bin' (FORMAT BLOB);
+
+statement ok
+COPY (SELECT repeat('b', 5242880)::BLOB) TO '{TEST_DIR}/ingest_b.bin' (FORMAT BLOB);
+
+statement ok
+CREATE MACRO ingest_uri(i) AS 'file://{TEMP_DIR_ABSOLUTE}/ingest_' || IF(i % 2 = 0, 'a', 'b') || '.bin';
+
+statement ok
+COPY (SELECT 0::BIGINT AS id, NULL::BLOB AS payload, NULL::BLOB AS extra WHERE false)
+TO '{TEST_DIR}/byte_batches.lance' (FORMAT lance);
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+INSERT INTO ns.main.byte_batches
+SELECT i, lance_blob_ingest(ingest_uri(i)), NULL FROM range(2) r(i);
+
+query IT rowsort
+INSERT INTO ns.main.byte_batches
+SELECT i, lance_blob_ingest(ingest_uri(i)), NULL FROM range(2,4) r(i)
+RETURNING id, md5(payload);
+----
+2	79b281060d337b9b2b84ccf390adcf74
+3	74843a3ab193a389bced899402d99d5f
+
+query IT rowsort
+SELECT id, md5(payload) FROM ns.main.byte_batches;
+----
+0	79b281060d337b9b2b84ccf390adcf74
+1	74843a3ab193a389bced899402d99d5f
+2	79b281060d337b9b2b84ccf390adcf74
+3	74843a3ab193a389bced899402d99d5f
+
+query I
+SELECT max(version) FROM lance_versions('ns.main.byte_batches');
+----
+3
+
+# The second read fails after the first slice has been staged.
+statement error
+INSERT INTO ns.main.byte_batches
+SELECT i, lance_blob_ingest(ingest_uri(i), i * 5242880, 5242880), NULL
+FROM range(2) r(i) RETURNING id;
+----
+ingest source
+
+statement error
+INSERT INTO ns.main.byte_batches
+SELECT i, lance_blob_ingest(ingest_uri(i), i * 5242880, 5242880), NULL
+FROM range(2) r(i);
+----
+ingest source
+
+# An oversized range fails admission before a payload read.
+statement error
+INSERT INTO ns.main.byte_batches VALUES (9, lance_blob_ingest(ingest_uri(0), 0, 8388609), NULL);
+----
+ingest memory budget
+
+# Each object fits alone. Together the two ingest columns exceed the row budget.
+statement error
+INSERT INTO ns.main.byte_batches
+VALUES (9, lance_blob_ingest(ingest_uri(0)), lance_blob_ingest(ingest_uri(1)));
+----
+ingest memory budget
+
+query II
+SELECT (SELECT count(*) FROM ns.main.byte_batches),
+       (SELECT max(version) FROM lance_versions('ns.main.byte_batches'));
+----
+4	3
+
+query IT rowsort
+UPDATE ns.main.byte_batches SET payload = lance_blob_ingest(ingest_uri(id+1))
+WHERE id IN (0,2) RETURNING id, md5(payload);
+----
+0	74843a3ab193a389bced899402d99d5f
+2	74843a3ab193a389bced899402d99d5f
+
+query IT rowsort
+MERGE INTO ns.main.byte_batches t USING (VALUES (0),(1),(4),(5)) s(id) ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET payload = lance_blob_ingest(ingest_uri(s.id))
+WHEN NOT MATCHED THEN INSERT (id, payload) VALUES (s.id, lance_blob_ingest(ingest_uri(s.id)))
+RETURNING id, md5(payload);
+----
+0	79b281060d337b9b2b84ccf390adcf74
+1	74843a3ab193a389bced899402d99d5f
+4	79b281060d337b9b2b84ccf390adcf74
+5	74843a3ab193a389bced899402d99d5f
+
+query TT
+SELECT list(id ORDER BY id) FILTER (WHERE md5(payload) = '79b281060d337b9b2b84ccf390adcf74'),
+       list(id ORDER BY id) FILTER (WHERE md5(payload) = '74843a3ab193a389bced899402d99d5f')
+FROM ns.main.byte_batches;
+----
+[0, 4]	[1, 2, 3, 5]
+
+# Empty whole objects remain distinct from NULL. The reference is stored
+# without opening it solely to return the other assigned column.
+statement ok
+COPY (SELECT ''::BLOB) TO '{TEST_DIR}/empty_ingest.bin' (FORMAT BLOB);
+
+query II
+INSERT INTO ns.main.byte_batches VALUES (6,
+  lance_blob_ingest('file://{TEMP_DIR_ABSOLUTE}/empty_ingest.bin'),
+  lance_blob_ref('file://{TEMP_DIR_ABSOLUTE}/unread-reference.bin'))
+RETURNING id, octet_length(payload);
+----
+6	0
+
+# URI and inline members follow DuckDB's selected Arrow offsets and view types.
+statement ok
+SET arrow_large_buffer_size = true;
+
+query II
+INSERT INTO ns.main.byte_batches VALUES (7, lance_blob_ingest(ingest_uri(0), 0, 3), NULL)
+RETURNING id, octet_length(payload);
+----
+7	3
+
+statement ok
+SET arrow_output_version = '1.4';
+
+statement ok
+SET produce_arrow_string_view = true;
+
+query IT rowsort
+INSERT INTO ns.main.byte_batches
+SELECT i, CASE WHEN i=8 THEN lance_blob_ingest(ingest_uri(0), 0, 3) ELSE 'xyz'::BLOB END, NULL
+FROM range(8,10) r(i) RETURNING id, hex(payload);
+----
+8	616161
+9	78797A
+
+statement ok
+RESET arrow_large_buffer_size;
+
+statement ok
+RESET arrow_output_version;
+
+statement ok
+RESET produce_arrow_string_view;
+
+# Inference sees the original input batch even when its first four ingest
+# windows contain no vector. All five slices are published in a single write.
+statement ok
+COPY (SELECT i, CASE WHEN i = 4 THEN [1.0::FLOAT, 2.0::FLOAT] END AS embedding,
+             lance_blob_ingest(ingest_uri(i)) AS payload FROM range(5) r(i))
+TO '{TEST_DIR}/byte_vectors.lance' (FORMAT lance);
+
+query IT
+SELECT count(*), max(typeof(embedding)) FROM '{TEST_DIR}/byte_vectors.lance';
+----
+5	FLOAT[2]

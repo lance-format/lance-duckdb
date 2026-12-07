@@ -291,7 +291,7 @@ pub(crate) fn plan_blob_conversions(
                     });
                 }
             }
-            DataType::Binary | DataType::LargeBinary => {
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                 if has_non_blob_storage_extension(field) {
                     continue;
                 }
@@ -398,11 +398,23 @@ fn cast_u64_array<'a>(
         .ok_or_else(|| format!("blob input column '{column_name}' has invalid {field_name} array"))
 }
 
-fn cast_uri_array<'a>(array: &'a ArrayRef, column_name: &str) -> Result<&'a StringArray, String> {
-    array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| format!("blob input column '{column_name}' has invalid uri array"))
+fn uri_string_at<'a>(
+    array: &'a ArrayRef,
+    row: usize,
+    column_name: &str,
+) -> Result<&'a str, String> {
+    let values = array.as_any();
+    if let Some(values) = values.downcast_ref::<StringArray>() {
+        Ok(values.value(row))
+    } else if let Some(values) = values.downcast_ref::<arrow_array::LargeStringArray>() {
+        Ok(values.value(row))
+    } else if let Some(values) = values.downcast_ref::<arrow_array::StringViewArray>() {
+        Ok(values.value(row))
+    } else {
+        Err(format!(
+            "blob input column '{column_name}' has invalid uri array"
+        ))
+    }
 }
 
 pub(crate) fn read_union_row_value(
@@ -423,40 +435,7 @@ pub(crate) fn read_union_row_value(
     let child = union.child(type_id);
     let value = child.slice(value_offset, 1);
     match member_name {
-        "bytes" => {
-            if value.is_null(0) {
-                // DuckDB represents a SQL NULL cast to the write input as a
-                // bytes variant holding NULL. Normalize it to the NULL blob.
-                return Ok(RowValue {
-                    mode: BlobInputMode::Bytes,
-                    data: None,
-                    uri: None,
-                    position: None,
-                    size: None,
-                });
-            }
-            if let Some(binary) = value.as_any().downcast_ref::<BinaryArray>() {
-                Ok(RowValue {
-                    mode: BlobInputMode::Bytes,
-                    data: Some(binary.value(0).to_vec()),
-                    uri: None,
-                    position: None,
-                    size: None,
-                })
-            } else if let Some(large_binary) = value.as_any().downcast_ref::<LargeBinaryArray>() {
-                Ok(RowValue {
-                    mode: BlobInputMode::Bytes,
-                    data: Some(large_binary.value(0).to_vec()),
-                    uri: None,
-                    position: None,
-                    size: None,
-                })
-            } else {
-                Err(format!(
-                    "blob input column '{column_name}' row {row} has an invalid bytes member"
-                ))
-            }
-        }
+        "bytes" => read_binary_row_value(value.as_ref(), 0, column_name),
         "reference" | "ingest" => {
             let mode = if member_name == "ingest" {
                 BlobInputMode::Ingest
@@ -479,13 +458,12 @@ pub(crate) fn read_union_row_value(
                     "blob input column '{column_name}' row {row} has a URI descriptor without a uri field"
                 ));
             };
-            let uri_array = cast_uri_array(uri, column_name)?;
-            if uri_array.is_null(0) {
+            if uri.is_null(0) {
                 return Err(format!(
                     "blob input column '{column_name}' row {row} has a NULL URI"
                 ));
             }
-            let uri = uri_array.value(0).to_string();
+            let uri = uri_string_at(uri, 0, column_name)?.to_string();
             validate_absolute_uri(&uri, column_name, row)?;
             let position = struct_value
                 .column_by_name("position")
@@ -571,55 +549,53 @@ fn read_binary_row_value(
     row: usize,
     column_name: &str,
 ) -> Result<RowValue, String> {
-    if let Some(binary) = array.as_any().downcast_ref::<BinaryArray>() {
-        if binary.is_null(row) {
-            return Ok(RowValue {
-                mode: BlobInputMode::Bytes,
-                data: None,
-                uri: None,
-                position: None,
-                size: None,
-            });
-        }
-        return Ok(RowValue {
-            mode: BlobInputMode::Bytes,
-            data: Some(binary.value(row).to_vec()),
-            uri: None,
-            position: None,
-            size: None,
-        });
-    }
-    if let Some(large_binary) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-        if large_binary.is_null(row) {
-            return Ok(RowValue {
-                mode: BlobInputMode::Bytes,
-                data: None,
-                uri: None,
-                position: None,
-                size: None,
-            });
-        }
-        return Ok(RowValue {
-            mode: BlobInputMode::Bytes,
-            data: Some(large_binary.value(row).to_vec()),
-            uri: None,
-            position: None,
-            size: None,
-        });
-    }
-    Err(format!(
-        "blob input column '{column_name}' row {row} is not a binary array"
-    ))
+    let values = array.as_any();
+    let bytes = if let Some(values) = values.downcast_ref::<BinaryArray>() {
+        values.value(row)
+    } else if let Some(values) = values.downcast_ref::<LargeBinaryArray>() {
+        values.value(row)
+    } else if let Some(values) = values.downcast_ref::<arrow_array::BinaryViewArray>() {
+        values.value(row)
+    } else {
+        return Err(format!(
+            "blob input column '{column_name}' row {row} is not a binary array"
+        ));
+    };
+    Ok(RowValue {
+        mode: BlobInputMode::Bytes,
+        data: (!array.is_null(row)).then(|| bytes.to_vec()),
+        uri: None,
+        position: None,
+        size: None,
+    })
 }
 
-pub(crate) async fn read_ingest_bytes(
+struct IngestSource {
+    uri: String,
+    store: Arc<ObjectStore>,
+    path: ObjectStorePath,
+    range: Range<usize>,
+}
+
+impl IngestSource {
+    async fn read(&self) -> Result<impl AsRef<[u8]>, String> {
+        let bytes = self
+            .store
+            .read_one_range(&self.path, self.range.clone())
+            .await
+            .map_err(|err| format!("failed to read ingest source '{}': {err}", self.uri))?;
+        validate_ingest_read_len(bytes.len(), self.range.len(), &self.uri)?;
+        Ok(bytes)
+    }
+}
+
+async fn prepare_ingest_source(
     uri: &str,
     position: Option<u64>,
     size: Option<u64>,
-    remaining_budget: usize,
     registry: &Arc<ObjectStoreRegistry>,
     source_options: &SourceOptionsMap,
-) -> Result<Vec<u8>, String> {
+) -> Result<IngestSource, String> {
     let store_params = source_options
         .get(uri)
         .map(|options| ObjectStoreParams {
@@ -660,18 +636,109 @@ pub(crate) async fn read_ingest_bytes(
             ))
         }
     };
-    let range_len = range.end - range.start;
+    Ok(IngestSource {
+        uri: uri.to_owned(),
+        store,
+        path,
+        range,
+    })
+}
+
+pub(crate) async fn read_ingest_bytes(
+    uri: &str,
+    position: Option<u64>,
+    size: Option<u64>,
+    remaining_budget: usize,
+    registry: &Arc<ObjectStoreRegistry>,
+    source_options: &SourceOptionsMap,
+) -> Result<Vec<u8>, String> {
+    let source = prepare_ingest_source(uri, position, size, registry, source_options).await?;
+    let range_len = source.range.len();
     if range_len > remaining_budget {
         return Err(format!(
             "ingest source '{uri}' requires {range_len} bytes, exceeding the remaining ingest memory budget of {remaining_budget} bytes for this batch; use lance_blob_ref to store an external reference instead"
         ));
     }
-    let bytes = store
-        .read_one_range(&path, range)
-        .await
-        .map_err(|err| format!("failed to read ingest source '{uri}': {err}"))?;
-    validate_ingest_read_len(bytes.len(), range_len, uri)?;
-    Ok(bytes.to_vec())
+    Ok(source.read().await?.as_ref().to_vec())
+}
+
+/// A contiguous range of complete rows. Preparation holds only metadata.
+pub(super) struct IngestWindow {
+    pub rows: Range<usize>,
+    sources: HashMap<(usize, usize), IngestSource>,
+}
+
+impl IngestWindow {
+    fn new(start: usize) -> Self {
+        Self {
+            rows: start..start,
+            sources: HashMap::new(),
+        }
+    }
+}
+
+pub(super) fn ingest_windows(
+    batch: &arrow_array::RecordBatch,
+    columns: impl Iterator<Item = usize>,
+    context: &BlobWriteContext,
+    options: &SourceOptionsMap,
+) -> Result<Vec<IngestWindow>, String> {
+    let unions = columns
+        .filter_map(|col| {
+            let union = batch.column(col).as_any().downcast_ref::<UnionArray>()?;
+            let (tag, _) = union
+                .fields()
+                .iter()
+                .find(|(_, field)| field.name() == "ingest")?;
+            union.type_ids().contains(&tag).then_some((col, union, tag))
+        })
+        .collect::<Vec<_>>();
+    let mut window = IngestWindow::new(0);
+    if unions.is_empty() {
+        window.rows.end = batch.num_rows();
+        return Ok(vec![window]);
+    }
+    runtime::block_on(async {
+        let schema = batch.schema();
+        let budget = context.ingest_batch_budget;
+        let mut used = 0;
+        let mut windows = Vec::new();
+        let mut row_sources = Vec::with_capacity(unions.len());
+        for row in 0..batch.num_rows() {
+            let mut row_bytes = 0;
+            for &(col, union, tag) in &unions {
+                if union.type_id(row) != tag {
+                    continue;
+                }
+                let value = read_union_row_value(union, row, schema.field(col).name())?;
+                let uri = value.uri.as_deref().ok_or("ingest source has no URI")?;
+                let source = prepare_ingest_source(
+                    uri, value.position, value.size, &context.registry, options,
+                )
+                .await?;
+                let required = source.range.len();
+                let remaining = budget - row_bytes;
+                if required > remaining {
+                    return Err(format!(
+                        "ingest source '{uri}' requires {required} bytes, exceeding the remaining \
+                         ingest memory budget of {remaining} bytes for row {row}; use lance_blob_ref or raise memory_limit"
+                    ));
+                }
+                row_bytes += required;
+                row_sources.push(((col, row), source));
+            }
+            if row_bytes > budget - used {
+                windows.push(window);
+                window = IngestWindow::new(row);
+                used = 0;
+            }
+            window.sources.extend(row_sources.drain(..));
+            window.rows.end = row + 1;
+            used += row_bytes;
+        }
+        windows.push(window);
+        Ok(windows)
+    }).map_err(|err| err.to_string())?
 }
 
 /// Remote object stores clamp a requested range whose end exceeds the object
@@ -797,139 +864,90 @@ pub(crate) fn blob_v2_array_from_bytes(
     finish_blob_v2_struct(column_name, data, uri, position, size, nulls)
 }
 
-/// Read one blob source (or range) and hand the bytes to the caller.
-///
-/// Used by the C++ write boundary to normalize ingest rows exactly once before
-/// the same batch is shared by the writer and RETURNING.
+/// Each output column contains bytes only where an input ingest must be
+/// replaced. Other union members stay in the original DuckDB vector.
 #[no_mangle]
-pub unsafe extern "C" fn lance_blob_read_source(
-    uri: *const c_char,
-    position: *const u8,
-    size: *const u8,
+pub unsafe extern "C" fn lance_blob_ingest_batches(
+    schema: *mut c_void,
+    array: *mut c_void,
     source_uris: *const *const c_char,
     source_uri_keys: *const *const *const c_char,
     source_uri_values: *const *const *const c_char,
     source_uri_counts: *const usize,
     source_uri_count: usize,
-    ingest_batch_budget: u64,
+    budget: usize,
     session: *mut c_void,
-    out_bytes: *mut *const u8,
-    out_len: *mut usize,
+    out: *mut arrow::ffi_stream::FFI_ArrowArrayStream,
 ) -> i32 {
-    match blob_read_source_inner(
-        uri,
-        position,
-        size,
-        source_uris,
-        source_uri_keys,
-        source_uri_values,
-        source_uri_counts,
-        source_uri_count,
-        ingest_batch_budget,
-        session,
-        out_bytes,
-        out_len,
-    ) {
+    let result = (|| -> FfiResult<()> {
+        if out.is_null() {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "ingest stream output is null",
+            ));
+        }
+        let batch = super::update::import_struct_batch(array, schema, None)?;
+        let options = super::write::parse_batch_source_options(
+            source_uris,
+            source_uri_keys,
+            source_uri_values,
+            source_uri_counts,
+            source_uri_count,
+        )?;
+        let session = unsafe { optional_session_handle(session)? };
+        let context = BlobWriteContext {
+            registry: session.map(|s| s.store_registry()).unwrap_or_default(),
+            ingest_batch_budget: budget,
+        };
+        let windows = ingest_windows(&batch, 0..batch.num_columns(), &context, &options)
+            .map_err(|e| FfiError::new(ErrorCode::InvalidArgument, e))?;
+        let schema = Arc::new(Schema::new(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| Field::new(f.name(), DataType::LargeBinary, true))
+                .collect::<Vec<_>>(),
+        ));
+        let output_schema = schema.clone();
+        let batches = windows.into_iter().map(move |window| {
+            let columns = runtime::block_on(async {
+                let mut columns = Vec::new();
+                for col in 0..output_schema.fields().len() {
+                    let mut bytes = LargeBinaryBuilder::new();
+                    for row in window.rows.clone() {
+                        if let Some(source) = window.sources.get(&(col, row)) {
+                            bytes.append_value(source.read().await?);
+                        } else {
+                            bytes.append_null();
+                        }
+                    }
+                    columns.push(Arc::new(bytes.finish()) as ArrayRef);
+                }
+                Ok::<_, String>(columns)
+            })?
+            .map_err(arrow_schema::ArrowError::ComputeError)?;
+            arrow_array::RecordBatch::try_new(output_schema.clone(), columns)
+        });
+        let reader = arrow_array::RecordBatchIterator::new(batches, schema);
+        unsafe {
+            ptr::write(
+                out,
+                arrow::ffi_stream::FFI_ArrowArrayStream::new(Box::new(reader)),
+            )
+        };
+        Ok(())
+    })();
+    match result {
         Ok(()) => {
             clear_last_error();
             0
         }
-        Err(err) => {
-            set_last_error(err.code, err.message);
+        Err(e) => {
+            set_last_error(e.code, e.message);
             -1
         }
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lance_free_blob_bytes(ptr: *const u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    unsafe {
-        drop(Vec::from_raw_parts(ptr as *mut u8, len, len));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blob_read_source_inner(
-    uri: *const c_char,
-    position: *const u8,
-    size: *const u8,
-    source_uris: *const *const c_char,
-    source_uri_keys: *const *const *const c_char,
-    source_uri_values: *const *const *const c_char,
-    source_uri_counts: *const usize,
-    source_uri_count: usize,
-    ingest_batch_budget: u64,
-    session: *mut c_void,
-    out_bytes: *mut *const u8,
-    out_len: *mut usize,
-) -> FfiResult<()> {
-    if uri.is_null() || out_bytes.is_null() || out_len.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "uri/out_bytes/out_len is null",
-        ));
-    }
-    let uri = unsafe { cstr_to_str(uri, "uri")? }.to_string();
-    let position = if position.is_null() {
-        None
-    } else {
-        Some(unsafe { ptr::read_unaligned(position as *const u64) })
-    };
-    let size = if size.is_null() {
-        None
-    } else {
-        Some(unsafe { ptr::read_unaligned(size as *const u64) })
-    };
-    if position.is_some() != size.is_some() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "position/size must be supplied together",
-        ));
-    }
-    let source_options = super::write::parse_batch_source_options(
-        source_uris,
-        source_uri_keys,
-        source_uri_values,
-        source_uri_counts,
-        source_uri_count,
-    )?;
-    let session = unsafe { optional_session_handle(session)? };
-    let budget = if ingest_batch_budget == 0 {
-        DEFAULT_INGEST_BATCH_BUDGET
-    } else {
-        usize::try_from(ingest_batch_budget).map_err(|err| {
-            FfiError::new(
-                ErrorCode::InvalidArgument,
-                format!("invalid ingest memory budget: {err}"),
-            )
-        })?
-    };
-    let registry = session
-        .as_ref()
-        .map(|session| session.store_registry())
-        .unwrap_or_default();
-    let bytes = runtime::block_on(read_ingest_bytes(
-        &uri,
-        position,
-        size,
-        budget,
-        &registry,
-        &source_options,
-    ))
-    .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))?
-    .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err))?;
-    let mut boxed = bytes.into_boxed_slice();
-    let len = boxed.len();
-    let data = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    unsafe {
-        *out_bytes = data;
-        *out_len = len;
-    }
-    Ok(())
 }
 
 /// Materialize every row of one blob input column as raw bytes.
@@ -1069,6 +1087,7 @@ pub(crate) fn convert_blob_column(
     source_options: &SourceOptionsMap,
     remaining_budget: &mut usize,
     binary_target_field: Option<&Field>,
+    prepared: Option<(&IngestWindow, usize)>,
 ) -> Result<ArrayRef, String> {
     let mut rows = Vec::with_capacity(array.len());
     let mut ingest_uris = Vec::new();
@@ -1135,15 +1154,23 @@ pub(crate) fn convert_blob_column(
                     let uri = rows[row].uri.clone().expect("ingest row has uri");
                     let position = rows[row].position;
                     let size = rows[row].size;
-                    let bytes = read_ingest_bytes(
-                        &uri,
-                        position,
-                        size,
-                        *remaining_budget,
-                        &registry,
-                        source_options,
-                    )
-                    .await?;
+                    let bytes = if let Some((window, col)) = prepared {
+                        let source = window
+                            .sources
+                            .get(&(col, window.rows.start + row))
+                            .ok_or("ingest source missing from its prepared window")?;
+                        source.read().await?.as_ref().to_vec()
+                    } else {
+                        read_ingest_bytes(
+                            &uri,
+                            position,
+                            size,
+                            *remaining_budget,
+                            &registry,
+                            source_options,
+                        )
+                        .await?
+                    };
                     *remaining_budget -= bytes.len();
                     rows[row].data = Some(bytes);
                     rows[row].uri = None;
@@ -1211,6 +1238,59 @@ mod tests {
             DataType::Union(members(), UnionMode::Sparse),
             true,
         )])
+    }
+
+    #[test]
+    fn ingest_windows_pack_ranges_across_columns_without_reading_payloads() {
+        let members = members();
+        let desc = members
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .unwrap()
+            .1
+            .data_type()
+            .clone();
+        let DataType::Struct(fields) = &desc else {
+            unreachable!()
+        };
+        let descriptors = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["file:///unused-ingest-range"; 4])),
+                Arc::new(UInt64Array::from(vec![0u64; 4])),
+                Arc::new(UInt64Array::from(vec![1u64, 2, 2, 3])),
+            ],
+            None,
+        );
+        let union = Arc::new(
+            UnionArray::try_new(
+                members,
+                vec![2_i8; 4].into(),
+                None,
+                vec![
+                    new_null_array(&DataType::Binary, 4),
+                    new_null_array(&desc, 4),
+                    Arc::new(descriptors),
+                ],
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let batch =
+            RecordBatch::try_from_iter([("left", union.clone()), ("right", union)]).unwrap();
+        let mut context = BlobWriteContext {
+            registry: Arc::new(ObjectStoreRegistry::default()),
+            ingest_batch_budget: 10,
+        };
+        let windows = ingest_windows(&batch, 0..2, &context, &HashMap::new()).unwrap();
+        assert_eq!(
+            windows.iter().map(|w| w.rows.clone()).collect::<Vec<_>>(),
+            [0..3, 3..4]
+        );
+        context.ingest_batch_budget = 5;
+        let error = ingest_windows(&batch, 0..2, &context, &HashMap::new())
+            .err()
+            .unwrap();
+        assert!(error.contains("row 3"), "{error}");
     }
 
     #[test]
@@ -1326,6 +1406,7 @@ mod tests {
             &HashMap::new(),
             &mut 1024,
             None,
+            None,
         )
         .unwrap();
         let struct_array = converted.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1385,6 +1466,7 @@ mod tests {
             &HashMap::new(),
             &mut 1024,
             None,
+            None,
         )
         .unwrap();
         let struct_array = converted.as_any().downcast_ref::<StructArray>().unwrap();
@@ -1419,6 +1501,7 @@ mod tests {
             &context,
             &HashMap::new(),
             &mut 1024,
+            None,
             None,
         )
         .unwrap();
@@ -1468,6 +1551,7 @@ mod tests {
             &context,
             &HashMap::new(),
             &mut 1024,
+            None,
             None,
         )
         .unwrap_err();
@@ -1543,6 +1627,7 @@ mod tests {
             &HashMap::new(),
             &mut 1024,
             conversions[0].output_field.as_ref(),
+            None,
         )
         .unwrap();
         let batch = RecordBatch::try_new(Arc::new(output), vec![converted]).unwrap();

@@ -397,15 +397,13 @@ int32_t lance_update_finish_uncommitted(void *update_handle,
                                         void **out_transaction);
 void lance_update_abort(void *update_handle);
 
-int32_t lance_blob_read_source(const char *uri, const uint8_t *position,
-                               const uint8_t *size, const char **source_uris,
-                               const char ***source_uri_keys,
-                               const char ***source_uri_values,
-                               const size_t *source_uri_counts,
-                               size_t source_uri_count,
-                               uint64_t ingest_batch_budget, void *session,
-                               const uint8_t **out_bytes, size_t *out_len);
-void lance_free_blob_bytes(const uint8_t *ptr, size_t len);
+int32_t lance_blob_ingest_batches(ArrowSchema *schema, ArrowArray *array,
+                                  const char **source_uris,
+                                  const char ***source_uri_keys,
+                                  const char ***source_uri_values,
+                                  const size_t *source_uri_counts,
+                                  size_t source_uri_count, size_t budget,
+                                  void *session, ArrowArrayStream *out);
 int32_t lance_blob_inputs_to_binary(
     const ArrowSchema *schema, ArrowArray *array, const char **source_uris,
     const char ***source_uri_keys, const char ***source_uri_values,

@@ -397,7 +397,7 @@ private:
                         MergeActionCondition condition,
                         LanceMergeGlobalState &gstate) const;
 
-  void HandleMergeUpdateRows(ExecutionContext &context, DataChunk &input_chunk,
+  void HandleMergeUpdateRows(ExecutionContext &context, Vector &rowid_vector,
                              DataChunk &update_values,
                              const LanceMergeAction &action,
                              LanceMergeGlobalState &gstate) const;
@@ -557,19 +557,17 @@ optional_ptr<DataChunk> PhysicalLanceMergeInto::SliceActionInput(
 }
 
 void PhysicalLanceMergeInto::HandleMergeUpdateRows(
-    ExecutionContext &context, DataChunk &input_chunk, DataChunk &update_values,
+    ExecutionContext &context, Vector &rowid_vector, DataChunk &update_values,
     const LanceMergeAction &action, LanceMergeGlobalState &gstate) const {
   if (action.update_columns.size() != update_values.ColumnCount()) {
     throw InternalException(
         "Lance MERGE UPDATE values column count does not match target columns");
   }
 
-  NormalizeIngestRowsInChunk(context.client, update_values);
-
   vector<uint64_t> row_ids;
   string rowid_error;
-  if (!TryExtractRowIdsFromChunk(input_chunk.data[row_id_index],
-                                 input_chunk.size(), row_ids, rowid_error)) {
+  if (!TryExtractRowIdsFromChunk(rowid_vector, update_values.size(), row_ids,
+                                 rowid_error)) {
     throw ConstraintException(rowid_error);
   }
   RegisterMutatedTargetRows(row_ids, gstate.mutated_target_rowids);
@@ -584,7 +582,7 @@ void PhysicalLanceMergeInto::HandleMergeUpdateRows(
                              dataset.get(), row_ids, "UPDATE");
   }
 
-  auto rowid_type = input_chunk.data[row_id_index].GetType();
+  auto rowid_type = rowid_vector.GetType();
   DataChunk value_batch;
   auto value_batch_types = update_values.GetTypes();
   value_batch_types.push_back(rowid_type);
@@ -593,15 +591,14 @@ void PhysicalLanceMergeInto::HandleMergeUpdateRows(
   for (idx_t c = 0; c < update_values.ColumnCount(); c++) {
     value_batch.data[c].Reference(update_values.data[c]);
   }
-  value_batch.data[update_values.ColumnCount()].Reference(
-      input_chunk.data[row_id_index]);
+  value_batch.data[update_values.ColumnCount()].Reference(rowid_vector);
   value_batch.Flatten();
 
   gstate.EnsureMergeHandle(context.client);
   AddUpdateChunkToMergeHandle(gstate.merge_handle, value_batch,
                               action.update_column_names, context.client);
 
-  gstate.changed_rows += input_chunk.size();
+  gstate.changed_rows += update_values.size();
 }
 
 void PhysicalLanceMergeInto::HandleMergeInsertRows(
@@ -611,8 +608,6 @@ void PhysicalLanceMergeInto::HandleMergeInsertRows(
     throw InternalException(
         "Lance MERGE INSERT values column count does not match table schema");
   }
-
-  NormalizeIngestRowsInChunk(context.client, insert_values);
 
   gstate.EnsureMergeHandle(context.client);
   AddInsertChunkToMergeHandle(gstate.merge_handle, insert_values,
@@ -696,8 +691,14 @@ void PhysicalLanceMergeInto::HandleActionRows(
     action_state.value_chunk->Reset();
     action_state.value_executor->Execute(input_chunk,
                                          *action_state.value_chunk);
-    HandleMergeUpdateRows(context, input_chunk, *action_state.value_chunk,
-                          action, gstate);
+    LanceForEachIngestBatch(
+        context.client, *action_state.value_chunk,
+        [&](DataChunk &batch, idx_t offset) {
+          auto &rowids = input_chunk.data[row_id_index];
+          Vector slice(rowids.GetType());
+          slice.Slice(rowids, offset, offset + batch.size());
+          HandleMergeUpdateRows(context, slice, batch, action, gstate);
+        });
     break;
   }
   case MergeActionType::MERGE_DELETE:
@@ -710,7 +711,10 @@ void PhysicalLanceMergeInto::HandleActionRows(
     action_state.value_chunk->Reset();
     action_state.value_executor->Execute(input_chunk,
                                          *action_state.value_chunk);
-    HandleMergeInsertRows(context, *action_state.value_chunk, gstate);
+    LanceForEachIngestBatch(context.client, *action_state.value_chunk,
+                            [&](DataChunk &batch, idx_t) {
+                              HandleMergeInsertRows(context, batch, gstate);
+                            });
     break;
   }
   case MergeActionType::MERGE_DO_NOTHING:

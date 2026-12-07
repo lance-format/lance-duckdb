@@ -43,23 +43,6 @@ SourceResultType LanceReturningSourceState::Scan(DataChunk &chunk) {
                       : SourceResultType::FINISHED;
 }
 
-static void ConvertReturningArrow(ClientContext &context,
-                                  ArrowArrayWrapper &array, ArrowSchema &schema,
-                                  DataChunk &out,
-                                  const vector<LogicalType> &types) {
-  ArrowTableSchema arrow_table;
-  ArrowTableFunction::PopulateArrowTableSchema(context, arrow_table, schema);
-  auto owned = make_uniq<ArrowArrayWrapper>();
-  owned->arrow_array = array.arrow_array;
-  array.arrow_array.release = nullptr;
-  ArrowScanLocalState scan_state(std::move(owned), context);
-  out.Initialize(context, types);
-  out.SetChildCardinality(
-      NumericCast<idx_t>(scan_state.chunk->arrow_array.length));
-  ArrowTableFunction::ArrowToDuckDB(scan_state, arrow_table.GetColumns(), out,
-                                    true, DConstants::INVALID_INDEX);
-}
-
 static void ConvertReturningValues(ClientContext &context, DataChunk &values,
                                    const vector<string> &names,
                                    const vector<LogicalType> &types,
@@ -103,7 +86,7 @@ static void ConvertReturningValues(ClientContext &context, DataChunk &values,
     throw IOException("Failed to materialize Blob input values for RETURNING" +
                       LanceFormatErrorSuffix());
   }
-  ConvertReturningArrow(context, output_array, output_schema.arrow_schema, out,
+  LanceImportArrowChunk(context, output_array, output_schema.arrow_schema, out,
                         types);
 }
 
@@ -214,7 +197,7 @@ void LanceAppendReturningRows(ClientContext &context,
     auto &schema = exported.schema.arrow_schema;
     LanceCoerceArrowSchemaForDuckDB(&schema);
     DataChunk taken;
-    ConvertReturningArrow(context, *exported.array, schema, taken, taken_types);
+    LanceImportArrowChunk(context, *exported.array, schema, taken, taken_types);
     if (taken.size() > row_ids.size() - offset) {
       throw IOException("Lance RETURNING take returned too many rows");
     }
