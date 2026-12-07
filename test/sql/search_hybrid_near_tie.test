@@ -1,0 +1,35 @@
+# name: test/sql/search_hybrid_near_tie.test
+# description: Hybrid normalization preserves the winner when vector distances are rescaled
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT * FROM (VALUES
+    (1, [1e-9,0]::FLOAT[2], [1,0]::FLOAT[2], 'orchid'),
+    (2, [0,0]::FLOAT[2], [0,0]::FLOAT[2], 'orchid')
+) t(id, vec, scaled, body)) TO '{TEST_DIR}/docs.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX docs_text ON '{TEST_DIR}/docs.lance' (body) USING INVERTED;
+
+query II
+SELECT id, _distance FROM lance_vector_search(
+    '{TEST_DIR}/docs.lance', 'vec', [0,0]::FLOAT[2], k=1, use_index=false);
+----
+2	0
+
+# The farther row has the smaller row ID. Both rows enter fusion and the text branch has no hits.
+query III
+SELECT id, _distance, _hybrid_score FROM lance_hybrid_search(
+    '{TEST_DIR}/docs.lance', 'vec', [0,0]::FLOAT[2], 'body', 'zzznomatch',
+    k=1, oversample_factor=2, use_index=false, alpha=1);
+----
+2	0	1
+
+query III
+SELECT id, _distance, _hybrid_score FROM lance_hybrid_search(
+    '{TEST_DIR}/docs.lance', 'scaled', [0,0]::FLOAT[2], 'body', 'zzznomatch',
+    k=1, oversample_factor=2, use_index=false, alpha=1);
+----
+2	0	1
