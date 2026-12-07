@@ -547,8 +547,8 @@ static void *CreateLanceSearchStreamWithFallback(GLOBAL &global, LOCAL &local,
 static bool CollectLancePushedFilterIRParts(
     LogicalGet &get, const vector<string> &names,
     const vector<LogicalType> &types, const vector<string> &json_columns,
-    const vector<unique_ptr<Expression>> &filters, vector<string> &out_parts,
-    string &out_unencodable) {
+    idx_t physical_column_count, const vector<unique_ptr<Expression>> &filters,
+    vector<string> &out_parts, string &out_unencodable) {
   auto complete = true;
   auto mark_unencodable = [&](const Expression &expr) {
     if (complete) {
@@ -613,8 +613,8 @@ static bool CollectLancePushedFilterIRParts(
       }
     }
     string filter_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, true, *expr,
-                                   filter_ir)) {
+    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
+                                   physical_column_count, *expr, filter_ir)) {
       mark_unencodable(*expr);
       continue;
     }
@@ -634,7 +634,8 @@ LancePushdownComplexFilter(ClientContext &, LogicalGet &get,
   string unencodable;
   if (!CollectLancePushedFilterIRParts(
           get, scan_bind.names, scan_bind.types, scan_bind.json_columns,
-          filters, scan_bind.lance_pushed_filter_ir_parts, unencodable) &&
+          scan_bind.rowid_index - 1, filters,
+          scan_bind.lance_pushed_filter_ir_parts, unencodable) &&
       scan_bind.prefilter) {
     throw InvalidInputException(
         "lance_vector_search: predicate %s cannot be pushed to Lance as a "
@@ -934,7 +935,7 @@ LanceKnnInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                                         input.sample_options, input.op);
   auto table_filters = BuildLanceTableFilterIRParts(
       bind_data.names, bind_data.types, bind_data.json_columns, resolved_input,
-      true, false, true);
+      bind_data.rowid_index - 1, false, true);
   if (bind_data.prefilter && !table_filters.all_prefilterable_filters_pushed) {
     throw InvalidInputException("lance_vector_search requires filter pushdown "
                                 "for prefilterable columns when "
@@ -1423,6 +1424,10 @@ struct LanceSearchBindData : public TableFunctionData {
     return structured_query ? nullptr : text_column.c_str();
   }
 
+  idx_t PhysicalColumnCount() const {
+    return rowid_index - (mode == LanceSearchMode::Hybrid ? 3 : 1);
+  }
+
   LanceHybridQuery HybridQuery() const {
     return {vector_column.c_str(),
             vector_query.knn_query(),
@@ -1896,7 +1901,8 @@ LanceSearchPushdownComplexFilter(ClientContext &, LogicalGet &get,
   string unencodable;
   if (!CollectLancePushedFilterIRParts(
           get, search_bind.names, search_bind.types, search_bind.json_columns,
-          filters, search_bind.lance_pushed_filter_ir_parts, unencodable) &&
+          search_bind.PhysicalColumnCount(), filters,
+          search_bind.lance_pushed_filter_ir_parts, unencodable) &&
       search_bind.prefilter) {
     throw InvalidInputException(
         "%s: predicate %s cannot be pushed to Lance as a required prefilter; "
@@ -1934,9 +1940,12 @@ LanceSearchInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
         global.pinned_arrow_table);
   }
   global.projection_ids = input.projection_ids;
+  const auto native_column_count = bind_data.mode == LanceSearchMode::Hybrid
+                                       ? bind_data.PhysicalColumnCount()
+                                       : bind_data.names.size();
   global.native_columns.reserve(global.column_ids.size());
   for (auto col_id : global.column_ids) {
-    if (col_id < bind_data.names.size()) {
+    if (col_id < native_column_count) {
       global.native_columns.push_back(bind_data.names[col_id]);
     }
   }
@@ -1959,7 +1968,7 @@ LanceSearchInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                                         input.sample_options, input.op);
   auto table_filters = BuildLanceTableFilterIRParts(
       bind_data.names, bind_data.types, bind_data.json_columns, resolved_input,
-      true, false, true);
+      bind_data.PhysicalColumnCount(), false, true);
   if (bind_data.prefilter && !table_filters.all_prefilterable_filters_pushed) {
     auto function_name = bind_data.mode == LanceSearchMode::Fts
                              ? "lance_fts"

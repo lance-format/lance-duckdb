@@ -360,7 +360,7 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         let fts_rows =
             collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
         let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
-        let rows = materialize_hybrid_rows(handle, ranked, &requested)?;
+        let rows = materialize_hybrid_rows(handle, ranked, requested)?;
         if profile {
             unsafe { write_string_list(plans, executed_plans)? };
         }
@@ -522,24 +522,12 @@ fn hybrid_scanners(
 fn materialize_hybrid_rows(
     handle: &super::types::DatasetHandle,
     ranked: Vec<HybridRow>,
-    requested_columns: &[String],
+    mut base_columns: Vec<String>,
 ) -> FfiResult<RecordBatch> {
     let row_ids: Vec<u64> = ranked.iter().map(|(rowid, _, _, _)| *rowid).collect();
-    let base_columns = requested_columns
-        .iter()
-        .filter(|column| {
-            column.as_str() != DISTANCE_COLUMN
-                && column.as_str() != SCORE_COLUMN
-                && column.as_str() != HYBRID_SCORE_COLUMN
-                && column.as_str() != ROW_ID_COLUMN
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let base_columns = if base_columns.is_empty() {
-        vec![ROW_ID_COLUMN.to_string()]
-    } else {
-        base_columns
-    };
+    if base_columns.is_empty() {
+        base_columns.push(ROW_ID_COLUMN.to_string());
+    }
     let uses_blob_v2_scanner =
         projection::projection_contains_blob_v2(&handle.dataset, &base_columns)
             .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?;

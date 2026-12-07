@@ -596,7 +596,7 @@ ProbeLanceTableFilterIR(LogicalGet &get, const vector<string> &names,
   TableFunctionInitInput probe_input(get.bind_data.get(), get.GetColumnIds(),
                                      projection_ids, &get.table_filters);
   return BuildLanceTableFilterIRParts(names, types, json_columns, probe_input,
-                                      false, false);
+                                      names.size(), false);
 }
 
 // The filters DuckDB planned for a table scan. `input.filters` also carries the
@@ -616,10 +616,15 @@ GetLancePlannedTableFilters(const TableFunctionInitInput &input,
   return scan.table_filters.get();
 }
 
+static bool IsSearchMetric(idx_t column, idx_t physical_column_count,
+                           idx_t field_count) {
+  return column >= physical_column_count && column + 1 < field_count;
+}
+
 LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
     const vector<string> &names, const vector<LogicalType> &types,
     const vector<string> &json_columns, const TableFunctionInitInput &input,
-    bool exclude_computed_columns, bool include_runtime_hints,
+    idx_t physical_column_count, bool include_runtime_hints,
     bool exclude_runtime_filters) {
   LanceFilterIRBuildResult result;
   const TableFilterSet *filters = input.filters.get();
@@ -658,7 +663,7 @@ LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
       result.all_prefilterable_filters_pushed = false;
       continue;
     }
-    if (exclude_computed_columns && IsComputedSearchColumn(names[col_id])) {
+    if (IsSearchMetric(col_id, physical_column_count, names.size())) {
       result.all_filters_pushed = false;
       continue;
     }
@@ -717,8 +722,7 @@ LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
         supported = false;
         break;
       }
-      if (exclude_computed_columns &&
-          IsComputedSearchColumn(names[column_id])) {
+      if (IsSearchMetric(column_id, physical_column_count, names.size())) {
         computed = true;
         supported = false;
         break;
@@ -778,7 +782,7 @@ static idx_t ResolveLanceColumnId(const ColumnIndex &col_index,
 static bool TryBuildLanceExprColumnRefIR(
     const LogicalGet &get, const vector<string> &names,
     const vector<LogicalType> &types, const vector<string> &json_columns,
-    bool exclude_computed_columns, const Expression &expr, string &out_ir) {
+    idx_t physical_column_count, const Expression &expr, string &out_ir) {
   vector<string> segments;
   LogicalType leaf_type;
 
@@ -801,7 +805,8 @@ static bool TryBuildLanceExprColumnRefIR(
       }
       auto &col_index = column_ids[colref.Binding().column_index];
       auto col_id = ResolveLanceColumnId(col_index, names);
-      if (col_id >= names.size() || col_id >= types.size()) {
+      if (col_id >= names.size() || col_id >= types.size() ||
+          IsSearchMetric(col_id, physical_column_count, names.size())) {
         return false;
       }
 
@@ -859,7 +864,8 @@ static bool TryBuildLanceExprColumnRefIR(
       }
       auto &col_index = column_ids[ref.Index()];
       auto col_id = ResolveLanceColumnId(col_index, names);
-      if (col_id >= names.size() || col_id >= types.size()) {
+      if (col_id >= names.size() || col_id >= types.size() ||
+          IsSearchMetric(col_id, physical_column_count, names.size())) {
         return false;
       }
 
@@ -997,9 +1003,6 @@ static bool TryBuildLanceExprColumnRefIR(
   if (segments.empty()) {
     return false;
   }
-  if (exclude_computed_columns && IsComputedSearchColumn(segments[0])) {
-    return false;
-  }
   if (IsJsonColumn(json_columns, segments[0])) {
     return false;
   }
@@ -1013,7 +1016,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
                                const vector<string> &names,
                                const vector<LogicalType> &types,
                                const vector<string> &json_columns,
-                               bool exclude_computed_columns,
+                               idx_t physical_column_count,
                                const Expression &expr, string &out_ir) {
   if (BoundCastExpression::IsCast(expr)) {
     auto &cast = expr.Cast<BoundFunctionExpression>();
@@ -1044,11 +1047,11 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
     string lhs_ir, rhs_ir;
     if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
-                                   *cmp.GetChildren()[0], lhs_ir) ||
+                                   physical_column_count, *cmp.GetChildren()[0],
+                                   lhs_ir) ||
         !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
-                                   *cmp.GetChildren()[1], rhs_ir)) {
+                                   physical_column_count, *cmp.GetChildren()[1],
+                                   rhs_ir)) {
       return false;
     }
     return TryEncodeLanceFilterIRComparison(op, lhs_ir, rhs_ir, out_ir);
@@ -1065,13 +1068,13 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
     string input_ir, lower_ir, upper_ir;
     if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
+                                   physical_column_count,
                                    *between.GetChildren()[0], input_ir) ||
         !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
+                                   physical_column_count,
                                    *between.GetChildren()[1], lower_ir) ||
         !TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
+                                   physical_column_count,
                                    *between.GetChildren()[2], upper_ir)) {
       return false;
     }
@@ -1095,14 +1098,13 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   case ExpressionClass::BOUND_COLUMN_REF:
   case ExpressionClass::BOUND_REF:
     return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                        exclude_computed_columns, expr, out_ir);
+                                        physical_column_count, expr, out_ir);
   case ExpressionClass::BOUND_FUNCTION: {
     auto &func = expr.Cast<BoundFunctionExpression>();
     if (func.Function().GetName().GetIdentifierName() == "struct_extract" ||
         func.Function().GetName().GetIdentifierName() == "struct_extract_at") {
       return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                          exclude_computed_columns, expr,
-                                          out_ir);
+                                          physical_column_count, expr, out_ir);
     }
 
     // DuckDB's lower()/upper() map one code point to one code point;
@@ -1121,7 +1123,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
       string input_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1151,7 +1153,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
       string input_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1185,7 +1187,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
 
       string input_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *func.GetChildren()[0], input_ir)) {
         return false;
       }
@@ -1248,7 +1250,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
 
     string input_ir;
     if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                   exclude_computed_columns,
+                                   physical_column_count,
                                    *func.GetChildren()[0], input_ir)) {
       return false;
     }
@@ -1303,8 +1305,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     for (auto &child : conj.GetChildren()) {
       string child_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns, *child,
-                                     child_ir)) {
+                                     physical_column_count, *child, child_ir)) {
         return false;
       }
       children.push_back(std::move(child_ir));
@@ -1319,7 +1320,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
       string child_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *op.GetChildren()[0], child_ir)) {
         return false;
       }
@@ -1333,7 +1334,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
       string child_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *op.GetChildren()[0], child_ir)) {
         return false;
       }
@@ -1350,7 +1351,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
       string lhs_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns,
-                                     exclude_computed_columns,
+                                     physical_column_count,
                                      *op.GetChildren()[0], lhs_ir)) {
         return false;
       }

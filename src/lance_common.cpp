@@ -81,10 +81,6 @@ vector<string> LanceConsumeStringList(LanceStringList &list) {
   return result;
 }
 
-bool IsComputedSearchColumn(const string &name) {
-  return name == "_distance" || name == "_score" || name == "_hybrid_score";
-}
-
 static void BuildStringPointerArray(const vector<string> &values,
                                     vector<const char *> &out_ptrs) {
   out_ptrs.clear();

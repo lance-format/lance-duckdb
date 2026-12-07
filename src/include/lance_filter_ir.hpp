@@ -21,6 +21,8 @@ struct LanceFilterIRBuildResult {
   bool has_runtime_filters = false;
 };
 
+// Search metrics follow the physical fields and precede the virtual row ID.
+// Ordinary scans pass names.size() for physical_column_count.
 // `json_columns` names top-level fields whose DuckDB VARCHAR view is logical
 // JSON text. Filters that touch one of these fields must remain in DuckDB.
 //
@@ -38,7 +40,7 @@ struct LanceFilterIRBuildResult {
 LanceFilterIRBuildResult BuildLanceTableFilterIRParts(
     const vector<string> &names, const vector<LogicalType> &types,
     const vector<string> &json_columns, const TableFunctionInitInput &input,
-    bool exclude_computed_columns, bool include_runtime_hints,
+    idx_t physical_column_count, bool include_runtime_hints,
     bool exclude_runtime_filters = false);
 
 // Probe whether every filter attached to `get.table_filters` can be encoded
@@ -59,7 +61,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
                                const vector<string> &names,
                                const vector<LogicalType> &types,
                                const vector<string> &json_columns,
-                               bool exclude_computed_columns,
+                               idx_t physical_column_count,
                                const Expression &expr, string &out_ir);
 
 bool TryEncodeLanceFilterIRMessage(const vector<string> &parts,

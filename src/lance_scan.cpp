@@ -1207,8 +1207,8 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
     }
     string filter_ir;
     if (!TryBuildLanceExprFilterIR(get, scan_bind.names, scan_bind.types,
-                                   scan_bind.json_columns, false, *expr,
-                                   filter_ir)) {
+                                   scan_bind.json_columns,
+                                   scan_bind.names.size(), *expr, filter_ir)) {
       continue;
     }
     scan_bind.lance_pushed_filter_ir_parts.push_back(std::move(filter_ir));
@@ -1700,8 +1700,8 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     vector<string> filter_parts;
 
     auto table_filters = BuildLanceTableFilterIRParts(
-        bind_data.names, bind_data.types, bind_data.json_columns, input, false,
-        true);
+        bind_data.names, bind_data.types, bind_data.json_columns, input,
+        bind_data.names.size(), true);
     filter_parts = std::move(table_filters.parts);
 
     if (!bind_data.lance_pushed_filter_ir_parts.empty()) {
@@ -3312,8 +3312,8 @@ static bool TryBuildLanceFilterIRThroughProjections(
   }
 
   return node == &get &&
-         TryBuildLanceExprFilterIR(get, names, types, json_columns, false,
-                                   *rewritten, out_ir);
+         TryBuildLanceExprFilterIR(get, names, types, json_columns,
+                                   names.size(), *rewritten, out_ir);
 }
 
 static unique_ptr<LogicalOperator>
@@ -3676,7 +3676,7 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
         string part;
         if (!TryBuildLanceExprFilterIR(scan_get, scan_bind.names,
                                        scan_bind.types, scan_bind.json_columns,
-                                       false, *expr, part)) {
+                                       scan_bind.names.size(), *expr, part)) {
           return bail("Lance exec pushdown: filter IR encode failed");
         }
         filter_parts.push_back(std::move(part));
@@ -3957,8 +3957,8 @@ LanceLikePushdown(unique_ptr<LogicalOperator> op) {
 
     string filter_ir;
     if (!TryBuildLanceExprFilterIR(get, scan_bind.names, scan_bind.types,
-                                   scan_bind.json_columns, false, *expr,
-                                   filter_ir)) {
+                                   scan_bind.json_columns,
+                                   scan_bind.names.size(), *expr, filter_ir)) {
       continue;
     }
     scan_bind.lance_pushed_filter_ir_parts.push_back(std::move(filter_ir));
