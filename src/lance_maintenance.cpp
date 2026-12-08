@@ -3,6 +3,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/json_document.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -14,10 +15,12 @@
 #include "duckdb/planner/binder.hpp"
 
 #include "lance_common.hpp"
+#include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
 #include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cctype>
 #include <cstring>
@@ -242,6 +245,46 @@ static TableFunction LanceInternalOptimizeIndexTableFunction() {
       LanceMaintenanceFunc, LanceOptimizeIndexBind, LanceMaintenanceInitGlobal);
 }
 
+// Rust deserializes the options with serde_json, so the fence must use the
+// same JSON value: whitespace, escape sequences or duplicate keys must not
+// change whether a destructive cleanup is fenced. When the options cannot be
+// parsed they are treated as destructive; Rust rejects them before deleting.
+static bool LanceCleanupIsDestructive(const string &options_json) {
+  idx_t first = 0;
+  while (first < options_json.size() &&
+         std::isspace(static_cast<unsigned char>(options_json[first]))) {
+    first++;
+  }
+  idx_t last = options_json.size();
+  while (last > first &&
+         std::isspace(static_cast<unsigned char>(options_json[last - 1]))) {
+    last--;
+  }
+  if (first == last) {
+    return false;
+  }
+  JSONParseError error;
+  auto doc =
+      JSONDocument::TryParse(options_json.c_str(), options_json.size(), error);
+  if (!doc || !doc->GetRoot().IsObject()) {
+    return true;
+  }
+  bool delete_unverified = false;
+  bool dry_run = false;
+  doc->GetRoot().IterateObject([&](const string &key, JSONValue value) {
+    if (value.GetType() != JSONValueType::BOOLEAN) {
+      return;
+    }
+    // serde_json keeps the last occurrence of a duplicated key.
+    if (key == "delete_unverified") {
+      delete_unverified = value.GetBoolean();
+    } else if (key == "dry_run") {
+      dry_run = value.GetBoolean();
+    }
+  });
+  return delete_unverified && !dry_run;
+}
+
 static void LanceMaintenanceFunc(ClientContext &context,
                                  TableFunctionInput &data, DataChunk &output) {
   auto &gstate = data.global_state->Cast<LanceMaintenanceGlobalState>();
@@ -254,8 +297,36 @@ static void LanceMaintenanceFunc(ClientContext &context,
   const char *options_ptr =
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
 
-  string display_uri;
   auto target = bind_data.dataset_ref.Resolve(context);
+  // delete_unverified lists data files with no age cutoff, so it would delete
+  // the files of a write that has not published its manifest yet. Fence the
+  // whole operation against writers of this dataset identity. COMPACT and
+  // OPTIMIZE_INDEX also write data/index files before publishing, so they take
+  // the writer side of the same fence.
+  const bool destructive_cleanup =
+      bind_data.op == LanceMaintenanceOp::CLEANUP &&
+      LanceCleanupIsDestructive(bind_data.options_json);
+  const bool maintenance_write =
+      bind_data.op == LanceMaintenanceOp::COMPACT ||
+      bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
+  LanceWriteTicketPtr cleanup_ticket;
+  LanceWriteTicketPtr write_ticket;
+  if (destructive_cleanup || maintenance_write) {
+    auto cache_key =
+        target.table ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
+                     : LanceBuildPathDatasetCacheKey(context, target.path);
+    if (destructive_cleanup) {
+      auto physical_uri = LanceFencePhysicalUriForResolved(context, target);
+      cleanup_ticket = LanceAcquireCleanupTicket(
+          context, cache_key, target.table != nullptr, physical_uri);
+    } else {
+      write_ticket = LanceAcquireWriteTicket(
+          context, cache_key, target.table != nullptr,
+          LanceFencePhysicalUriForResolved(context, target));
+    }
+  }
+
+  string display_uri;
   void *dataset = target.Open(context, display_uri);
   if (!dataset) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
@@ -273,9 +344,8 @@ static void LanceMaintenanceFunc(ClientContext &context,
     op_name = "compact";
     break;
   case LanceMaintenanceOp::CLEANUP:
-    rc = lance_dataset_cleanup_old_versions_with_options(
-        dataset, options_ptr, LanceHasUncommittedWrites(context) ? 1 : 0,
-        &metrics_ptr);
+    rc = lance_dataset_cleanup_old_versions_with_options(dataset, options_ptr,
+                                                         &metrics_ptr);
     op_name = "cleanup";
     break;
   case LanceMaintenanceOp::AUTO_CLEANUP:

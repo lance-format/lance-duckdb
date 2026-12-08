@@ -20,6 +20,7 @@
 #include "lance_ffi.hpp"
 #include "lance_session_state.hpp"
 #include "lance_storage.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -50,6 +51,9 @@ struct LanceWriteGlobalState : public GlobalSinkState {
   vector<string> option_values;
   void *writer = nullptr;
   ArrowSchemaWrapper schema_root;
+  // COPY/CTAS commits synchronously, so the global state owns the ticket from
+  // the writer's first file write until after LanceWriteFinalize.
+  LanceWriteTicketPtr write_ticket;
 
   ~LanceWriteGlobalState() override {
     if (writer) {
@@ -162,6 +166,9 @@ LanceWriteInitGlobal(ClientContext &context,
   }
   state->cache_key = LanceBuildResolvedPathDatasetCacheKey(
       open_path, option_keys, option_values);
+  state->write_ticket =
+      LanceAcquireWriteTicket(context, state->cache_key, false,
+                              LanceFencePhysicalUriForPath(context, open_path));
 
   vector<const char *> key_ptrs;
   vector<const char *> value_ptrs;

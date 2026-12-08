@@ -51,6 +51,7 @@ struct LanceInsertGlobalState : public GlobalSinkState {
 
   void *writer = nullptr;
   ArrowSchemaWrapper schema_root;
+  LanceWriteTicketPtr write_ticket;
 
   ~LanceInsertGlobalState() override {
     if (writer) {
@@ -147,6 +148,11 @@ public:
           context.client, *gstate.table, gstate.open_path, gstate.option_keys,
           gstate.option_values, gstate.display_uri);
 
+      gstate.write_ticket = LanceAcquireWriteTicket(
+          context.client,
+          LanceBuildDatasetCacheKeyForTable(context.client, *gstate.table),
+          true, LanceFencePhysicalUriForTable(context.client, *gstate.table));
+
       vector<const char *> key_ptrs;
       vector<const char *> value_ptrs;
       BuildStorageOptionPointerArrays(gstate.option_keys, gstate.option_values,
@@ -220,7 +226,8 @@ public:
 
     RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
                                std::move(gstate.option_keys),
-                               std::move(gstate.option_values), txn);
+                               std::move(gstate.option_values), txn,
+                               std::move(gstate.write_ticket));
     return SinkFinalizeType::READY;
   }
 

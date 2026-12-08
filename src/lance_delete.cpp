@@ -16,6 +16,7 @@
 #include "lance_returning.hpp"
 #include "lance_scan_bind_data.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -70,6 +71,7 @@ public:
   void *delete_handle = nullptr;
   idx_t rows_deleted = 0;
   mutex lock;
+  LanceWriteTicketPtr write_ticket;
   unique_ptr<ColumnDataCollection> returning;
   unique_ptr<RowIdDeduplicator> seen;
 };
@@ -113,6 +115,9 @@ public:
   GetGlobalSinkState(ClientContext &context) const override {
     auto state =
         make_uniq<LanceDeleteGlobalState>(context, types, return_chunk);
+    state->write_ticket = LanceAcquireWriteTicket(
+        context, LanceBuildDatasetCacheKeyForTable(context, table), true,
+        LanceFencePhysicalUriForTable(context, table));
     if (lance_delete_begin(dataset->Handle(), &state->delete_handle) != 0 ||
         !state->delete_handle) {
       throw IOException("Failed to start Lance DELETE for '" +
@@ -202,7 +207,8 @@ public:
     gstate.rows_deleted = NumericCast<idx_t>(deleted_rows);
     if (txn) {
       RegisterLancePinnedTransaction(context, table, dataset, txn,
-                                     LanceWriteKind::DELETE);
+                                     LanceWriteKind::DELETE,
+                                     std::move(gstate.write_ticket));
     }
     return SinkFinalizeType::READY;
   }
@@ -270,6 +276,10 @@ public:
     }
     state.emitted = true;
 
+    auto write_ticket = LanceAcquireWriteTicket(
+        context.client,
+        LanceBuildDatasetCacheKeyForTable(context.client, table), true,
+        LanceFencePhysicalUriForTable(context.client, table));
     void *txn = nullptr;
     int64_t deleted_rows = 0;
     if (lance_delete_all_uncommitted(dataset->Handle(), &txn, &deleted_rows) !=
@@ -279,7 +289,8 @@ public:
     }
     if (txn) {
       RegisterLancePinnedTransaction(context.client, table, dataset, txn,
-                                     LanceWriteKind::REWRITE);
+                                     LanceWriteKind::REWRITE,
+                                     std::move(write_ticket));
     }
     chunk.data[0].Append(Value::BIGINT(deleted_rows));
     return SourceResultType::FINISHED;
