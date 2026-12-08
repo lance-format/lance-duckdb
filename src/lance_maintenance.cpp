@@ -317,6 +317,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
                      : LanceBuildPathDatasetCacheKey(context, target.path);
     if (destructive_cleanup) {
       auto physical_uri = LanceFencePhysicalUriForResolved(context, target);
+      LanceFenceTestCleanupArrive(context, physical_uri);
       cleanup_ticket = LanceAcquireCleanupTicket(
           context, cache_key, target.table != nullptr, physical_uri);
     } else {

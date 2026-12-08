@@ -199,19 +199,19 @@ loop i 0 4
 statement maybe
 INSERT INTO vac_ns.main.t VALUES (1000 + {threadid} * 10 + {i})
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 statement maybe
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 endloop
 
 endloop
 
 query I
-SELECT count(*) > 0 FROM vac_ns.main.t;
+SELECT count(*) > 0 FROM vac_ns.main.t WHERE id >= 1000;
 ----
 1
 
@@ -222,21 +222,21 @@ concurrentloop threadid 0 3
 loop i 0 4
 
 statement maybe
-COPY (SELECT 2000 + {threadid} * 10 + {i} AS id) TO '{TEST_DIR}/vac_ns/u.lance' (FORMAT lance, mode 'append')
+COPY (SELECT (2000 + {threadid} * 10 + {i})::BIGINT AS id) TO '{TEST_DIR}/vac_ns/u.lance' (FORMAT lance, mode 'append')
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 statement maybe
 VACUUM LANCE vac_ns.main.u WITH (older_than_seconds = 0, delete_unverified = true)
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 endloop
 
 endloop
 
 query I
-SELECT count(*) > 0 FROM vac_ns.main.u;
+SELECT count(*) > 0 FROM vac_ns.main.u WHERE id >= 2000;
 ----
 1
 
@@ -260,21 +260,21 @@ loop i 0 4
 statement maybe
 OPTIMIZE vac_ns.main.t WITH (target_rows_per_fragment = 64)
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 statement maybe
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 endloop
 
 endloop
 
 query I
-SELECT count(*) > 0 FROM vac_ns.main.t;
+SELECT count(*) FROM vac_ns.main.t WHERE id IN (0, 1, 10, 30);
 ----
-1
+4
 
 # Schema evolution with a DEFAULT rewrites fragment files before publishing.
 # The DDL holds the writer side of the fence and releases it afterwards.
@@ -293,21 +293,21 @@ loop i 0 4
 statement maybe
 ALTER TABLE vac_ns.main.t ADD COLUMN c{threadid}_{i} BIGINT
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 statement maybe
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
 ----
-<REGEX>:.*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
 
 endloop
 
 endloop
 
 query I
-SELECT count(*) > 0 FROM vac_ns.main.t;
+SELECT count(*) FROM vac_ns.main.t WHERE id IN (0, 1, 10, 30);
 ----
-1
+4
 
 # CREATE TABLE's empty writer also writes data files before publishing its
 # manifest. It has no catalog identity yet, so the resolved path key is used

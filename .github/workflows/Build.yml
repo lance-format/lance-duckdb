@@ -107,6 +107,8 @@ jobs:
           chmod +x ./build/release/test/unittest
 
       - name: Run tests
+        env:
+          LANCE_FENCE_TEST_BARRIER: "fence_windows:2"
         run: |
           set -o pipefail
           ./build/release/test/unittest "test/*" 2>&1 | tee test-results.log
@@ -192,6 +194,7 @@ jobs:
       - name: Run S3 tests
         env:
           LANCE_TEST_S3: "1"
+          LANCE_FENCE_TEST_BARRIER: "fence_windows:2"
         run: |
           set -o pipefail
           ./build/release/test/unittest "test/*" 2>&1 | tee test-results.log

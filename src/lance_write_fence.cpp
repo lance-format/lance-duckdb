@@ -1,11 +1,15 @@
 #include "lance_write_fence.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
+
+#include <chrono>
+#include <cstdlib>
 
 namespace duckdb {
 
@@ -24,6 +28,89 @@ shared_ptr<LanceWriteFenceEntry>
 GetOrCreateLanceWriteFence(ClientContext &context) {
   return ObjectCache::GetObjectCache(context).GetOrCreate<LanceWriteFenceEntry>(
       LANCE_WRITE_FENCE_CACHE_KEY);
+}
+
+// The barrier is scoped to one test dataset via a marker in the physical URI,
+// and to an exact number of windows, so no other test or dataset is paused.
+static bool LanceFenceTestBarrier(const string &identity, idx_t &expected) {
+  const char *env = std::getenv("LANCE_FENCE_TEST_BARRIER");
+  if (!env || !*env) {
+    return false;
+  }
+  string spec(env);
+  auto sep = spec.rfind(':');
+  if (sep == string::npos) {
+    return false;
+  }
+  auto marker = spec.substr(0, sep);
+  if (marker.empty() || !StringUtil::Contains(identity, marker)) {
+    return false;
+  }
+  try {
+    expected = std::stoull(spec.substr(sep + 1));
+  } catch (const std::exception &) {
+    return false;
+  }
+  return expected > 0;
+}
+
+void LanceFenceTestWriterWindow(ClientContext &context,
+                                const string &identity) {
+  idx_t expected;
+  if (!LanceFenceTestBarrier(identity, expected)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  unique_lock<mutex> guard(fence->test_lock);
+  if (fence->test_windows_opened >= expected) {
+    return;
+  }
+  auto generation = ++fence->test_windows_opened;
+  fence->test_open_windows++;
+  fence->test_cv.notify_all();
+  bool conflicted =
+      fence->test_cv.wait_for(guard, std::chrono::seconds(15), [&] {
+        return fence->test_conflicts >= generation;
+      });
+  fence->test_open_windows--;
+  if (!conflicted) {
+    throw InternalException("fence test barrier: no destructive cleanup was "
+                            "attempted in a pre-publication window");
+  }
+}
+
+void LanceFenceTestCleanupArrive(ClientContext &context,
+                                 const string &identity) {
+  idx_t expected;
+  if (!LanceFenceTestBarrier(identity, expected)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  unique_lock<mutex> guard(fence->test_lock);
+  if (fence->test_windows_opened >= expected ||
+      fence->test_arrivals >= expected) {
+    return;
+  }
+  // Each cleanup claims exactly one window generation, so the ordering does
+  // not depend on which concurrentloop thread starts first. Surplus cleanups
+  // run normally after both windows have been observed.
+  auto generation = fence->test_arrivals++;
+  fence->test_cv.wait_for(guard, std::chrono::seconds(15), [&] {
+    return fence->test_windows_opened > generation;
+  });
+}
+
+void LanceWriteFenceEntry::NotifyTestConflict(const string &identity) {
+  idx_t expected;
+  if (!LanceFenceTestBarrier(identity, expected)) {
+    return;
+  }
+  lock_guard<mutex> guard(test_lock);
+  if (test_open_windows > 0 && test_conflicts < test_windows_opened &&
+      test_conflicts < expected) {
+    test_conflicts++;
+  }
+  test_cv.notify_all();
 }
 
 // Object-store URLs are already absolute identities. Local paths need the same
@@ -129,6 +216,7 @@ void LanceWriteFenceEntry::ReserveCleanup(const string &cache_key,
     }
   }
   if (conflict) {
+    NotifyTestConflict(physical_uri);
     // Keep the #410 contract: the rejection aborts the transaction it runs in.
     throw InvalidInputException(
         "delete_unverified cannot run while a transaction has uncommitted "

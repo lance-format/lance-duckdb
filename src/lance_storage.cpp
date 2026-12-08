@@ -2732,6 +2732,13 @@ public:
       }
     }
 
+    // Window between removing pending state and publishing the manifest: the
+    // ticket now lives in `appends`, so cleanup must be kept out until the
+    // commit calls below have returned.
+    if (!appends.empty()) {
+      LanceFenceTestWriterWindow(context, appends.front().path);
+    }
+
     for (auto &pending : appends) {
       vector<const char *> key_ptrs;
       vector<const char *> value_ptrs;

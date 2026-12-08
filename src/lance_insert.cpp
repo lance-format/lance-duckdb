@@ -16,6 +16,7 @@
 #include "lance_returning.hpp"
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -223,6 +224,11 @@ public:
                           LanceFormatErrorSuffix());
       }
     }
+
+    // Window between the first file write and pending-state registration: the
+    // ticket lives in gstate, not in the transaction, so cleanup must be kept
+    // out until RegisterLancePendingAppend has taken ownership.
+    LanceFenceTestWriterWindow(context, gstate.open_path);
 
     RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
                                std::move(gstate.option_keys),

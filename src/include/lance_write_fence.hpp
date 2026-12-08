@@ -3,6 +3,8 @@
 #include "duckdb.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <condition_variable>
+
 namespace duckdb {
 
 class LanceTableEntry;
@@ -54,6 +56,8 @@ public:
 
 private:
   friend class LanceWriteFenceTicket;
+  friend void LanceFenceTestWriterWindow(ClientContext &, const string &);
+  friend void LanceFenceTestCleanupArrive(ClientContext &, const string &);
 
   void ReserveWriter(const string &cache_key, bool authoritative,
                      const string &physical_uri);
@@ -74,6 +78,17 @@ private:
   idx_t unknown_identity_writers = 0;
   unordered_map<string, idx_t> writers;
   unordered_map<string, idx_t> physical_writers;
+
+  // Test-only deterministic ordering of the two pre-publication windows. Kept
+  // under a separate mutex so ReserveCleanup can notify a waiting writer while
+  // still holding `lock`. Enabled only by LANCE_FENCE_TEST_BARRIER.
+  mutex test_lock;
+  std::condition_variable test_cv;
+  idx_t test_windows_opened = 0;
+  idx_t test_conflicts = 0;
+  idx_t test_arrivals = 0;
+  idx_t test_open_windows = 0;
+  void NotifyTestConflict(const string &identity);
 };
 
 shared_ptr<LanceWriteFenceEntry>
@@ -105,5 +120,14 @@ LanceWriteTicketPtr LanceAcquireCleanupTicket(ClientContext &context,
                                               const string &cache_key,
                                               bool authoritative,
                                               const string &physical_uri);
+
+// Deterministic ordering for sqllogictest, enabled by
+// LANCE_FENCE_TEST_BARRIER=<uri-marker>:<window-count>. A writer announces a
+// pre-publication window and waits for one destructive cleanup to be rejected;
+// each cleanup waits for its own window generation. Both calls are no-ops when
+// the variable is unset and affect only identities containing the marker.
+void LanceFenceTestWriterWindow(ClientContext &context, const string &identity);
+void LanceFenceTestCleanupArrive(ClientContext &context,
+                                 const string &identity);
 
 } // namespace duckdb
