@@ -1182,7 +1182,27 @@ Returns:
 
 Notes:
 - Cleanup is best-effort: a file that cannot be deleted is counted in `failed_deletes` and left in place for a later run instead of failing the statement.
-- Executing cleanup with `delete_unverified = true` removes unreferenced data and index files regardless of age, including those of writes that have not committed. Run it only when nothing else is writing to the dataset. The extension fences the whole operation against writes to the same dataset in this database instance: from a writer's first file write until its `COMMIT` publishes the manifest, including `CREATE TABLE`/CTAS, `COPY`, DML, index changes, maintenance writes (`OPTIMIZE`, `ALTER INDEX ... OPTIMIZE`) and schema evolution (`ADD COLUMN` with an expression, `ALTER COLUMN TYPE`). A pending write to a different dataset no longer blocks cleanup, and a cleanup on one dataset no longer blocks writes to another, provided both sides have a known physical identity. Cleanup targets given as a catalog table are matched by their canonical dataset identity; a target given only as a path is checked against every active write, because its spelling may alias another dataset. A writer known only by a path spelling (such as `COPY`) has no catalog identity, so a table-bound cleanup also fails closed while one is active. Writers and cleanup also carry the canonical physical dataset URI. Local paths, `file://` spellings, `..` components and symlinks resolve to the same URI through Lance's local snapshot identity, independent of attachment spelling, credentials and secret snapshots, so two bindings of the same dataset still conflict. Object-store URLs cannot be proven equivalent locally: their spelling must match exactly, and bindings whose equivalence is unknown are treated as unknown identities, which excludes every Lance write in the instance for the duration of a destructive cleanup (and every pending write excludes cleanup). The same instance-wide exclusion applies to a REST-namespace table whose physical location is only known after a namespace describe, and to REST `CREATE OR REPLACE` admissions, which reserve the writer side before changing namespace state. To avoid unsafe concurrent cleanup, use one binding spelling, keep object-store cleanup and writes apart in time, and wait for the operation to finish. The rejection aborts the transaction it runs in, so a following `COMMIT` rolls that transaction back. A read-only preview with `dry_run = true` is allowed while writes are pending. Coordination with writers in other processes still requires a native Lance protocol.
+- Cleanup with `delete_unverified = true` removes unreferenced data and index
+  files regardless of age, including files from uncommitted writes. Within one
+  DuckDB instance, only one such cleanup can run at a time. While cleanup is
+  running, a Lance write can start only if both targets resolve to different
+  local datasets, even when cleanup specifies its target by path. Local paths,
+  `file://` URLs, `..` components, and symlinks that resolve to the same dataset
+  still conflict. Cleanup by path fails if any Lance write is active. Cleanup
+  by catalog table can start alongside active writes only if each write is
+  bound to a catalog table whose local dataset is known to differ from the
+  cleanup target. An active `COPY ... (FORMAT lance)` therefore blocks
+  table-bound cleanup even when it writes to a different local dataset.
+  Object-store URLs and REST namespace tables have unknown dataset identities
+  for these checks. Cleanup targeting either rejects all Lance writes in the
+  instance. An active write to either, including REST `CREATE OR REPLACE TABLE`,
+  prevents destructive cleanup anywhere in the instance. These restrictions
+  cover writes in progress and writes awaiting `COMMIT`, including DML,
+  `CREATE TABLE` and CTAS, index changes, maintenance writes, and schema changes
+  that rewrite data. A conflict aborts the transaction that encounters it, so a
+  following `COMMIT` rolls back that transaction. A read-only preview with
+  `dry_run = true` is allowed while writes are pending. Coordinate separately
+  with Lance writers outside the DuckDB instance.
 
 ### `ALTER INDEX ... OPTIMIZE` and `ALTER TABLE ... OPTIMIZE INDEXES`
 
