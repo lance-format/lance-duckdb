@@ -1376,3 +1376,110 @@ ORDER BY s.id
 ----
 49
 50
+
+# EXPLAIN ANALYZE forwards projected columns for KNN and omits unrequested
+# search columns (vector_column / text_column) from output projection and
+# post-index take scans.
+statement ok
+COPY (
+  SELECT
+    range::BIGINT AS id,
+    'doc ' || range::VARCHAR || ' puppy rocket' AS body,
+    [(range % 16)::FLOAT, ((range + 3) % 16)::FLOAT, 1.0::FLOAT, 0.5::FLOAT]::FLOAT[4] AS vec
+  FROM range(256)
+) TO '{TEST_DIR}/search_proj_pruning.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+CREATE INDEX idx_proj_vec
+ON '{TEST_DIR}/search_proj_pruning.lance' (vec)
+USING IVF_FLAT WITH (num_partitions = 2, metric_type = 'l2');
+
+statement ok
+CREATE INDEX idx_proj_fts
+ON '{TEST_DIR}/search_proj_pruning.lance' (body)
+USING INVERTED;
+
+# Indexed KNN selecting only id: Lance Plan takes only [id] and never projects
+# the unrequested body or vec columns.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id
+FROM lance_vector_search(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'vec',
+  [1.0, 4.0, 1.0, 0.5]::FLOAT[4],
+  k = 5,
+  nprobs = 2
+);
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*projection=\[id\][\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id
+FROM lance_vector_search(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'vec',
+  [1.0, 4.0, 1.0, 0.5]::FLOAT[4],
+  k = 5,
+  nprobs = 2
+);
+----
+analyzed_plan	<!REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*(ProjectionExec: expr=\[[^\]]*(vec|body)[^\]]*\]|projection=\[[^\]]*(vec|body)[^\]]*\])[\s\S]*
+
+# Flat KNN selecting only id: outer ProjectionExec omits vec and body, while
+# the post-top-k take reads only [id].
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id
+FROM lance_vector_search(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'vec',
+  [1.0, 4.0, 1.0, 0.5]::FLOAT[4],
+  k = 5,
+  use_index = false
+);
+----
+analyzed_plan	<!REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*(ProjectionExec: expr=\[[^\]]*(vec|body)[^\]]*\]|projection=\[[^\]]*body[^\]]*\])[\s\S]*
+
+# Indexed KNN selecting only _distance (no base columns): EXPLAIN ANALYZE
+# preserves the empty base-column projection instead of falling back to all
+# base columns.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT count(_distance)
+FROM lance_vector_search(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'vec',
+  [1.0, 4.0, 1.0, 0.5]::FLOAT[4],
+  k = 5,
+  nprobs = 2
+);
+----
+analyzed_plan	<!REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*(ProjectionExec: expr=\[[^\]]*(id|vec|body)[^\]]*\]|projection=\[[^\]]*(id|vec|body)[^\]]*\])[\s\S]*
+
+# Indexed FTS selecting only id: Lance Plan takes only [id] and never projects
+# the unrequested body or vec columns.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id
+FROM lance_fts(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'body',
+  'puppy',
+  k = 5
+);
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*projection=\[id\][\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id
+FROM lance_fts(
+  '{TEST_DIR}/search_proj_pruning.lance',
+  'body',
+  'puppy',
+  k = 5
+);
+----
+analyzed_plan	<!REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*(ProjectionExec: expr=\[[^\]]*(vec|body)[^\]]*\]|projection=\[[^\]]*(vec|body)[^\]]*\])[\s\S]*

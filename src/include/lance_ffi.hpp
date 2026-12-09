@@ -467,6 +467,7 @@ const char *lance_explain_knn_scan_ir(void *dataset, const char *vector_column,
                                       LanceKnnQuery query, uint64_t k,
                                       uint64_t nprobes, uint64_t refine_factor,
                                       uint64_t ef, const char *distance_type,
+                                      const char **columns, size_t columns_len,
                                       const uint8_t *filter_ir,
                                       size_t filter_ir_len, uint8_t prefilter,
                                       uint8_t use_index, uint8_t verbose);

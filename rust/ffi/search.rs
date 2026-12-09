@@ -145,7 +145,6 @@ fn fts_scanner(
     let fts_query = build_fts_query(text_column, query)
         .map_err(|err| FfiError::new(code, format!("fts query: {err}")))?
         .limit(Some(k_i64));
-    projection_columns.extend(fts_query.columns());
     projection_columns.push(SCORE_COLUMN.to_string());
     projection_columns.push(ROW_ID_COLUMN.to_string());
 
