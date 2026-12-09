@@ -548,7 +548,78 @@ void CoerceSchemaRecursive(ArrowSchema *schema, SchemaOverride &state) {
   CoerceSchemaRecursive(schema->dictionary, state);
 }
 
+// Arrow C Data Interface metadata is a flat int32-prefixed key/value list.
+// Re-serializing it through DuckDB's ArrowSchemaMetadata is not lossless: its
+// parsing constructor inserts empty ARROW:extension:* keys, which Lance reads
+// as an extension type and then rejects against a plain Arrow field on write.
+static unsafe_unique_array<char> SerializeArrowMetadata(const char *metadata,
+                                                        const string &key,
+                                                        const string &value) {
+  vector<pair<string, string>> options;
+  if (metadata) {
+    const char *ptr = metadata;
+    int32_t count;
+    memcpy(&count, ptr, sizeof(count));
+    ptr += sizeof(count);
+    for (int32_t i = 0; i < count; i++) {
+      int32_t key_len;
+      memcpy(&key_len, ptr, sizeof(key_len));
+      ptr += sizeof(key_len);
+      string option_key(ptr, key_len);
+      ptr += key_len;
+      int32_t value_len;
+      memcpy(&value_len, ptr, sizeof(value_len));
+      ptr += sizeof(value_len);
+      string option_value(ptr, value_len);
+      ptr += value_len;
+      if (option_key != key) {
+        options.emplace_back(std::move(option_key), std::move(option_value));
+      }
+    }
+  }
+  options.emplace_back(key, value);
+  idx_t size = sizeof(int32_t);
+  for (auto &option : options) {
+    size += 2 * sizeof(int32_t) + option.first.size() + option.second.size();
+  }
+  auto buffer = make_unsafe_uniq_array<char>(size);
+  char *ptr = buffer.get();
+  int32_t count = static_cast<int32_t>(options.size());
+  memcpy(ptr, &count, sizeof(count));
+  ptr += sizeof(count);
+  for (auto &option : options) {
+    int32_t key_len = static_cast<int32_t>(option.first.size());
+    memcpy(ptr, &key_len, sizeof(key_len));
+    ptr += sizeof(key_len);
+    memcpy(ptr, option.first.c_str(), key_len);
+    ptr += key_len;
+    int32_t value_len = static_cast<int32_t>(option.second.size());
+    memcpy(ptr, &value_len, sizeof(value_len));
+    ptr += sizeof(value_len);
+    memcpy(ptr, option.second.c_str(), value_len);
+    ptr += value_len;
+  }
+  return buffer;
+}
+
 } // namespace
+
+LanceArrowFieldMetadataOverride::~LanceArrowFieldMetadataOverride() {
+  for (auto &entry : entries) {
+    entry.schema->metadata = entry.original_metadata;
+  }
+}
+
+void LanceArrowFieldMetadataOverride::Set(ArrowSchema &field, const string &key,
+                                          const string &value) {
+  Entry entry;
+  entry.schema = &field;
+  entry.original_metadata = field.metadata;
+  entry.replacement_metadata =
+      SerializeArrowMetadata(field.metadata, key, value);
+  field.metadata = entry.replacement_metadata.get();
+  entries.push_back(std::move(entry));
+}
 
 bool LanceArrowSchemaNeedsCoercion(const ArrowSchema *schema) {
   return SchemaNeedsRewrite(schema);

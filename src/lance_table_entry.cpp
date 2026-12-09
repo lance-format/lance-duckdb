@@ -609,6 +609,16 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
       }
       auto blob_flags = LanceBlobFlagsForTypes(types);
 
+      // Publish the DuckDB default with the new field itself: the native schema
+      // change is the only commit, so no version ever exposes the column
+      // without its default. Keep the serialized metadata alive until the FFI
+      // call has imported it.
+      LanceArrowFieldMetadataOverride metadata_override;
+      if (has_default) {
+        metadata_override.Set(*new_schema_root.arrow_schema.children[0],
+                              "duckdb_default_expr", default_sql);
+      }
+
       auto rc = lance_dataset_add_columns(
           dataset.get(), &new_schema_root.arrow_schema,
           expr_ptrs.empty() ? nullptr : expr_ptrs.data(), expr_ptrs.size(), 0,
@@ -618,19 +628,6 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
                           display_uri + LanceFormatErrorSuffix());
       }
 
-      // Best-effort persistence of DuckDB column defaults in Lance field
-      // metadata. Re-open the dataset after schema evolution so the new field
-      // is visible to the metadata updater.
-      dataset.reset();
-      if (has_default) {
-        string reopen_uri;
-        dataset.reset(LanceOpenDatasetForTable(context, *this, reopen_uri));
-        if (dataset) {
-          (void)lance_dataset_update_field_metadata(
-              dataset.get(), add.new_column.Name().c_str(),
-              "duckdb_default_expr", default_sql.c_str());
-        }
-      }
       break;
     }
     case AlterTableType::REMOVE_COLUMN: {

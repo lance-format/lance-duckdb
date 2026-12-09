@@ -47,7 +47,28 @@ SELECT version FROM lance_versions('ns.main.t');
 1
 
 statement ok
+SET VARIABLE before_literal = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+statement ok
+CREATE TEMP TABLE manifests_before AS
+  SELECT filename FROM read_blob('{TEST_DIR}/add_column_atomicity/t.lance/_versions/*.manifest');
+
+statement ok
 ALTER TABLE ns.t ADD COLUMN literal INTEGER DEFAULT '42'::INTEGER;
+
+# The default is published with the new field, not by a second best-effort commit.
+query I
+SELECT max(version) - getvariable('before_literal') FROM lance_versions('ns.main.t');
+----
+1
+
+query I
+SELECT count(*)
+FROM read_blob('{TEST_DIR}/add_column_atomicity/t.lance/_versions/*.manifest')
+WHERE filename NOT IN (SELECT filename FROM manifests_before)
+  AND NOT contains(hex(content), '6475636B64625F64656661756C745F65787072');
+----
+0
 
 statement ok
 ALTER TABLE ns.t ALTER COLUMN literal SET NOT NULL;
@@ -58,12 +79,65 @@ SELECT id, literal FROM ns.t;
 11	42
 
 statement ok
+SET VARIABLE before_direct = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+statement ok
 ALTER TABLE ns.t ADD COLUMN IF NOT EXISTS direct INTEGER DEFAULT (4 + 2);
+
+# The expression backfill uses the same single-publication contract.
+query I
+SELECT max(version) - getvariable('before_direct') FROM lance_versions('ns.main.t');
+----
+1
 
 query I
 SELECT direct FROM ns.t;
 ----
 6
+
+statement ok
+INSERT INTO ns.t (id) VALUES (12);
+
+query II
+SELECT literal, direct FROM ns.t WHERE id = 12;
+----
+42	6
+
+statement ok
+CREATE TABLE ns.created (id INTEGER, w INTEGER DEFAULT 42);
+
+query I
+SELECT count(*) FROM lance_versions('ns.main.created');
+----
+1
+
+query I
+SELECT count(*)
+FROM read_blob('{TEST_DIR}/add_column_atomicity/created.lance/_versions/*.manifest')
+WHERE NOT contains(hex(content), '6475636B64625F64656661756C745F65787072');
+----
+0
+
+statement ok
+INSERT INTO ns.created (id) VALUES (1);
+
+query I
+SELECT w FROM ns.created;
+----
+42
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/add_column_atomicity' AS ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 'created'
+  AND column_name = 'w' AND column_default IS NOT NULL;
+----
+1
 
 statement ok
 DETACH ns;

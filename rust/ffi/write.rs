@@ -995,11 +995,14 @@ fn build_output_schema(
             _ => return Err("vector column has unexpected data type".to_string()),
         };
         let dim_i32 = i32::try_from(conv.dim).map_err(|_| "vector dim is too large".to_string())?;
-        let converted = Arc::new(Field::new(
-            original.name(),
-            DataType::FixedSizeList(child_field, dim_i32),
-            original.is_nullable(),
-        ));
+        let converted = Arc::new(
+            Field::new(
+                original.name(),
+                DataType::FixedSizeList(child_field, dim_i32),
+                original.is_nullable(),
+            )
+            .with_metadata(original.metadata().clone()),
+        );
         fields[idx] = reference
             .and_then(|reference| reference.iter().find(|f| f.name() == converted.name()))
             .and_then(|stored| align_extension_type(&converted, stored))
@@ -1018,7 +1021,10 @@ fn build_output_schema(
             }
         }
     }
-    Ok(Arc::new(Schema::new(fields)))
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        blob_schema.metadata().clone(),
+    )))
 }
 
 fn convert_record_batch(

@@ -132,6 +132,9 @@ jobs:
       - name: Check directory time travel across a root change
         run: python3 test/scripts/check_directory_time_travel.py --library build/release/src/libduckdb.so
 
+      - name: Check ADD COLUMN default atomicity
+        run: python3 test/scripts/check_add_column_default_atomic.py --library build/release/src/libduckdb.so
+
   test_s3:
     name: Test S3 (MinIO)
     runs-on: ubuntu-24.04
