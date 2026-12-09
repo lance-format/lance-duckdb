@@ -109,6 +109,7 @@ jobs:
       - name: Run tests
         env:
           LANCE_FENCE_TEST_BARRIER: "fence_windows:2"
+          LANCE_FENCE_CLEANUP_HOLD: "fence_hold:8"
         run: |
           set -o pipefail
           ./build/release/test/unittest "test/*" 2>&1 | tee test-results.log
@@ -195,6 +196,7 @@ jobs:
         env:
           LANCE_TEST_S3: "1"
           LANCE_FENCE_TEST_BARRIER: "fence_windows:2"
+          LANCE_FENCE_CLEANUP_HOLD: "fence_hold:8"
         run: |
           set -o pipefail
           ./build/release/test/unittest "test/*" 2>&1 | tee test-results.log

@@ -290,10 +290,13 @@ concurrentloop threadid 0 3
 
 loop i 0 4
 
+# Concurrent ALTERs can also hit DuckDB's catalog conflict before the fence
+# is reached; that is an expected outcome of the same-dataset race, not a
+# cleanup that ran while a schema change was publishing.
 statement maybe
 ALTER TABLE vac_ns.main.t ADD COLUMN c{threadid}_{i} BIGINT
 ----
-<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database|Lance table changed concurrently; retry ALTER).*
 
 statement maybe
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)

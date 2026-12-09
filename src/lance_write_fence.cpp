@@ -5,6 +5,7 @@
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
+#include "lance_ffi.hpp"
 #include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
 
@@ -100,6 +101,126 @@ void LanceFenceTestCleanupArrive(ClientContext &context,
   });
 }
 
+// Only a cleanup on an identity carrying the marker arms the barrier, so
+// setting the variable in CI cannot pause unrelated tests. Once armed, every
+// writer of that database instance participates, letting the test prove that
+// a second, differently spelled dataset is not excluded by the cleanup.
+static bool ParseLanceFenceTestHold(string &marker, idx_t &expected) {
+  const char *env = std::getenv("LANCE_FENCE_CLEANUP_HOLD");
+  if (!env || !*env) {
+    return false;
+  }
+  string spec(env);
+  auto sep = spec.rfind(':');
+  if (sep == string::npos) {
+    return false;
+  }
+  marker = spec.substr(0, sep);
+  if (marker.empty()) {
+    return false;
+  }
+  try {
+    expected = std::stoull(spec.substr(sep + 1));
+  } catch (const std::exception &) {
+    return false;
+  }
+  return expected > 0;
+}
+
+void LanceFenceTestCleanupArm(ClientContext &context, const string &identity) {
+  string marker;
+  idx_t expected;
+  if (!ParseLanceFenceTestHold(marker, expected) ||
+      !StringUtil::Contains(identity, marker)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  lock_guard<mutex> guard(fence->test_lock);
+  if (!fence->test_hold_completed) {
+    fence->test_hold_armed = true;
+  }
+}
+
+void LanceFenceTestCleanupHold(ClientContext &context, const string &identity) {
+  string marker;
+  idx_t expected;
+  if (!ParseLanceFenceTestHold(marker, expected) ||
+      !StringUtil::Contains(identity, marker)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  unique_lock<mutex> guard(fence->test_lock);
+  if (fence->test_hold_completed || !fence->test_hold_armed) {
+    return;
+  }
+  // The ticket is already reserved. Release the writers that had to wait for
+  // this point, then keep the ticket until enough of both datasets' writers
+  // have made their reservation decision against it.
+  fence->test_writers_go = true;
+  fence->test_cv.notify_all();
+  bool covered = fence->test_cv.wait_for(guard, std::chrono::seconds(15), [&] {
+    return fence->test_writer_departures >= expected &&
+           fence->test_writer_identities.size() >= 2;
+  });
+  fence->test_writers_go = false;
+  fence->test_hold_completed = true;
+  fence->test_cv.notify_all();
+  if (!covered) {
+    throw InternalException("fence test hold: writers did not reserve while "
+                            "destructive cleanup held its ticket");
+  }
+}
+
+void LanceFenceTestWriterArrive(ClientContext &context,
+                                const string &identity) {
+  string marker;
+  idx_t expected;
+  if (!ParseLanceFenceTestHold(marker, expected)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  unique_lock<mutex> guard(fence->test_lock);
+  // Setup writes before any cleanup and every test without an armed cleanup
+  // are unaffected: the barrier is armed at the start of the cleanup path.
+  if (fence->test_hold_completed || !fence->test_hold_armed) {
+    return;
+  }
+  fence->test_writer_arrivals++;
+  fence->test_writer_identities.insert(identity);
+  fence->test_cv.notify_all();
+  if (!fence->test_cv.wait_for(guard, std::chrono::seconds(15), [&] {
+        return fence->test_writers_go || fence->test_hold_completed;
+      })) {
+    throw InternalException("fence test hold: cleanup did not reserve its "
+                            "ticket before the writers");
+  }
+}
+
+void LanceFenceTestWriterDepart(ClientContext &context,
+                                const string &identity) {
+  (void)identity;
+  string marker;
+  idx_t expected;
+  if (!ParseLanceFenceTestHold(marker, expected)) {
+    return;
+  }
+  auto fence = GetOrCreateLanceWriteFence(context);
+  lock_guard<mutex> guard(fence->test_lock);
+  if (fence->test_hold_armed && !fence->test_hold_completed) {
+    fence->test_writer_departures++;
+  }
+  fence->test_cv.notify_all();
+}
+
+bool LanceWriteFenceEntry::IdentitiesConflict(const string &cleanup_uri,
+                                              const string &writer_uri) {
+  // The canonical physical URI is credentials-, spelling- and
+  // attachment-independent, so it decides equivalence in both directions.
+  // An identity that cannot be proven (REST namespace, object store) excludes
+  // every writer rather than trusting a cache key.
+  return cleanup_uri.empty() || writer_uri.empty() || cleanup_uri == writer_uri;
+}
+
 void LanceWriteFenceEntry::NotifyTestConflict(const string &identity) {
   idx_t expected;
   if (!LanceFenceTestBarrier(identity, expected)) {
@@ -113,19 +234,24 @@ void LanceWriteFenceEntry::NotifyTestConflict(const string &identity) {
   test_cv.notify_all();
 }
 
-// Object-store URLs are already absolute identities. Local paths need the same
-// canonicalization DuckDB uses for file access, so two attachments with
-// different spellings (or through a symlink) name one physical dataset.
+// Use Lance's own local URI equivalence: uri_to_url -> to_file_path ->
+// canonicalize, the same identity the directory namespace uses for statement
+// snapshots. A plain path, file://, .. components and symlinks name one
+// dataset. Object-store spellings cannot be proven equivalent without the
+// storage options that select their provider, so they stay unknown: both
+// directions then fall back to instance-wide exclusion.
 static string NormalizeFenceUri(ClientContext &context, const string &uri) {
+  (void)context;
   auto normalized = LanceNormalizeS3Scheme(uri);
-  if (normalized.find("://") != string::npos) {
-    return normalized;
+  bool local = normalized.find("://") == string::npos ||
+               StringUtil::StartsWith(normalized, "file:");
+  if (!local) {
+    return {};
   }
-  try {
-    return FileSystem::GetFileSystem(context).CanonicalizePath(normalized);
-  } catch (const std::exception &) {
-    return normalized;
-  }
+  unique_ptr<const char, decltype(&lance_free_string)> value(
+      lance_directory_snapshot_root(normalized.c_str(), true),
+      lance_free_string);
+  return value ? string(value.get()) : string();
 }
 
 string LanceFencePhysicalUriForTable(ClientContext &context,
@@ -178,7 +304,8 @@ void LanceWriteFenceEntry::ReserveWriter(const string &cache_key,
                                          bool authoritative,
                                          const string &physical_uri) {
   lock_guard<mutex> guard(lock);
-  if (active_cleanups > 0) {
+  if (active_cleanups > 0 &&
+      IdentitiesConflict(active_cleanup_uri, physical_uri)) {
     throw InvalidInputException("A Lance write cannot start while "
                                 "delete_unverified cleanup is running");
   }
@@ -223,6 +350,7 @@ void LanceWriteFenceEntry::ReserveCleanup(const string &cache_key,
         "Lance writes");
   }
   active_cleanups++;
+  active_cleanup_uri = physical_uri;
 }
 
 void LanceWriteFenceEntry::Release(const string &cache_key, bool cleanup,
@@ -231,6 +359,9 @@ void LanceWriteFenceEntry::Release(const string &cache_key, bool cleanup,
   lock_guard<mutex> guard(lock);
   if (cleanup) {
     active_cleanups--;
+    if (active_cleanups == 0) {
+      active_cleanup_uri.clear();
+    }
     return;
   }
   if (!authoritative) {
@@ -254,9 +385,18 @@ LanceWriteTicketPtr LanceAcquireWriteTicket(ClientContext &context,
                                             const string &cache_key,
                                             bool authoritative,
                                             const string &physical_uri) {
-  return shared_ptr<LanceWriteFenceTicket>(
-      new LanceWriteFenceTicket(GetOrCreateLanceWriteFence(context), cache_key,
-                                false, authoritative, physical_uri));
+  auto identity = physical_uri.empty() ? cache_key : physical_uri;
+  LanceFenceTestWriterArrive(context, identity);
+  try {
+    auto ticket = shared_ptr<LanceWriteFenceTicket>(new LanceWriteFenceTicket(
+        GetOrCreateLanceWriteFence(context), cache_key, false, authoritative,
+        physical_uri));
+    LanceFenceTestWriterDepart(context, identity);
+    return ticket;
+  } catch (...) {
+    LanceFenceTestWriterDepart(context, identity);
+    throw;
+  }
 }
 
 LanceWriteTicketPtr LanceAcquireCleanupTicket(ClientContext &context,

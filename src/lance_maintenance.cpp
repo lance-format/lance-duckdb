@@ -298,6 +298,10 @@ static void LanceMaintenanceFunc(ClientContext &context,
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
 
   auto target = bind_data.dataset_ref.Resolve(context);
+  // Arm before any ticket is reserved, so a cleanup-first test can hold the
+  // cleanup ticket deterministically even on the connections that only run a
+  // non-destructive cleanup.
+  LanceFenceTestCleanupArm(context, target.path);
   // delete_unverified lists data files with no age cutoff, so it would delete
   // the files of a write that has not published its manifest yet. Fence the
   // whole operation against writers of this dataset identity. COMPACT and
@@ -320,6 +324,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
       LanceFenceTestCleanupArrive(context, physical_uri);
       cleanup_ticket = LanceAcquireCleanupTicket(
           context, cache_key, target.table != nullptr, physical_uri);
+      LanceFenceTestCleanupHold(context, physical_uri);
     } else {
       write_ticket = LanceAcquireWriteTicket(
           context, cache_key, target.table != nullptr,

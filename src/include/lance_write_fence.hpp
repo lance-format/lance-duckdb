@@ -58,6 +58,10 @@ private:
   friend class LanceWriteFenceTicket;
   friend void LanceFenceTestWriterWindow(ClientContext &, const string &);
   friend void LanceFenceTestCleanupArrive(ClientContext &, const string &);
+  friend void LanceFenceTestCleanupArm(ClientContext &, const string &);
+  friend void LanceFenceTestCleanupHold(ClientContext &, const string &);
+  friend void LanceFenceTestWriterArrive(ClientContext &, const string &);
+  friend void LanceFenceTestWriterDepart(ClientContext &, const string &);
 
   void ReserveWriter(const string &cache_key, bool authoritative,
                      const string &physical_uri);
@@ -66,11 +70,15 @@ private:
   void Release(const string &cache_key, bool cleanup, bool authoritative,
                const string &physical_uri);
 
+  static bool IdentitiesConflict(const string &cleanup_uri,
+                                 const string &writer_uri);
+
   mutex lock;
-  // Cleanup is exclusive: a single destructive cleanup runs at a time. A
-  // writer is blocked by any cleanup in flight, because a path-spelled
-  // cleanup target may alias a dataset that a writer knows by another key.
+  // Cleanup is exclusive: a single destructive cleanup runs at a time. Its
+  // physical identity is stored so a writer is only rejected when both sides
+  // name the same dataset; an identity that cannot be proven fails closed.
   idx_t active_cleanups = 0;
+  string active_cleanup_uri;
   // A writer whose key was built from a path spelling has no catalog identity:
   // its key may disagree with a namespace or secret-scoped cleanup key for the
   // same physical dataset. Authoritative cleanup fails closed against these.
@@ -88,6 +96,14 @@ private:
   idx_t test_conflicts = 0;
   idx_t test_arrivals = 0;
   idx_t test_open_windows = 0;
+  // LANCE_FENCE_CLEANUP_HOLD: hold a destructive cleanup while writers reserve
+  // the other side, so cleanup-first ordering is deterministic.
+  bool test_hold_armed = false;
+  bool test_writers_go = false;
+  bool test_hold_completed = false;
+  idx_t test_writer_arrivals = 0;
+  idx_t test_writer_departures = 0;
+  unordered_set<string> test_writer_identities;
   void NotifyTestConflict(const string &identity);
 };
 
@@ -129,5 +145,16 @@ LanceWriteTicketPtr LanceAcquireCleanupTicket(ClientContext &context,
 void LanceFenceTestWriterWindow(ClientContext &context, const string &identity);
 void LanceFenceTestCleanupArrive(ClientContext &context,
                                  const string &identity);
+
+// Deterministic cleanup-first ordering, enabled by
+// LANCE_FENCE_CLEANUP_HOLD=<uri-marker>:<writer-count>. Arm before taking the
+// cleanup ticket: writers reaching the marked datasets then wait until the
+// ticket is held. Hold returns only after that many writers have reserved
+// against the live ticket, from at least two distinct physical datasets.
+// Only identities containing the marker participate; no-ops when unset.
+void LanceFenceTestCleanupArm(ClientContext &context, const string &identity);
+void LanceFenceTestCleanupHold(ClientContext &context, const string &identity);
+void LanceFenceTestWriterArrive(ClientContext &context, const string &identity);
+void LanceFenceTestWriterDepart(ClientContext &context, const string &identity);
 
 } // namespace duckdb

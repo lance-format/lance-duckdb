@@ -1252,6 +1252,11 @@ public:
     string dataset_path;
     vector<string> option_keys;
     vector<string> option_values;
+    // For REST namespaces the ticket is taken before any DROP/declaration and
+    // retained until the empty writer publishes. Its physical location is
+    // unknown until the namespace describes the table, so it is deliberately
+    // an unknown-identity, path-derived reservation that fails closed.
+    LanceWriteTicketPtr write_ticket;
 
     if (rest_ns) {
       unordered_map<string, Value> overrides;
@@ -1290,6 +1295,9 @@ public:
         throw IOException("Lance table already exists: " + table_id_for_ops);
       }
       CheckLanceTableColumns(context, create_info.columns);
+      write_ticket = LanceAcquireWriteTicket(
+          context, "namespace|" + rest_ns->endpoint + "|" + table_id_for_ops,
+          false, "");
       if (create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT &&
           exists) {
         string drop_error;
@@ -1379,11 +1387,13 @@ public:
     // so destructive cleanup must not interleave with CREATE TABLE either.
     // The target has no catalog entry yet, so use the resolved path identity
     // and let cleanup fail closed on path-derived writers.
-    auto write_ticket = LanceAcquireWriteTicket(
-        context,
-        LanceBuildResolvedPathDatasetCacheKey(dataset_path, option_keys,
-                                              option_values),
-        false, LanceFencePhysicalUriForPath(context, dataset_path));
+    if (!write_ticket) {
+      write_ticket = LanceAcquireWriteTicket(
+          context,
+          LanceBuildResolvedPathDatasetCacheKey(dataset_path, option_keys,
+                                                option_values),
+          false, LanceFencePhysicalUriForPath(context, dataset_path));
+    }
 
     auto *writer = lance_open_writer_with_storage_options(
         dataset_path.c_str(), mode.c_str(),
@@ -2201,8 +2211,15 @@ public:
                                         state->column_types,
                                         state->column_names, props);
           LanceNormalizeArrowListFieldNames(&state->schema_root.arrow_schema);
-          // Reject before the overwrite below drops the REST table.
+          // Reject before the overwrite below drops the REST table. The
+          // namespace DROP/declaration is irreversible for DuckDB rollback,
+          // so admit the writer side of the fence before either happens.
           CheckLanceWriteSchema(state->schema_root.arrow_schema);
+          state->write_ticket = LanceAcquireWriteTicket(
+              context,
+              "namespace|" + state->endpoint + "|" + state->namespace_id + "|" +
+                  state->table_name,
+              false, "");
 
           unordered_map<string, Value> overrides;
           if (!state->bearer_token_override.empty()) {
@@ -2277,11 +2294,6 @@ public:
           auto blob_flags = LanceBlobFlagsForTypes(state->column_types);
           // The writer is opened in GetGlobalSinkState and finished in
           // Finalize; the global state owns the ticket across both.
-          state->write_ticket = LanceAcquireWriteTicket(
-              context,
-              LanceBuildResolvedPathDatasetCacheKey(
-                  state->open_path, state->option_keys, state->option_values),
-              false, LanceFencePhysicalUriForPath(context, state->open_path));
           state->writer = lance_open_writer_with_storage_options(
               state->open_path.c_str(), state->writer_mode.c_str(),
               key_ptrs.empty() ? nullptr : key_ptrs.data(),
