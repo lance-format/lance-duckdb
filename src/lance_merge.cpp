@@ -22,6 +22,7 @@
 #include "lance_returning.hpp"
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -258,6 +259,7 @@ public:
   unordered_set<uint64_t> mutated_target_rowids;
 
   void *merge_handle = nullptr;
+  LanceWriteTicketPtr write_ticket;
 
   ColumnDataCollection return_collection;
 };
@@ -448,6 +450,9 @@ void LanceMergeGlobalState::EnsureMergeHandle(ClientContext &context) {
     return;
   }
 
+  write_ticket = LanceAcquireWriteTicket(
+      context, LanceBuildDatasetCacheKeyForTable(context, op.table), true,
+      LanceFencePhysicalUriForTable(context, op.table));
   auto spill = LanceGetDmlSpillTarget(context);
   auto rc = lance_merge_begin(
       op.dataset->Handle(), LANCE_DEFAULT_MAX_ROWS_PER_FILE,
@@ -843,7 +848,8 @@ PhysicalLanceMergeInto::Finalize(Pipeline &, Event &, ClientContext &context,
   }
 
   RegisterLancePinnedTransaction(context, table, dataset, txn,
-                                 LanceWriteKind::REWRITE);
+                                 LanceWriteKind::REWRITE,
+                                 std::move(gstate.write_ticket));
   return SinkFinalizeType::READY;
 }
 

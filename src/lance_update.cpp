@@ -21,6 +21,7 @@
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
 #include "lance_update.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -74,6 +75,7 @@ public:
   void *update_handle = nullptr;
   idx_t rows_updated = 0;
   mutex lock;
+  LanceWriteTicketPtr write_ticket;
 
   ~LanceUpdateValueGlobalState() override {
     if (update_handle) {
@@ -153,6 +155,10 @@ public:
     }
 
     if (!gstate.update_handle) {
+      gstate.write_ticket = LanceAcquireWriteTicket(
+          context.client,
+          LanceBuildDatasetCacheKeyForTable(context.client, table), true,
+          LanceFencePhysicalUriForTable(context.client, table));
       auto spill = LanceGetDmlSpillTarget(context.client);
       auto rc = lance_update_begin(
           dataset->Handle(),
@@ -269,7 +275,8 @@ public:
     }
 
     RegisterLancePinnedTransaction(context, table, dataset, txn,
-                                   LanceWriteKind::REWRITE);
+                                   LanceWriteKind::REWRITE,
+                                   std::move(gstate.write_ticket));
     return SinkFinalizeType::READY;
   }
 

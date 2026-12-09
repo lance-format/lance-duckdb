@@ -1,0 +1,58 @@
+# name: test/sql/maintenance_vacuum_fence_windows.test
+# description: Destructive cleanup is rejected inside both pre-publication windows
+# group: [sql]
+
+require lance
+
+require-env LANCE_FENCE_TEST_BARRIER fence_windows:2
+
+# LANCE_FENCE_TEST_BARRIER=<marker>:<windows> makes a writer announce its two
+# pre-publication windows and wait for one destructive cleanup attempt in each.
+# Only this dataset's physical URI contains the marker.
+
+statement ok
+COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/fence_windows/t.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ATTACH '{TEST_DIR}/fence_windows' AS fence_w (TYPE LANCE);
+
+# Thread 0 inserts one row: INSERT writes files before registering pending
+# state, then autocommit COMMIT removes pending state before publishing the
+# manifest. The barrier pairs each of these windows with exactly one
+# destructive cleanup attempt, so the cleanup decision always lands while the
+# write ticket is held, regardless of which thread starts first.
+concurrentloop threadid 0 2
+
+loop i 0 2
+
+statement ok
+INSERT INTO fence_w.main.t (id) SELECT 9000 WHERE {threadid} = 0 AND {i} = 0
+
+statement maybe
+VACUUM LANCE fence_w.main.t WITH (older_than_seconds = 0, delete_unverified = true)
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+endloop
+
+endloop
+
+# The write committed and its exact new row is readable. A leaked window would
+# have let delete_unverified remove the unpublished data file.
+query I
+SELECT id FROM fence_w.main.t ORDER BY id;
+----
+0
+1
+9000
+
+# Both tickets were released: destructive cleanup is allowed again.
+statement ok
+VACUUM LANCE fence_w.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+
+query I
+SELECT id FROM fence_w.main.t ORDER BY id;
+----
+0
+1
+9000

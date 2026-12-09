@@ -1,0 +1,98 @@
+# name: test/sql/maintenance_vacuum_cleanup_first_writes.test
+# description: A running cleanup only rejects writers to the same dataset
+# group: [sql]
+
+require lance
+
+require-env LANCE_FENCE_CLEANUP_HOLD fence_hold:8
+
+# LANCE_FENCE_CLEANUP_HOLD=<marker>:<writers> makes writers wait until the
+# marked destructive cleanup has taken its fence ticket, then holds that
+# ticket until <writers> reservations from at least two physical datasets
+# have been decided. Setup writes and other tests are unaffected.
+#
+# `concurrentforeach role true false false` gives the cleanup its own
+# connection: {role} is the delete_unverified option, so one thread performs
+# the destructive cleanup and two threads perform the concurrent writes. The
+# insert predicates keep the cleanup thread out of the writer set, so the
+# eight reservations below are exactly the two writer threads' four inserts.
+
+statement ok
+COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/fence_hold/a.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/fence_b/b.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ATTACH '{TEST_DIR}/fence_hold' AS fh (TYPE LANCE);
+
+statement ok
+ATTACH '{TEST_DIR}/fence_b' AS fb (TYPE LANCE);
+
+concurrentforeach role true false false
+
+statement ok
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/fence_hold/../fence_hold/a.lance', '{"delete_unverified": {role}, "older_than_seconds": 0}');
+
+loop i 0 2
+
+statement maybe
+INSERT INTO fh.main.a (id) SELECT 100 + {i} WHERE '{role}' = 'false'
+----
+<REGEX>:.*A Lance write cannot start while delete_unverified cleanup is running.*
+
+statement ok
+INSERT INTO fb.main.b (id) SELECT 200 + {i} WHERE '{role}' = 'false';
+
+endloop
+
+endloop
+
+# Every writer to A was rejected while cleanup held the ticket, so no new row
+# from the concurrent writers is readable.
+query I
+SELECT count(*) FROM fh.main.a WHERE id >= 100;
+----
+0
+
+# Cleanup on A did not reject writes to B: all four exact new rows committed.
+query I
+SELECT count(*) FROM fb.main.b WHERE id >= 200;
+----
+4
+
+query I
+SELECT id FROM fb.main.b WHERE id >= 200 ORDER BY id;
+----
+200
+200
+201
+201
+
+# The cleanup ticket was released: writing to A works again.
+statement ok
+INSERT INTO fh.main.a (id) VALUES (999);
+
+query I
+SELECT id FROM fh.main.a WHERE id = 999;
+----
+999
+
+statement ok
+VACUUM LANCE fh.main.a WITH (older_than_seconds = 0, delete_unverified = true);
+
+# A path-spelled cleanup has no authoritative identity, so an unrelated
+# writer still fails closed while it runs.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO fh.main.a (id) VALUES (777);
+
+statement error con2
+VACUUM LANCE '{TEST_DIR}/fence_b/b.lance' WITH (older_than_seconds = 0, delete_unverified = true);
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok con1
+ROLLBACK;

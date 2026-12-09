@@ -16,6 +16,7 @@
 #include "lance_returning.hpp"
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstdint>
 
@@ -51,6 +52,7 @@ struct LanceInsertGlobalState : public GlobalSinkState {
 
   void *writer = nullptr;
   ArrowSchemaWrapper schema_root;
+  LanceWriteTicketPtr write_ticket;
 
   ~LanceInsertGlobalState() override {
     if (writer) {
@@ -147,6 +149,11 @@ public:
           context.client, *gstate.table, gstate.open_path, gstate.option_keys,
           gstate.option_values, gstate.display_uri);
 
+      gstate.write_ticket = LanceAcquireWriteTicket(
+          context.client,
+          LanceBuildDatasetCacheKeyForTable(context.client, *gstate.table),
+          true, LanceFencePhysicalUriForTable(context.client, *gstate.table));
+
       vector<const char *> key_ptrs;
       vector<const char *> value_ptrs;
       BuildStorageOptionPointerArrays(gstate.option_keys, gstate.option_values,
@@ -218,9 +225,15 @@ public:
       }
     }
 
+    // Window between the first file write and pending-state registration: the
+    // ticket lives in gstate, not in the transaction, so cleanup must be kept
+    // out until RegisterLancePendingAppend has taken ownership.
+    LanceFenceTestWriterWindow(context, gstate.open_path);
+
     RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
                                std::move(gstate.option_keys),
-                               std::move(gstate.option_values), txn);
+                               std::move(gstate.option_values), txn,
+                               std::move(gstate.write_ticket));
     return SinkFinalizeType::READY;
   }
 

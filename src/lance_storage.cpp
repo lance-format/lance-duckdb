@@ -18,7 +18,6 @@
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
@@ -51,6 +50,7 @@
 #include "lance_table_entry.hpp"
 #include "lance_update.hpp"
 #include "lance_write.hpp"
+#include "lance_write_fence.hpp"
 
 #include <cstring>
 #include <exception>
@@ -1252,6 +1252,11 @@ public:
     string dataset_path;
     vector<string> option_keys;
     vector<string> option_values;
+    // For REST namespaces the ticket is taken before any DROP/declaration and
+    // retained until the empty writer publishes. Its physical location is
+    // unknown until the namespace describes the table, so it is deliberately
+    // an unknown-identity, path-derived reservation that fails closed.
+    LanceWriteTicketPtr write_ticket;
 
     if (rest_ns) {
       unordered_map<string, Value> overrides;
@@ -1290,6 +1295,9 @@ public:
         throw IOException("Lance table already exists: " + table_id_for_ops);
       }
       CheckLanceTableColumns(context, create_info.columns);
+      write_ticket = LanceAcquireWriteTicket(
+          context, "namespace|" + rest_ns->endpoint + "|" + table_id_for_ops,
+          false, "");
       if (create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT &&
           exists) {
         string drop_error;
@@ -1374,6 +1382,18 @@ public:
     const char *data_storage_version_ptr =
         data_storage_version.empty() ? nullptr : data_storage_version.c_str();
     auto blob_flags = LanceBlobFlagsForTypes(types);
+
+    // The empty writer creates data files before publishing the new manifest,
+    // so destructive cleanup must not interleave with CREATE TABLE either.
+    // The target has no catalog entry yet, so use the resolved path identity
+    // and let cleanup fail closed on path-derived writers.
+    if (!write_ticket) {
+      write_ticket = LanceAcquireWriteTicket(
+          context,
+          LanceBuildResolvedPathDatasetCacheKey(dataset_path, option_keys,
+                                                option_values),
+          false, LanceFencePhysicalUriForPath(context, dataset_path));
+    }
 
     auto *writer = lance_open_writer_with_storage_options(
         dataset_path.c_str(), mode.c_str(),
@@ -2142,6 +2162,9 @@ public:
 
           idx_t insert_count = 0;
           void *writer = nullptr;
+          // Held from the writer's first file write until Finalize publishes
+          // the manifest, so cleanup cannot interleave with the CTAS write.
+          LanceWriteTicketPtr write_ticket;
           ArrowSchemaWrapper schema_root;
 
           explicit GlobalState(string endpoint_p, string namespace_id_p,
@@ -2188,8 +2211,15 @@ public:
                                         state->column_types,
                                         state->column_names, props);
           LanceNormalizeArrowListFieldNames(&state->schema_root.arrow_schema);
-          // Reject before the overwrite below drops the REST table.
+          // Reject before the overwrite below drops the REST table. The
+          // namespace DROP/declaration is irreversible for DuckDB rollback,
+          // so admit the writer side of the fence before either happens.
           CheckLanceWriteSchema(state->schema_root.arrow_schema);
+          state->write_ticket = LanceAcquireWriteTicket(
+              context,
+              "namespace|" + state->endpoint + "|" + state->namespace_id + "|" +
+                  state->table_name,
+              false, "");
 
           unordered_map<string, Value> overrides;
           if (!state->bearer_token_override.empty()) {
@@ -2262,6 +2292,8 @@ public:
                   ? nullptr
                   : state->data_storage_version.c_str();
           auto blob_flags = LanceBlobFlagsForTypes(state->column_types);
+          // The writer is opened in GetGlobalSinkState and finished in
+          // Finalize; the global state owns the ticket across both.
           state->writer = lance_open_writer_with_storage_options(
               state->open_path.c_str(), state->writer_mode.c_str(),
               key_ptrs.empty() ? nullptr : key_ptrs.data(),
@@ -2640,6 +2672,9 @@ struct LancePendingAppend {
   std::unique_ptr<void, decltype(&lance_free_transaction)> transaction{
       nullptr, lance_free_transaction};
   shared_ptr<LanceDatasetCacheEntry> pinned_dataset;
+  // Held from the writer's first external file write until the manifest is
+  // published (or the transaction rolls back), so cleanup cannot interleave.
+  LanceWriteTicketPtr write_ticket;
   LanceWriteKind kind = LanceWriteKind::APPEND;
 };
 
@@ -2655,11 +2690,6 @@ public:
     auto &writes = pending_appends[transaction.GetTransactionId()];
     CheckIndexWriteCombination(writes, pending.kind);
     writes.push_back(std::move(pending));
-  }
-
-  bool HasPendingAppends() {
-    lock_guard<mutex> guard(pending_lock);
-    return !pending_appends.empty();
   }
 
   bool HasConflictingWrite(Transaction &transaction_p, const string &cache_key,
@@ -2712,6 +2742,13 @@ public:
         appends = std::move(it->second);
         pending_appends.erase(it);
       }
+    }
+
+    // Window between removing pending state and publishing the manifest: the
+    // ticket now lives in `appends`, so cleanup must be kept out until the
+    // commit calls below have returned.
+    if (!appends.empty()) {
+      LanceFenceTestWriterWindow(context, appends.front().path);
     }
 
     for (auto &pending : appends) {
@@ -2800,13 +2837,15 @@ static void RegisterPendingWrite(ClientContext &context, Catalog &catalog,
 void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
                                 string dataset_uri, vector<string> option_keys,
                                 vector<string> option_values,
-                                void *lance_transaction) {
+                                void *lance_transaction,
+                                LanceWriteTicketPtr write_ticket) {
   LancePendingAppend pending;
   pending.transaction.reset(lance_transaction);
   pending.path = std::move(dataset_uri);
   pending.option_keys = std::move(option_keys);
   pending.option_values = std::move(option_values);
   pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
+  pending.write_ticket = std::move(write_ticket);
   RegisterPendingWrite(context, table.catalog, std::move(pending));
 }
 
@@ -2814,7 +2853,8 @@ void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceTableEntry &table,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
                                     void *lance_transaction,
-                                    LanceWriteKind kind) {
+                                    LanceWriteKind kind,
+                                    LanceWriteTicketPtr write_ticket) {
   LancePendingAppend pending;
   pending.transaction.reset(lance_transaction);
   pending.kind = kind;
@@ -2825,6 +2865,7 @@ void RegisterLancePinnedTransaction(ClientContext &context,
   pending.path = dataset->DisplayUri();
   // Commit with the statement's store, credentials and namespace authority.
   pending.pinned_dataset = std::move(dataset);
+  pending.write_ticket = std::move(write_ticket);
   RegisterPendingWrite(context, table.catalog, std::move(pending));
 }
 
@@ -2856,20 +2897,6 @@ void *LanceGetPendingIndex(ClientContext &context, Catalog &catalog,
   auto &txn = Transaction::Get(context, catalog);
   return txn.manager.Cast<LanceTransactionManager>().GetPendingIndex(
       txn, qualified_table, dataset);
-}
-
-// Checks every attached Lance catalog, not only the one a caller targets: the
-// same dataset can be reached through a catalog name and through a path, so a
-// match on the dataset URI could miss it.
-bool LanceHasUncommittedWrites(ClientContext &context) {
-  for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
-    auto *tm =
-        dynamic_cast<LanceTransactionManager *>(&db->GetTransactionManager());
-    if (tm && tm->HasPendingAppends()) {
-      return true;
-    }
-  }
-  return false;
 }
 
 } // namespace duckdb

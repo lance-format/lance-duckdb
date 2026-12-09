@@ -4,6 +4,7 @@
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
+#include "lance_write_fence.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/schema_metadata.hpp"
@@ -520,6 +521,13 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
     throw NotImplementedException("Lance ADD COLUMN cannot run before another "
                                   "step of the same statement");
   }
+
+  // ADD COLUMN with an expression and ALTER COLUMN TYPE rewrite fragment data
+  // files before publishing the new manifest, so destructive cleanup must not
+  // interleave with the DDL.
+  auto write_ticket = LanceAcquireWriteTicket(
+      context, LanceBuildDatasetCacheKeyForTable(context, *this), true,
+      LanceFencePhysicalUriForTable(context, *this));
 
   string display_uri;
   std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(

@@ -25,6 +25,7 @@
 #include "lance_insert.hpp"
 #include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write_fence.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1331,6 +1332,13 @@ static void ExecuteIndexMutation(ClientContext &context,
   if (stage) {
     LanceRejectWriteAfterPendingWrite(context, *table, LanceWriteKind::INDEX);
   }
+  auto write_ticket = LanceAcquireWriteTicket(
+      context,
+      table ? LanceBuildDatasetCacheKeyForTable(context, *table)
+            : LanceBuildPathDatasetCacheKey(context, path),
+      table != nullptr,
+      table ? LanceFencePhysicalUriForTable(context, *table)
+            : LanceFencePhysicalUriForPath(context, path));
   string uri = path;
   auto *handle = table ? LanceOpenDatasetForTable(context, *table, uri)
                        : LanceOpenDataset(context, path);
@@ -1351,7 +1359,8 @@ static void ExecuteIndexMutation(ClientContext &context,
   }
   if (stage) {
     RegisterLancePinnedTransaction(context, *table, std::move(dataset), pending,
-                                   LanceWriteKind::INDEX);
+                                   LanceWriteKind::INDEX,
+                                   std::move(write_ticket));
   } else if (table) {
     LanceInvalidateDatasetCacheForTable(context, *table);
   } else {

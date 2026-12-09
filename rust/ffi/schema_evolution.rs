@@ -1311,7 +1311,6 @@ pub unsafe extern "C" fn lance_dataset_cleanup_old_versions(
 pub unsafe extern "C" fn lance_dataset_cleanup_old_versions_with_options(
     dataset: *mut c_void,
     options_json: *const c_char,
-    has_uncommitted_writes: u8,
     out_metrics_json: *mut *const c_char,
 ) -> i32 {
     if !out_metrics_json.is_null() {
@@ -1320,16 +1319,6 @@ pub unsafe extern "C" fn lance_dataset_cleanup_old_versions_with_options(
         }
     }
     let result = parse_cleanup_options_json(options_json).and_then(|options| {
-        // delete_unverified lists data files with no age cutoff
-        // (lance-format/lance#8944), so it would delete the files of writes still
-        // pending in an open transaction, whose commit then publishes a table
-        // that cannot be read.
-        if !options.dry_run && options.delete_unverified && has_uncommitted_writes != 0 {
-            return Err(FfiError::new(
-                ErrorCode::InvalidArgument,
-                "delete_unverified cannot run while a transaction has uncommitted Lance writes",
-            ));
-        }
         dataset_cleanup_old_versions_with_options_struct(dataset, options, out_metrics_json)
     });
     match result {

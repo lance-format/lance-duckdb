@@ -2,6 +2,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "lance_write_fence.hpp"
 
 namespace duckdb {
 
@@ -23,10 +24,13 @@ PhysicalOperator &PlanLanceInsertAppend(ClientContext &context,
                                         LogicalInsert &op,
                                         optional_ptr<PhysicalOperator> plan);
 
+// `write_ticket` was acquired before the writer's first external file write;
+// the staged transaction keeps it alive until COMMIT publishes the manifest.
 void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
                                 string dataset_uri, vector<string> option_keys,
                                 vector<string> option_values,
-                                void *lance_transaction);
+                                void *lance_transaction,
+                                LanceWriteTicketPtr write_ticket);
 
 // Hands a staged DELETE, UPDATE, MERGE or index transaction to the DuckDB
 // transaction, which commits or frees it. The transaction was built on
@@ -36,7 +40,8 @@ void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceTableEntry &table,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
                                     void *lance_transaction,
-                                    LanceWriteKind kind);
+                                    LanceWriteKind kind,
+                                    LanceWriteTicketPtr write_ticket);
 
 // An index mutation must be the only staged write. For ordinary DML on one
 // table, appends and consecutive deletes can rebase over earlier writes.
@@ -49,10 +54,5 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
 void *LanceGetPendingIndex(ClientContext &context, Catalog &catalog,
                            const string &qualified_table,
                            shared_ptr<LanceDatasetCacheEntry> &dataset);
-
-// Whether a transaction in this database instance holds Lance writes
-// registered above and not yet handed to its commit or rollback. Their files
-// exist, but no manifest references them.
-bool LanceHasUncommittedWrites(ClientContext &context);
 
 } // namespace duckdb

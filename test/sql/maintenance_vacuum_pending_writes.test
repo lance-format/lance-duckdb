@@ -1,5 +1,5 @@
 # name: test/sql/maintenance_vacuum_pending_writes.test
-# description: Pending writes permit cleanup previews and block destructive delete_unverified
+# description: Destructive cleanup is fenced per dataset against writers and COMMIT
 # group: [sql]
 
 require lance
@@ -9,6 +9,10 @@ require lance
 
 statement ok
 COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/vac_ns/t.lance' (FORMAT lance, mode 'overwrite');
+
+# A second dataset in the same catalog: its writer is unrelated to t.
+statement ok
+COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/vac_ns/u.lance' (FORMAT lance, mode 'overwrite');
 
 statement ok
 ATTACH '{TEST_DIR}/vac_ns' AS vac_ns (TYPE LANCE);
@@ -104,3 +108,267 @@ SELECT id FROM vac_ns.main.t ORDER BY id;
 1
 10
 30
+
+# A pending write to an unrelated dataset no longer blocks destructive cleanup
+# on t, and the writer still commits its own files afterwards.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO vac_ns.main.u VALUES (99);
+
+query TTT con2
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+statement ok con1
+COMMIT;
+
+query I con2
+SELECT id FROM vac_ns.main.u ORDER BY id;
+----
+0
+1
+99
+
+# The same contrast holds when both statements share a transaction.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO vac_ns.main.u VALUES (100);
+
+query TTT
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+statement ok
+COMMIT;
+
+# A path-spelled target may alias a catalog table, so unknown identity is
+# checked against every active writer rather than its own key only.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO vac_ns.main.t VALUES (40);
+
+statement error con2
+VACUUM LANCE '{TEST_DIR}/vac_ns/t.lance' WITH (older_than_seconds = 0, delete_unverified = true);
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok con1
+ROLLBACK;
+
+# The ticket is released by rollback, not only by COMMIT.
+query TTT con2
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+# The reverse alias direction: a path-spelled cleanup with a pending writer
+# known only by its catalog-table identity.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO vac_ns.main.u VALUES (101);
+
+statement error con2
+VACUUM LANCE '{TEST_DIR}/vac_ns/u.lance' WITH (older_than_seconds = 0, delete_unverified = true);
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok con1
+COMMIT;
+
+query TTT con2
+VACUUM LANCE '{TEST_DIR}/vac_ns/u.lance' WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+# Concurrent writers and destructive cleanup either serialize or fail closed;
+# either way every committed row stays readable.
+concurrentloop threadid 0 3
+
+loop i 0 4
+
+statement maybe
+INSERT INTO vac_ns.main.t VALUES (1000 + {threadid} * 10 + {i})
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+statement maybe
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) > 0 FROM vac_ns.main.t WHERE id >= 1000;
+----
+1
+
+# A synchronous COPY writer has no staged transaction. Its path key must match
+# the catalog-table key of a cleanup on the same directory namespace entry.
+concurrentloop threadid 0 3
+
+loop i 0 4
+
+statement maybe
+COPY (SELECT (2000 + {threadid} * 10 + {i})::BIGINT AS id) TO '{TEST_DIR}/vac_ns/u.lance' (FORMAT lance, mode 'append')
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+statement maybe
+VACUUM LANCE vac_ns.main.u WITH (older_than_seconds = 0, delete_unverified = true)
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) > 0 FROM vac_ns.main.u WHERE id >= 2000;
+----
+1
+
+# COMPACT writes data files and OPTIMIZE_INDEX writes index files before
+# publishing. Both take the writer side of the fence and release it, so a
+# following destructive cleanup is still allowed.
+statement ok
+OPTIMIZE vac_ns.main.t WITH (target_rows_per_fragment = 64);
+
+query TTT
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+# Concurrent maintenance writes and destructive cleanup either serialize or
+# fail closed; every committed row stays readable.
+concurrentloop threadid 0 3
+
+loop i 0 4
+
+statement maybe
+OPTIMIZE vac_ns.main.t WITH (target_rows_per_fragment = 64)
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+statement maybe
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM vac_ns.main.t WHERE id IN (0, 1, 10, 30);
+----
+4
+
+# Schema evolution with a DEFAULT rewrites fragment files before publishing.
+# The DDL holds the writer side of the fence and releases it afterwards.
+statement ok
+ALTER TABLE vac_ns.main.t ADD COLUMN extra BIGINT DEFAULT 7;
+
+query TTT
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+concurrentloop threadid 0 3
+
+loop i 0 4
+
+# Concurrent ALTERs can also hit DuckDB's catalog conflict before the fence
+# is reached; that is an expected outcome of the same-dataset race, not a
+# cleanup that ran while a schema change was publishing.
+statement maybe
+ALTER TABLE vac_ns.main.t ADD COLUMN c{threadid}_{i} BIGINT
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database|Lance table changed concurrently; retry ALTER).*
+
+statement maybe
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true)
+----
+<REGEX>:.*(A Lance write cannot start while delete_unverified cleanup is running|delete_unverified cannot run while a transaction has uncommitted Lance writes|delete_unverified cleanup is already running on this database).*
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM vac_ns.main.t WHERE id IN (0, 1, 10, 30);
+----
+4
+
+# CREATE TABLE's empty writer also writes data files before publishing its
+# manifest. It has no catalog identity yet, so the resolved path key is used
+# and the ticket must be released when the DDL finishes.
+statement ok
+CREATE TABLE vac_ns.main.w (id BIGINT);
+
+query TTT
+VACUUM LANCE vac_ns.main.w WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+# The internal function passes raw JSON to serde_json. Whitespace before the
+# colon, escaped keys and duplicate keys must not change the fence decision.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO vac_ns.main.t (id) VALUES (5000);
+
+statement error con2
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/vac_ns/t.lance', '{ "delete_unverified" : true, "older_than_seconds": 0 }');
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement error con2
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/vac_ns/t.lance', '{"\u0064elete_unverified":true}');
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok con1
+ROLLBACK;
+
+query TTT
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/vac_ns/t.lance', '{ "delete_unverified" : true, "older_than_seconds": 0 }');
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+
+# Cache keys are not physical identities: the same directory attached under a
+# different spelling produces a different key but one physical dataset.
+statement ok
+ATTACH '{TEST_DIR}/vac_ns/../vac_ns' AS vac_alias (TYPE LANCE);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO vac_ns.main.t (id) VALUES (6000);
+
+statement error con2
+VACUUM LANCE vac_alias.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok con1
+ROLLBACK;
+
+query TTT
+VACUUM LANCE vac_alias.main.t WITH (older_than_seconds = 0, delete_unverified = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:\{.*\}
