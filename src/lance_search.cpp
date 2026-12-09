@@ -66,13 +66,12 @@ struct LanceQueryVector {
   }
 };
 
-static bool TryLanceExplainKnn(void *dataset, const string &vector_column,
-                               const LanceQueryVector &query, uint64_t k,
-                               uint64_t nprobes, uint64_t refine_factor,
-                               uint64_t ef, const string &distance_type,
-                               const string *filter_ir, bool prefilter,
-                               bool use_index, bool verbose, string &out_plan,
-                               string &out_error) {
+static bool TryLanceExplainKnn(
+    void *dataset, const string &vector_column, const LanceQueryVector &query,
+    const vector<string> *projected_columns, uint64_t k, uint64_t nprobes,
+    uint64_t refine_factor, uint64_t ef, const string &distance_type,
+    const string *filter_ir, bool prefilter, bool use_index, bool verbose,
+    string &out_plan, string &out_error) {
   out_plan.clear();
   out_error.clear();
 
@@ -85,6 +84,22 @@ static bool TryLanceExplainKnn(void *dataset, const string &vector_column,
     return false;
   }
 
+  // Pass a non-null sentinel for an explicit empty projection (`SELECT
+  // count(*)`) so Rust can distinguish it from bind-time EXPLAIN (`nullptr`).
+  static const char *empty_column_sentinel = nullptr;
+  vector<const char *> column_ptrs;
+  const char **columns_arg = nullptr;
+  size_t columns_len = 0;
+  if (projected_columns) {
+    column_ptrs.reserve(projected_columns->size());
+    for (const auto &col : *projected_columns) {
+      column_ptrs.push_back(col.c_str());
+    }
+    columns_arg =
+        column_ptrs.empty() ? &empty_column_sentinel : column_ptrs.data();
+    columns_len = column_ptrs.size();
+  }
+
   const uint8_t *filter_ptr = nullptr;
   idx_t filter_len = 0;
   if (filter_ir && !filter_ir->empty()) {
@@ -95,9 +110,9 @@ static bool TryLanceExplainKnn(void *dataset, const string &vector_column,
   auto *plan_ptr = lance_explain_knn_scan_ir(
       dataset, vector_column.c_str(), query.knn_query(), k, nprobes,
       refine_factor, ef,
-      distance_type.empty() ? nullptr : distance_type.c_str(), filter_ptr,
-      NumericCast<size_t>(filter_len), prefilter ? 1 : 0, use_index ? 1 : 0,
-      verbose ? 1 : 0);
+      distance_type.empty() ? nullptr : distance_type.c_str(), columns_arg,
+      columns_len, filter_ptr, NumericCast<size_t>(filter_len),
+      prefilter ? 1 : 0, use_index ? 1 : 0, verbose ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -1206,7 +1221,7 @@ LanceKnnToString(TableFunctionToStringInput &input) {
   string plan;
   string error;
   if (TryLanceExplainKnn(
-          bind_data.dataset, bind_data.vector_column, bind_data.query,
+          bind_data.dataset, bind_data.vector_column, bind_data.query, nullptr,
           bind_data.k, bind_data.nprobes, bind_data.refine_factor, bind_data.ef,
           bind_data.distance_type,
           filter_ir_msg.empty() ? nullptr : &filter_ir_msg, bind_data.prefilter,
@@ -1279,9 +1294,9 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
           !global_state.lance_filter_ir.empty() &&
           global_state.filter_pushdown_fallbacks.load() == 0;
       auto ok = TryLanceExplainKnn(
-          dataset, bind_data.vector_column, bind_data.query, bind_data.k,
-          bind_data.nprobes, bind_data.refine_factor, bind_data.ef,
-          bind_data.distance_type,
+          dataset, bind_data.vector_column, bind_data.query,
+          &global_state.native_columns, bind_data.k, bind_data.nprobes,
+          bind_data.refine_factor, bind_data.ef, bind_data.distance_type,
           use_filter ? &global_state.lance_filter_ir : nullptr,
           bind_data.prefilter, bind_data.use_index, bind_data.explain_verbose,
           plan, error);

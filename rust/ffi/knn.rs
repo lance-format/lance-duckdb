@@ -210,7 +210,6 @@ fn create_knn_stream_ir_inner(
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let filter_sql = unsafe { optional_cstr_to_str(filter_sql, "filter_sql")? };
-    projection_columns.push(vector_column.to_string());
     projection_columns.push(crate::constants::DISTANCE_COLUMN.to_string());
     projection_columns.push(crate::constants::ROW_ID_COLUMN.to_string());
 
@@ -284,6 +283,8 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
     refine_factor: u64,
     ef: u64,
     distance_type: *const c_char,
+    columns: *const *const c_char,
+    columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
     prefilter: u8,
@@ -299,6 +300,8 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
         refine_factor,
         ef,
         distance_type,
+        columns,
+        columns_len,
         filter_ir,
         filter_ir_len,
         prefilter,
@@ -326,6 +329,8 @@ fn explain_knn_scan_ir_inner(
     refine_factor: u64,
     ef: u64,
     distance_type: *const c_char,
+    columns: *const *const c_char,
+    columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
     prefilter: u8,
@@ -346,7 +351,28 @@ fn explain_knn_scan_ir_inner(
     let distance_type = unsafe { optional_distance_type(distance_type)? };
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let projection = projection::build_knn_projection(&handle.base_projection);
+    // A null `columns` pointer means "no runtime projection yet" (bind-time
+    // EXPLAIN), whereas a non-null pointer with `columns_len == 0` represents
+    // an empty base-column projection such as `SELECT count(*)`.
+    let projection: Vec<String> = if columns.is_null() {
+        if columns_len != 0 {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "columns is null with non-zero length",
+            ));
+        }
+        projection::build_knn_projection(&handle.base_projection).to_vec()
+    } else {
+        let mut cols = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
+        cols.push(crate::constants::DISTANCE_COLUMN.to_string());
+        cols.push(crate::constants::ROW_ID_COLUMN.to_string());
+        if let Some(filter) = &filter {
+            cols.extend(lance::io::exec::Planner::column_names_in_expr(filter));
+        }
+        cols.sort();
+        cols.dedup();
+        cols
+    };
 
     let mut scan = handle.dataset.scan();
     scan.prefilter(prefilter != 0);
