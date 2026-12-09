@@ -370,13 +370,21 @@ pub(crate) fn apply_blob_output_fields(
     let mut fields = input_schema.fields().as_ref().to_vec();
     for conversion in conversions {
         let idx = conversion.col_idx;
+        let original = fields[idx].as_ref().clone();
         let output = match &conversion.output_field {
             Some(field) => field.clone(),
-            None => blob_v2_logical_field(fields[idx].name(), fields[idx].is_nullable()),
+            None => blob_v2_logical_field(original.name(), original.is_nullable()),
         };
-        fields[idx] = Arc::new(output);
+        // Custom field metadata (e.g. a DuckDB stored default) belongs to the
+        // logical column, not to the physical blob encoding. Keep it and let
+        // the extension markers of the new field win over the input's.
+        let mut metadata = original.metadata().clone();
+        for (key, value) in output.metadata() {
+            metadata.insert(key.clone(), value.clone());
+        }
+        fields[idx] = Arc::new(output.with_metadata(metadata));
     }
-    Schema::new(fields)
+    Schema::new_with_metadata(fields, input_schema.metadata().clone())
 }
 
 pub(crate) struct RowValue {

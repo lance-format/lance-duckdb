@@ -64,13 +64,40 @@ LIMIT 1;
 1
 
 statement ok
+CREATE TEMP TABLE blob_default_versions_before AS
+  SELECT count(*) AS version_count
+  FROM read_blob('{TEST_DIR}/dml_blob_v2_alter.lance/_versions/*.manifest');
+
+statement ok
 ALTER TABLE ns.main.dml_blob_v2_alter
   ADD COLUMN note BLOB DEFAULT 'legacy'::BLOB;
+
+# Blob v2 field rewriting must keep duckdb_default_expr in the same publication.
+query I
+SELECT (SELECT count(*)
+        FROM read_blob('{TEST_DIR}/dml_blob_v2_alter.lance/_versions/*.manifest'))
+       = version_count + 1
+FROM blob_default_versions_before;
+----
+true
 
 query I
 SELECT count(*) FROM ns.main.dml_blob_v2_alter WHERE note = 'legacy'::BLOB;
 ----
 3
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 'dml_blob_v2_alter'
+  AND column_name = 'note' AND column_default IS NOT NULL;
+----
+1
 
 statement ok
 CREATE TEMP TABLE alter_versions_before_update AS

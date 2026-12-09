@@ -46,7 +46,15 @@ SELECT sum(age_plus_one) FROM ns.main.alter_table_schema_evolution
 63
 
 statement ok
+SET VARIABLE before_const_col = (SELECT max(version) FROM lance_versions('ns.main.alter_table_schema_evolution'));
+
+statement ok
 ALTER TABLE ns.main.alter_table_schema_evolution ADD COLUMN const_col INTEGER DEFAULT 42;
+
+query I
+SELECT max(version) - getvariable('before_const_col') FROM lance_versions('ns.main.alter_table_schema_evolution');
+----
+1
 
 query I
 SELECT sum(const_col) FROM ns.main.alter_table_schema_evolution

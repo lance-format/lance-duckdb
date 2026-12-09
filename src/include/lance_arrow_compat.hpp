@@ -106,6 +106,30 @@ vector<string> LanceArrowPhysicalFieldNames(const ArrowSchema &schema);
 // to static storage, so no allocation is added to the producer's lifetime.
 void LanceNormalizeArrowListFieldNames(ArrowSchema *schema);
 
+// Adds key=value to an exported ArrowSchema child without dropping its existing
+// metadata. DuckDB's exporter serializes metadata into a buffer owned by the
+// root schema, so the replacement must be kept alive until the FFI call that
+// imports the schema returns; the owner then restores the original pointers.
+class LanceArrowFieldMetadataOverride {
+public:
+  LanceArrowFieldMetadataOverride() = default;
+  LanceArrowFieldMetadataOverride(const LanceArrowFieldMetadataOverride &) =
+      delete;
+  LanceArrowFieldMetadataOverride &
+  operator=(const LanceArrowFieldMetadataOverride &) = delete;
+  ~LanceArrowFieldMetadataOverride();
+
+  void Set(ArrowSchema &field, const string &key, const string &value);
+
+private:
+  struct Entry {
+    ArrowSchema *schema;
+    const char *original_metadata;
+    unsafe_unique_array<char> replacement_metadata;
+  };
+  vector<Entry> entries;
+};
+
 // DuckDB exports UHUGEINT as a signed decimal128(38, 0), so a value above the
 // HUGEINT maximum (2^127 - 1) wraps negative on read. Refuse such a chunk
 // before it is exported instead of persisting a different number. Call it at
