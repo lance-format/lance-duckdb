@@ -386,12 +386,6 @@ PhysicalOperator &PlanLanceUpdateOverwrite(ClientContext &context,
           "catalog exposes a coerced type. Writing in the coerced type would "
           "silently change the on-disk storage.");
     }
-    if (lance_table->IsJsonColumn(target_name)) {
-      throw NotImplementedException(
-          "UPDATE on Lance table '" + lance_table->name +
-          "' is not supported because it writes JSON column(s) [" +
-          target_name + "]");
-    }
     set_columns.push_back(target_name);
     if (!op.expressions[i]) {
       throw InternalException("Lance UPDATE has null SET expression");

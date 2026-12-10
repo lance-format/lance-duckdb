@@ -1,0 +1,297 @@
+# name: test/sql/json_dml_write.test
+# description: Native JSON columns accept daily INSERT, UPDATE and MERGE writes
+# group: [sql]
+
+require lance
+
+require json
+
+# A native JSON field scans as VARCHAR, so writes arrive as plain text.
+statement ok
+SET arrow_lossless_conversion = true;
+
+statement ok
+COPY (SELECT 1::BIGINT AS id, '{"a":1}'::JSON AS payload
+      UNION ALL SELECT 2::BIGINT, '{"a":2}'::JSON)
+TO '{TEST_DIR}/json_dml_write.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+RESET arrow_lossless_conversion;
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+query TTTTTT
+DESCRIBE ns.main.json_dml_write;
+----
+id	BIGINT	YES	NULL	NULL	NULL
+payload	VARCHAR	YES	NULL	NULL	NULL
+
+statement ok
+INSERT INTO ns.main.json_dml_write VALUES (3, '{"a":3}');
+
+statement ok
+INSERT INTO ns.main.json_dml_write VALUES (4, NULL), (5, 'null');
+
+# SQL NULL stays NULL; the text 'null' is the JSON null value.
+query ITI
+SELECT id, payload, payload IS NULL FROM ns.main.json_dml_write ORDER BY id;
+----
+1	{"a":1}	false
+2	{"a":2}	false
+3	{"a":3}	false
+4	NULL	true
+5	null	false
+
+query IT
+INSERT INTO ns.main.json_dml_write VALUES (6, '{"a":6}') RETURNING id, payload;
+----
+6	{"a":6}
+
+statement ok
+UPDATE ns.main.json_dml_write SET payload = '{"a":9}' WHERE id = 1;
+
+query IT
+SELECT id, payload FROM ns.main.json_dml_write WHERE id = 1;
+----
+1	{"a":9}
+
+statement ok
+MERGE INTO ns.main.json_dml_write AS target
+USING (SELECT 2::BIGINT AS id, '{"m":2}'::VARCHAR AS payload) AS source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE SET payload = source.payload;
+
+query IT
+SELECT id, payload FROM ns.main.json_dml_write WHERE id = 2;
+----
+2	{"m":2}
+
+statement ok
+MERGE INTO ns.main.json_dml_write AS target
+USING (SELECT 7::BIGINT AS id, '{"m":7}'::VARCHAR AS payload) AS source
+ON target.id = source.id
+WHEN NOT MATCHED THEN INSERT (id, payload)
+VALUES (source.id, source.payload);
+
+query II
+SELECT count(*), max(id) FROM ns.main.json_dml_write;
+----
+7	7
+
+# COPY append, prepared statements and lossless JSON input all keep working.
+statement ok
+COPY (SELECT 8::BIGINT AS id, '{"c":8}'::VARCHAR AS payload)
+TO '{TEST_DIR}/json_dml_write.lance' (FORMAT lance, mode 'append');
+
+statement ok
+PREPARE json_insert AS INSERT INTO ns.main.json_dml_write VALUES ($1, $2);
+
+statement ok
+EXECUTE json_insert(11, '{"p":11}');
+
+statement ok
+SET arrow_lossless_conversion = true;
+
+statement ok
+INSERT INTO ns.main.json_dml_write VALUES (12, '{"l":12}'::JSON);
+
+statement ok
+RESET arrow_lossless_conversion;
+
+query I
+SELECT count(*) FROM ns.main.json_dml_write;
+----
+10
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO ns.main.json_dml_write VALUES (20, '{"x":1}');
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM ns.main.json_dml_write;
+----
+10
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO ns.main.json_dml_write VALUES (21, '{"x":2}');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ns.main.json_dml_write;
+----
+11
+
+# Incremental writes spanning several batches encode every batch.
+statement ok
+INSERT INTO ns.main.json_dml_write
+SELECT 30 + i, '{"i":' || i::VARCHAR || '}' FROM range(0, 250) t(i);
+
+query III
+SELECT count(*), min(id), max(id) FROM ns.main.json_dml_write;
+----
+261	1	279
+
+# Invalid text fails loudly and leaves the dataset unchanged on every path.
+statement error
+INSERT INTO ns.main.json_dml_write VALUES (9, '{bad');
+----
+<REGEX>:.*Failed to encode JSON.*
+
+statement error
+UPDATE ns.main.json_dml_write SET payload = '{bad' WHERE id = 3;
+----
+<REGEX>:.*Failed to encode JSON.*
+
+query T
+SELECT payload FROM ns.main.json_dml_write WHERE id = 3;
+----
+{"a":3}
+
+statement error
+MERGE INTO ns.main.json_dml_write AS target
+USING (SELECT 1::BIGINT AS id, '{bad'::VARCHAR AS payload) AS source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE SET payload = source.payload;
+----
+<REGEX>:.*Failed to encode JSON.*
+
+query T
+SELECT payload FROM ns.main.json_dml_write WHERE id = 1;
+----
+{"a":9}
+
+statement error
+MERGE INTO ns.main.json_dml_write AS target
+USING (SELECT 999::BIGINT AS id, '{bad'::VARCHAR AS payload) AS source
+ON target.id = source.id
+WHEN NOT MATCHED THEN INSERT (id, payload)
+VALUES (source.id, source.payload);
+----
+<REGEX>:.*Failed to encode JSON.*
+
+statement error
+COPY (SELECT 1000::BIGINT AS id, '{bad'::VARCHAR AS payload)
+TO '{TEST_DIR}/json_dml_write.lance' (FORMAT lance, mode 'append');
+----
+<REGEX>:.*Failed to encode JSON.*
+
+statement error
+INSERT INTO ns.main.json_dml_write VALUES (10, '\x01'::BLOB);
+----
+<REGEX>:.*Failed to encode JSON.*
+
+query I
+SELECT count(*) FROM ns.main.json_dml_write;
+----
+261
+
+# Every non-NULL value is valid JSON text, and the SQL type is unchanged.
+query I
+SELECT count(*) FROM ns.main.json_dml_write WHERE json_valid(payload);
+----
+260
+
+query TTTTTT
+DESCRIBE ns.main.json_dml_write;
+----
+id	BIGINT	YES	NULL	NULL	NULL
+payload	VARCHAR	YES	NULL	NULL	NULL
+
+# JSON fields nested in structs and lists take the same text path.
+statement ok
+SET arrow_lossless_conversion = true;
+
+statement ok
+COPY (SELECT 1::BIGINT AS id, {'attrs': '{"a":1}'::JSON} AS meta,
+      ['{"l":1}'::JSON] AS items)
+TO '{TEST_DIR}/json_dml_nested.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+RESET arrow_lossless_conversion;
+
+query ITT
+SELECT id, meta.attrs, items[1] FROM ns.main.json_dml_nested ORDER BY id;
+----
+1	{"a":1}	{"l":1}
+
+statement ok
+INSERT INTO ns.main.json_dml_nested VALUES (2, {'attrs': '{"a":2}'}, ['{"l":2}']);
+
+statement ok
+UPDATE ns.main.json_dml_nested SET meta = {'attrs': '{"z":9}'} WHERE id = 1;
+
+statement ok
+MERGE INTO ns.main.json_dml_nested AS target
+USING (SELECT 2::BIGINT AS id, ['{"l":22}'] AS items) AS source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE SET items = source.items;
+
+query ITT
+SELECT id, meta.attrs, items[1] FROM ns.main.json_dml_nested ORDER BY id;
+----
+1	{"z":9}	{"l":1}
+2	{"a":2}	{"l":22}
+
+query I
+SELECT count(*) FROM ns.main.json_dml_nested
+WHERE json_valid(meta.attrs) AND json_valid(items[1]);
+----
+2
+
+# Encoding is applied to JSON descendants of an assigned container column too.
+statement error
+UPDATE ns.main.json_dml_nested SET meta = {'attrs': '{bad'} WHERE id = 1;
+----
+<REGEX>:.*Failed to encode JSON.*
+
+statement error
+MERGE INTO ns.main.json_dml_nested AS target
+USING (SELECT 2::BIGINT AS id, ['{bad'] AS items) AS source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE SET items = source.items;
+----
+<REGEX>:.*Failed to encode JSON.*
+
+statement error
+INSERT INTO ns.main.json_dml_nested VALUES (3, {'attrs': '{bad'}, ['{"l":3}']);
+----
+<REGEX>:.*Failed to encode JSON.*
+
+query ITT
+SELECT id, meta.attrs, items[1] FROM ns.main.json_dml_nested ORDER BY id;
+----
+1	{"z":9}	{"l":1}
+2	{"a":2}	{"l":22}
+
+query I
+SELECT count(*) FROM ns.main.json_dml_nested;
+----
+2
+
+# A plain VARCHAR column still accepts arbitrary text.
+statement ok
+COPY (SELECT 1::BIGINT AS id, 'oops'::VARCHAR AS note)
+TO '{TEST_DIR}/json_dml_plain.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+INSERT INTO ns.main.json_dml_plain VALUES (2, '{oops');
+
+query IT
+SELECT id, note FROM ns.main.json_dml_plain ORDER BY id;
+----
+1	oops
+2	{oops
+
+statement ok
+DETACH ns;

@@ -83,32 +83,33 @@ SELECT payload, id FROM json_ns.main.json_data ORDER BY id;
 {"a":1}	1
 {"a":2}	2
 
-statement error
+# A JSON field is assigned VARCHAR text; Lance encodes it as JSONB.
+statement ok
 UPDATE json_ns.main.json_data SET payload = '{"a":3}' WHERE id = 1;
-----
-writes JSON column(s) [payload]
 
-statement error
+statement ok
 MERGE INTO json_ns.main.json_data AS target
-USING (SELECT 1::BIGINT AS id, '{"a":3}'::VARCHAR AS payload) AS source
+USING (SELECT 1::BIGINT AS id, '{"m":1}'::VARCHAR AS payload) AS source
 ON target.id = source.id
 WHEN MATCHED THEN UPDATE SET payload = source.payload;
-----
-writes JSON column(s) [payload]
 
-statement error
+statement ok
 MERGE INTO json_ns.main.json_data AS target
-USING (SELECT 3::BIGINT AS id, '{"a":3}'::VARCHAR AS payload) AS source
+USING (SELECT 3::BIGINT AS id, '{"m":3}'::VARCHAR AS payload) AS source
 ON target.id = source.id
 WHEN NOT MATCHED THEN INSERT (id, payload)
 VALUES (source.id, source.payload);
-----
-writes JSON column(s) [payload]
 
-statement error
-INSERT INTO json_ns.main.json_data VALUES (3, '{"a":3}');
+statement ok
+INSERT INTO json_ns.main.json_data VALUES (4, '{"a":4}');
+
+query TI
+SELECT payload, id FROM json_ns.main.json_data ORDER BY id;
 ----
-writes JSON column(s) [payload]
+{"m":1}	1
+{"a":2}	2
+{"m":3}	3
+{"a":4}	4
 
 statement ok
 DETACH json_ns;

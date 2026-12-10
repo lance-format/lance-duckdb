@@ -19,7 +19,7 @@ use lance::dataset::transaction::Transaction;
 use lance::dataset::write::ExternalBlobMode;
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
-use lance_arrow::json::is_arrow_json_field;
+use lance_arrow::json::{is_arrow_json_field, is_json_field, ARROW_JSON_EXT_NAME};
 use lance_arrow::BLOB_V2_EXT_NAME;
 use lance_core::datatypes::Field as LanceField;
 
@@ -837,10 +837,81 @@ fn align_list_child(child: &FieldRef, reference: &FieldRef) -> Option<FieldRef> 
 }
 
 /// Restates `fields` the way the destination dataset already records them:
-/// list child names, then Arrow extension types.
-fn align_append_fields(fields: &Fields, reference: &Fields) -> Option<Fields> {
+/// list child names, JSON text's logical extension, then Arrow extension types.
+pub(super) fn align_append_fields(fields: &Fields, reference: &Fields) -> Option<Fields> {
     let renamed = align_list_field_names(fields, reference);
-    align_extension_types(renamed.as_ref().unwrap_or(fields), reference).or(renamed)
+    let base = renamed.as_ref().unwrap_or(fields);
+    let tagged = tag_json_input_fields(base, reference);
+    let current = tagged.as_ref().unwrap_or(base);
+    align_extension_types(current, reference)
+        .or(tagged)
+        .or(renamed)
+}
+
+/// DuckDB exposes a stored JSON field as VARCHAR, so its export carries no
+/// extension while the destination records `lance.json` (JSONB). Stamping the
+/// logical `arrow.json` name on that text is what lets Lance's schema check see
+/// the same logical type and its schema adapter encode the text as JSONB.
+/// Only extension-less text is tagged: bytes stay a plain field so Lance still
+/// rejects a BLOB written to a JSON column.
+fn tag_json_input_fields(fields: &Fields, reference: &Fields) -> Option<Fields> {
+    let mut tagged = None;
+    for (idx, field) in fields.iter().enumerate() {
+        let stored = reference
+            .get(idx)
+            .filter(|f| f.name() == field.name())
+            .or_else(|| reference.find(field.name()).map(|(_, f)| f));
+        if let Some(replaced) = stored.and_then(|stored| tag_json_input_field(field, stored)) {
+            tagged.get_or_insert_with(|| fields.to_vec())[idx] = replaced;
+        }
+    }
+    tagged.map(Fields::from)
+}
+
+fn tag_json_input_field(field: &FieldRef, reference: &FieldRef) -> Option<FieldRef> {
+    if is_json_field(reference)
+        && matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+        && field.extension_type_name().is_none()
+    {
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            EXTENSION_TYPE_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        );
+        match reference.extension_type_metadata() {
+            Some(value) => {
+                metadata.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), value.to_string());
+            }
+            None => {
+                metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+            }
+        }
+        return Some(Arc::new(
+            Field::new(field.name(), field.data_type().clone(), field.is_nullable())
+                .with_metadata(metadata),
+        ));
+    }
+    let data_type = match (field.data_type(), reference.data_type()) {
+        (DataType::Struct(children), DataType::Struct(stored)) => {
+            tag_json_input_fields(children, stored).map(DataType::Struct)
+        }
+        (DataType::List(child), DataType::List(stored)) => {
+            tag_json_input_field(child, stored).map(DataType::List)
+        }
+        (DataType::LargeList(child), DataType::LargeList(stored)) => {
+            tag_json_input_field(child, stored).map(DataType::LargeList)
+        }
+        (DataType::FixedSizeList(child, size), DataType::FixedSizeList(stored, _))
+            if !matches!(child.data_type(), DataType::Struct(_)) =>
+        {
+            tag_json_input_field(child, stored).map(|child| DataType::FixedSizeList(child, *size))
+        }
+        (DataType::Map(entries, sorted), DataType::Map(stored, _)) => {
+            tag_json_input_field(entries, stored).map(|entries| DataType::Map(entries, *sorted))
+        }
+        _ => None,
+    }?;
+    Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
 }
 
 /// Gives incoming fields the Arrow extension types the destination records.
@@ -2426,6 +2497,77 @@ mod align_tests {
 
         let plain = build_output_schema(&input, &conversions, None, &[]).unwrap();
         assert_eq!(plain.field(0).extension_type_name(), None);
+    }
+
+    #[test]
+    fn tags_varchar_text_written_to_a_json_column() {
+        let text = column("j", DataType::Utf8, None);
+        let jsonb = column("j", DataType::LargeBinary, Some((JSON_EXT_NAME, None)));
+        let aligned = align_append_fields(&text, &jsonb).expect("expected arrow.json");
+        assert_eq!(extension(&aligned[0]), (Some(ARROW_JSON_EXT_NAME), None));
+        assert_eq!(aligned[0].data_type(), &DataType::Utf8);
+
+        // Text already carrying the extension keeps it, and follows the
+        // destination's extension metadata.
+        let tagged = column("j", DataType::Utf8, Some((ARROW_JSON_EXT_NAME, Some(""))));
+        let with_meta = column(
+            "j",
+            DataType::LargeBinary,
+            Some((JSON_EXT_NAME, Some("meta"))),
+        );
+        let aligned = align_append_fields(&tagged, &with_meta).expect("expected metadata");
+        assert_eq!(
+            extension(&aligned[0]),
+            (Some(ARROW_JSON_EXT_NAME), Some("meta"))
+        );
+    }
+
+    #[test]
+    fn leaves_bytes_views_and_other_extensions_to_lance() {
+        let jsonb = column("j", DataType::LargeBinary, Some((JSON_EXT_NAME, None)));
+        for incoming in [
+            column("j", DataType::LargeBinary, None),
+            column("j", DataType::Utf8View, None),
+            column("j", DataType::Int32, None),
+            column("j", DataType::Utf8, Some((OPAQUE, Some(BIT_META)))),
+        ] {
+            assert!(align_append_fields(&incoming, &jsonb).is_none());
+        }
+        // A plain VARCHAR column has nothing to restate.
+        let text = column("j", DataType::Utf8, None);
+        assert!(align_append_fields(&text, &text.clone()).is_none());
+    }
+
+    #[test]
+    fn tags_json_text_nested_in_structs_and_lists() {
+        let child = |data_type: DataType, extension: Option<&str>| {
+            let mut metadata = HashMap::new();
+            if let Some(name) = extension {
+                metadata.insert(EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string());
+            }
+            Arc::new(Field::new("item", data_type, true).with_metadata(metadata))
+        };
+        let text = || child(DataType::Utf8, None);
+        let jsonb = || child(DataType::LargeBinary, Some(JSON_EXT_NAME));
+
+        for (incoming, stored) in [
+            (
+                DataType::Struct(Fields::from(vec![text()])),
+                DataType::Struct(Fields::from(vec![jsonb()])),
+            ),
+            (DataType::List(text()), DataType::List(jsonb())),
+        ] {
+            let incoming = Fields::from(vec![Field::new("meta", incoming, true)]);
+            let stored = Fields::from(vec![Field::new("meta", stored, true)]);
+            let aligned = align_append_fields(&incoming, &stored).expect("expected a tagged child");
+            let nested = match aligned[0].data_type() {
+                DataType::Struct(children) => children[0].clone(),
+                DataType::List(child) => child.clone(),
+                other => panic!("unexpected nested type {other}"),
+            };
+            assert!(is_arrow_json_field(&nested));
+            assert_eq!(nested.data_type(), &DataType::Utf8);
+        }
     }
 }
 
