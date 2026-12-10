@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
 use lance::session::{CacheSpec, Session};
-use lance_core::cache::{CacheBackend, MokaCacheBackend, QuickCacheBackend, QuickCacheShardPolicy};
+use lance_core::cache::{CacheBackend, QuickCacheBackend, QuickCacheShardPolicy};
 
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 
@@ -86,8 +86,10 @@ fn create_session_inner(
                 u64_to_usize(metadata_cache_size_bytes, "metadata_cache_size_bytes")?,
             )
         };
-    let index_cache: Arc<dyn CacheBackend> =
-        Arc::new(MokaCacheBackend::with_capacity(index_cache_size_bytes));
+    let index_cache: Arc<dyn CacheBackend> = Arc::new(QuickCacheBackend::with_shard_policy(
+        index_cache_size_bytes,
+        QuickCacheShardPolicy::Single,
+    ));
     let metadata_cache: Arc<dyn CacheBackend> = Arc::new(QuickCacheBackend::with_shard_policy(
         metadata_cache_size_bytes,
         QuickCacheShardPolicy::Recommended,
@@ -253,6 +255,19 @@ mod tests {
 
     use super::super::dataset::{lance_close_dataset, lance_open_dataset_with_session};
     use super::*;
+
+    #[test]
+    fn test_create_session_uses_quick_cache_for_index_and_metadata() {
+        let handle = create_session_inner(0, 0).unwrap();
+        assert_eq!(
+            handle.index_cache.diagnostics().kind,
+            lance_core::cache::CacheBackendKind::Quick
+        );
+        assert_eq!(
+            handle.metadata_cache.diagnostics().kind,
+            lance_core::cache::CacheBackendKind::Quick
+        );
+    }
 
     #[test]
     fn test_create_session_and_get_stats() {
