@@ -453,6 +453,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tencent_cos_provider_is_enabled() {
+        assert!(ObjectStoreRegistry::default().get_provider("cos").is_some());
+    }
+
+    #[test]
     fn only_the_exact_target_root_is_primary() {
         assert!(is_target_root(
             "s3://bucket/table.lance/",
