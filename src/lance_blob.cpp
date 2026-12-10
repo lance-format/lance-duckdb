@@ -577,11 +577,18 @@ static void NormalizeLanceInsertBlobCasts(LogicalOperator &op) {
   }
 }
 
-static void LanceBlobPostBind(PlannerExtensionInput &,
+static void LanceBlobPreBind(PlannerExtensionInput &input,
+                             SQLStatement &statement) {
+  LancePreBindReturning(input, statement);
+}
+
+static void LanceBlobPostBind(PlannerExtensionInput &input,
                               BoundStatement &statement) {
   if (statement.plan) {
     NormalizeLanceInsertBlobCasts(*statement.plan);
-    LanceWrapReturningOperator(*statement.plan);
+    LanceWrapReturningOperator(input, *statement.plan);
+  } else {
+    LanceClearReturningHints(input);
   }
 }
 
@@ -626,7 +633,9 @@ void RegisterLanceBlobInput(ExtensionLoader &loader) {
 
 void RegisterLanceBlobPlannerExtension(DBConfig &config) {
   PlannerExtension extension;
+  extension.pre_bind_function = LanceBlobPreBind;
   extension.post_bind_function = LanceBlobPostBind;
+  extension.planner_info = LanceMakeReturningPlannerInfo();
   PlannerExtension::Register(config, std::move(extension));
 }
 

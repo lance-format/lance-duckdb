@@ -252,5 +252,104 @@ SELECT count(*), sum(v) FROM ns.main.returning_rows;
 ----
 2	22
 
+# DELETE RETURNING exposes _rowaddr and lineage version columns, including
+# when aliased (even to another virtual column's name like `rowid`).
+statement ok
+CREATE TABLE ns.main.returning_lineage WITH (enable_stable_row_ids = true) AS
+SELECT i::BIGINT AS id, i::INTEGER AS v FROM range(0, 3) r(i);
+
+statement ok
+INSERT INTO ns.main.returning_lineage VALUES (10, 10), (11, 11);
+
+statement ok
+UPDATE ns.main.returning_lineage SET v = 99 WHERE id = 1;
+
+query IIIII nosort delete_returning_lineage_all
+SELECT id, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version
+FROM ns.main.returning_lineage
+WHERE id = 10;
+----
+
+query IIIII nosort delete_returning_lineage_all
+DELETE FROM ns.main.returning_lineage
+WHERE id = 10
+RETURNING id, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version;
+----
+
+query IIII nosort delete_returning_lineage_aliased
+SELECT _rowid AS rowid, _rowaddr AS address, _row_created_at_version AS created_version, _row_last_updated_at_version AS updated_version
+FROM ns.main.returning_lineage
+WHERE id = 1;
+----
+
+query IIII nosort delete_returning_lineage_aliased
+DELETE FROM ns.main.returning_lineage
+WHERE id = 1
+RETURNING _rowid AS rowid, _rowaddr AS address, _row_created_at_version AS created_version, _row_last_updated_at_version AS updated_version;
+----
+
+query IIII
+DELETE FROM ns.main.returning_lineage
+WHERE id = 11
+RETURNING _rowaddr + 1 AS next_addr, _rowaddr AS a1, _rowaddr AS a2, _rowid AS r;
+----
+4294967298	4294967297	4294967297	4
+
+query II
+WITH deleted AS (
+  DELETE FROM ns.main.returning_lineage
+  WHERE id = 0
+  RETURNING _rowaddr AS address, _rowid AS rowid
+)
+SELECT address, rowid FROM deleted;
+----
+0	0
+
+statement ok
+PREPARE returning_delete_alias AS
+DELETE FROM ns.main.returning_lineage
+WHERE id = $1
+RETURNING _rowaddr AS address, _rowid AS rowid;
+
+query II
+EXECUTE returning_delete_alias(2);
+----
+2	2
+
+statement ok
+INSERT INTO ns.main.returning_lineage VALUES (20, 20);
+
+query II nosort delete_returning_using_lineage
+SELECT id, _rowaddr AS address
+FROM ns.main.returning_lineage
+WHERE id = 20;
+----
+
+query II nosort delete_returning_using_lineage
+DELETE FROM ns.main.returning_lineage AS t USING range(2) s(i)
+WHERE t.id = 20
+RETURNING t.id, t._rowaddr AS address;
+----
+
+# Without stable row ids, _rowaddr is still returned and version columns fail
+# before committing the delete.
+statement ok
+CREATE TABLE ns.main.returning_plain AS SELECT 1::BIGINT AS id UNION ALL SELECT 2::BIGINT AS id;
+
+query II
+DELETE FROM ns.main.returning_plain WHERE id = 1 RETURNING id, _rowaddr AS address;
+----
+1	0
+
+statement error
+DELETE FROM ns.main.returning_plain WHERE id = 2 RETURNING _row_created_at_version AS created_version;
+----
+require a Lance dataset with stable row ids
+
+query I
+SELECT id FROM ns.main.returning_plain;
+----
+2
+
 statement ok
 DETACH ns;

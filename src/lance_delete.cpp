@@ -100,6 +100,7 @@ public:
                       shared_ptr<LanceDatasetCacheEntry> dataset_p,
                       idx_t row_id_index_p, LogicalType row_id_type_p,
                       vector<idx_t> return_columns_p,
+                      vector<idx_t> expr_chunk_indices_p,
                       idx_t rowid_output_index_p,
                       idx_t lance_rowid_output_index_p, bool return_chunk_p,
                       idx_t estimated_cardinality)
@@ -109,9 +110,21 @@ public:
         table(table_p), dataset(std::move(dataset_p)),
         row_id_index(row_id_index_p), row_id_type(std::move(row_id_type_p)),
         return_columns(std::move(return_columns_p)),
+        expr_chunk_indices(std::move(expr_chunk_indices_p)),
         rowid_output_index(rowid_output_index_p),
         lance_rowid_output_index(lance_rowid_output_index_p),
         return_chunk(return_chunk_p) {}
+
+  void SetVirtualReturnColumns(vector<idx_t> virtual_expr_indices) override {
+    virtual_return_columns.assign(virtual_expr_indices.size(),
+                                  DConstants::INVALID_INDEX);
+    for (idx_t i = 0; i < virtual_expr_indices.size(); i++) {
+      auto expr_idx = virtual_expr_indices[i];
+      if (expr_idx != DConstants::INVALID_INDEX) {
+        virtual_return_columns[i] = expr_chunk_indices.at(expr_idx);
+      }
+    }
+  }
 
   bool IsSink() const override { return true; }
   bool IsSource() const override { return true; }
@@ -180,6 +193,7 @@ public:
         }
       }
       for (idx_t i = return_columns.size(); i < types.size(); i++) {
+        auto virtual_offset = i - return_columns.size();
         if (i == rowid_output_index) {
           const bool rowid_needed =
               i < returning_needed.size() ? returning_needed[i] : true;
@@ -208,6 +222,11 @@ public:
               dst[row] = row_ids[row];
             }
           }
+        } else if (virtual_offset < virtual_return_columns.size() &&
+                   virtual_return_columns[virtual_offset] !=
+                       DConstants::INVALID_INDEX) {
+          rows.data[i].Reference(
+              chunk.data[virtual_return_columns[virtual_offset]]);
         } else {
           rows.data[i].Reference(Value(types[i]), count_t(chunk.size()));
         }
@@ -277,6 +296,8 @@ private:
   idx_t row_id_index;
   LogicalType row_id_type;
   vector<idx_t> return_columns;
+  vector<idx_t> expr_chunk_indices;
+  vector<idx_t> virtual_return_columns;
   idx_t rowid_output_index;
   idx_t lance_rowid_output_index;
   bool return_chunk;
@@ -383,7 +404,13 @@ PhysicalOperator &PlanLanceDelete(ClientContext &context,
   auto return_columns = op.return_columns;
   idx_t rowid_output_index = DConstants::INVALID_INDEX;
   idx_t lance_rowid_output_index = DConstants::INVALID_INDEX;
+  vector<idx_t> expr_chunk_indices;
   if (op.return_chunk) {
+    expr_chunk_indices.reserve(op.expressions.size());
+    for (const auto &expr : op.expressions) {
+      expr_chunk_indices.push_back(
+          expr->Cast<BoundReferenceExpression>().Index());
+    }
     auto virtual_columns = lance_table->GetVirtualColumns();
     if (op.types.size() != return_columns.size() + virtual_columns.size()) {
       throw InternalException(
@@ -404,13 +431,14 @@ PhysicalOperator &PlanLanceDelete(ClientContext &context,
     }
     for (auto &index : return_columns) {
       if (index != DConstants::INVALID_INDEX) {
-        index = op.expressions[index]->Cast<BoundReferenceExpression>().Index();
+        index = expr_chunk_indices.at(index);
       }
     }
   }
   auto &del = planner.Make<PhysicalLanceDelete>(
       op.types, *lance_table, std::move(dataset), row_id.Index(),
-      row_id.GetReturnType(), std::move(return_columns), rowid_output_index,
+      row_id.GetReturnType(), std::move(return_columns),
+      std::move(expr_chunk_indices), rowid_output_index,
       lance_rowid_output_index, op.return_chunk, op.estimated_cardinality);
   del.children.push_back(child);
   return del;
