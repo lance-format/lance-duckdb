@@ -1,18 +1,18 @@
 #include "lance_returning.hpp"
-#include "duckdb/planner/column_binding_map.hpp"
-#include "duckdb/planner/operator/logical_extension_operator.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_merge_into.hpp"
-#include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/planner/operator/logical_create_table.hpp"
-#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/planner/operator/logical_insert.hpp"
-#include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_extension_operator.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "lance_scan_bind_data.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
@@ -23,8 +23,8 @@
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_session_state.hpp"
-#include "lance_table_entry.hpp"
 #include "lance_storage.hpp"
+#include "lance_table_entry.hpp"
 #include "lance_write.hpp"
 
 namespace duckdb {
@@ -440,7 +440,53 @@ static void BindLanceDeleteReturning(LogicalDelete &del,
   MaskUnusedLanceTargetColumns(del, *get, del.table);
 }
 
+// DuckDB assigns RETURNING virtual positions in first-reference order, while
+// LogicalDelete emits them in virtual-map order. Only signed rowid has a unique
+// type that preserves its identity after binding; aliases cannot identify the
+// unsigned columns. Reject those references before any mutation is planned.
+static void BindDeleteReturningVirtualColumns(LogicalOperator &projection,
+                                              LogicalDelete &del) {
+  const auto column_count = del.table.GetTypes().size();
+  optional_idx rowid_output;
+  idx_t output = column_count;
+  for (const auto &entry : del.table.GetVirtualColumns()) {
+    if (entry.first == COLUMN_IDENTIFIER_ROW_ID) {
+      rowid_output = output;
+    }
+    output++;
+  }
+  for (auto &expression : projection.expressions) {
+    // DuckDB hoists lambda captures into the enclosing function's children.
+    // Visiting bound column references reaches table captures without touching
+    // the lambda body's local BoundReferenceExpressions.
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+        expression,
+        [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &) {
+          if (ref.Binding().table_index != del.table_index ||
+              ref.Binding().column_index < column_count) {
+            return;
+          }
+          if (ref.GetReturnType() != LogicalType::ROW_TYPE) {
+            throw NotImplementedException(
+                "DELETE RETURNING does not support unsigned Lance virtual "
+                "columns; ordinary columns and signed rowid are supported");
+          }
+          if (!rowid_output.IsValid()) {
+            throw InternalException(
+                "Lance DELETE RETURNING is missing signed rowid");
+          }
+          ref.BindingMutable().column_index =
+              ProjectionIndex(rowid_output.GetIndex());
+        });
+  }
+}
+
 static void WrapReturningOperator(LogicalOperator &plan) {
+  for (auto &child : plan.children) {
+    if (child) {
+      WrapReturningOperator(*child);
+    }
+  }
   if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
       !plan.children.empty() && plan.children[0]) {
     auto &child = *plan.children[0];
@@ -480,6 +526,10 @@ static void WrapReturningOperator(LogicalOperator &plan) {
       break;
     }
     if (returns && dynamic_cast<LanceTableEntry *>(table)) {
+      if (child.type == LogicalOperatorType::LOGICAL_DELETE) {
+        auto &del = child.Cast<LogicalDelete>();
+        BindDeleteReturningVirtualColumns(plan, del);
+      }
       vector<bool> needed(child.GetColumnBindings().size(), false);
       for (auto &expression : plan.expressions) {
         ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
@@ -500,11 +550,6 @@ static void WrapReturningOperator(LogicalOperator &plan) {
       }
       plan.children[0] = make_uniq<LanceReturningCarrier>(
           std::move(plan.children[0]), std::move(needed));
-    }
-  }
-  for (auto &child : plan.children) {
-    if (child) {
-      WrapReturningOperator(*child);
     }
   }
 }

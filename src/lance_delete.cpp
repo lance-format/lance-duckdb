@@ -14,6 +14,7 @@
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
 #include "lance_returning.hpp"
+#include "lance_rowid.hpp"
 #include "lance_scan_bind_data.hpp"
 #include "lance_table_entry.hpp"
 #include "lance_write_fence.hpp"
@@ -53,11 +54,12 @@ bool IsUnfilteredLanceScan(LogicalOperator &node) {
 class LanceDeleteGlobalState : public GlobalSinkState {
 public:
   LanceDeleteGlobalState(ClientContext &context,
-                         const vector<LogicalType> &types, bool return_chunk) {
+                         const vector<LogicalType> &types,
+                         const LogicalType &row_id_type, bool return_chunk) {
     if (return_chunk) {
       returning = make_uniq<ColumnDataCollection>(context, types);
-      seen = make_uniq<RowIdDeduplicator>(
-          context, vector<LogicalType>{LogicalType::ROW_TYPE});
+      seen = make_uniq<RowIdDeduplicator>(context,
+                                          vector<LogicalType>{row_id_type});
     }
   }
 
@@ -96,14 +98,19 @@ public:
   PhysicalLanceDelete(PhysicalPlan &physical_plan, vector<LogicalType> types_p,
                       LanceTableEntry &table_p,
                       shared_ptr<LanceDatasetCacheEntry> dataset_p,
-                      idx_t row_id_index_p, vector<idx_t> return_columns_p,
-                      bool return_chunk_p, idx_t estimated_cardinality)
+                      idx_t row_id_index_p, LogicalType row_id_type_p,
+                      vector<idx_t> return_columns_p,
+                      idx_t rowid_output_index_p,
+                      idx_t lance_rowid_output_index_p, bool return_chunk_p,
+                      idx_t estimated_cardinality)
       : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION,
                          std::move(types_p), estimated_cardinality),
         LanceReturningOperator(return_chunk_p ? types.size() : 0),
         table(table_p), dataset(std::move(dataset_p)),
-        row_id_index(row_id_index_p),
+        row_id_index(row_id_index_p), row_id_type(std::move(row_id_type_p)),
         return_columns(std::move(return_columns_p)),
+        rowid_output_index(rowid_output_index_p),
+        lance_rowid_output_index(lance_rowid_output_index_p),
         return_chunk(return_chunk_p) {}
 
   bool IsSink() const override { return true; }
@@ -113,8 +120,8 @@ public:
 
   unique_ptr<GlobalSinkState>
   GetGlobalSinkState(ClientContext &context) const override {
-    auto state =
-        make_uniq<LanceDeleteGlobalState>(context, types, return_chunk);
+    auto state = make_uniq<LanceDeleteGlobalState>(context, types, row_id_type,
+                                                   return_chunk);
     state->write_ticket = LanceAcquireWriteTicket(
         context, LanceBuildDatasetCacheKeyForTable(context, table), true,
         LanceFencePhysicalUriForTable(context, table));
@@ -145,17 +152,12 @@ public:
       }
     }
 
-    UnifiedVectorFormat format;
-    chunk.data[row_id_index].ToUnifiedFormat(format);
-    auto row_id_data = UnifiedVectorFormat::GetData<int64_t>(format);
     vector<uint64_t> row_ids;
-    row_ids.reserve(chunk.size());
-    for (idx_t i = 0; i < chunk.size(); i++) {
-      auto idx = format.sel->get_index(i);
-      if (!format.validity.RowIsValid(idx) || row_id_data[idx] < 0) {
-        throw InternalException("Lance DELETE received an invalid row id");
-      }
-      row_ids.push_back(NumericCast<uint64_t>(row_id_data[idx]));
+    string rowid_detail;
+    if (LanceTryExtractRowIds(chunk.data[row_id_index], chunk.size(), row_ids,
+                              rowid_detail) != LanceRowIdExtractStatus::Ok) {
+      throw InternalException("Lance DELETE received an invalid row id: " +
+                              rowid_detail);
     }
 
     if (!return_chunk) {
@@ -177,8 +179,39 @@ public:
           rows.data[i].Reference(chunk.data[return_columns[i]]);
         }
       }
-      // Lance exposes DuckDB's single virtual rowid after the physical fields.
-      rows.data[return_columns.size()].Reference(chunk.data[row_id_index]);
+      for (idx_t i = return_columns.size(); i < types.size(); i++) {
+        if (i == rowid_output_index) {
+          const bool rowid_needed =
+              i < returning_needed.size() ? returning_needed[i] : true;
+          if (!rowid_needed) {
+            rows.data[i].Reference(Value(types[i]), count_t(chunk.size()));
+          } else if (chunk.data[row_id_index].GetType() ==
+                     LogicalType::ROW_TYPE) {
+            rows.data[i].Reference(chunk.data[row_id_index]);
+          } else {
+            auto dst = FlatVector::GetDataMutable<int64_t>(rows.data[i]);
+            for (idx_t row = 0; row < row_ids.size(); row++) {
+              if (row_ids[row] >
+                  NumericCast<uint64_t>(NumericLimits<int64_t>::Maximum())) {
+                throw InvalidInputException(
+                    "Lance rowid values must fit in signed 64-bit integers");
+              }
+              dst[row] = NumericCast<int64_t>(row_ids[row]);
+            }
+          }
+        } else if (i == lance_rowid_output_index) {
+          if (chunk.data[row_id_index].GetType() == LogicalType::UBIGINT) {
+            rows.data[i].Reference(chunk.data[row_id_index]);
+          } else {
+            auto dst = FlatVector::GetDataMutable<uint64_t>(rows.data[i]);
+            for (idx_t row = 0; row < row_ids.size(); row++) {
+              dst[row] = row_ids[row];
+            }
+          }
+        } else {
+          rows.data[i].Reference(Value(types[i]), count_t(chunk.size()));
+        }
+      }
       gstate.returning->Append(rows);
     }
     return SinkResultType::NEED_MORE_INPUT;
@@ -242,7 +275,10 @@ private:
   LanceTableEntry &table;
   shared_ptr<LanceDatasetCacheEntry> dataset;
   idx_t row_id_index;
+  LogicalType row_id_type;
   vector<idx_t> return_columns;
+  idx_t rowid_output_index;
+  idx_t lance_rowid_output_index;
   bool return_chunk;
 };
 
@@ -345,10 +381,26 @@ PhysicalOperator &PlanLanceDelete(ClientContext &context,
   auto &child = plan ? *plan : planner.CreatePlan(*op.children[0]);
   auto &row_id = op.expressions[0]->Cast<BoundReferenceExpression>();
   auto return_columns = op.return_columns;
+  idx_t rowid_output_index = DConstants::INVALID_INDEX;
+  idx_t lance_rowid_output_index = DConstants::INVALID_INDEX;
   if (op.return_chunk) {
-    if (op.types.size() != return_columns.size() + 1) {
+    auto virtual_columns = lance_table->GetVirtualColumns();
+    if (op.types.size() != return_columns.size() + virtual_columns.size()) {
       throw InternalException(
           "Lance DELETE RETURNING has unexpected virtual columns");
+    }
+    idx_t virtual_idx = return_columns.size();
+    for (const auto &entry : virtual_columns) {
+      if (entry.first == COLUMN_IDENTIFIER_ROW_ID) {
+        rowid_output_index = virtual_idx;
+      } else if (entry.first == LANCE_COLUMN_IDENTIFIER_ROW_ID) {
+        lance_rowid_output_index = virtual_idx;
+      }
+      virtual_idx++;
+    }
+    if (rowid_output_index == DConstants::INVALID_INDEX) {
+      throw InternalException(
+          "Lance DELETE RETURNING is missing the rowid virtual column");
     }
     for (auto &index : return_columns) {
       if (index != DConstants::INVALID_INDEX) {
@@ -358,7 +410,8 @@ PhysicalOperator &PlanLanceDelete(ClientContext &context,
   }
   auto &del = planner.Make<PhysicalLanceDelete>(
       op.types, *lance_table, std::move(dataset), row_id.Index(),
-      std::move(return_columns), op.return_chunk, op.estimated_cardinality);
+      row_id.GetReturnType(), std::move(return_columns), rowid_output_index,
+      lance_rowid_output_index, op.return_chunk, op.estimated_cardinality);
   del.children.push_back(child);
   return del;
 }

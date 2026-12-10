@@ -1,0 +1,293 @@
+# name: test/sql/dml_delete_returning_virtual.test
+# description: DELETE RETURNING rejects unsigned virtual references before mutation
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.t WITH (enable_stable_row_ids = true) AS
+SELECT 10::BIGINT AS id, 100::BIGINT AS v;
+
+statement ok
+INSERT INTO ns.main.t VALUES (20, 200);
+
+statement ok
+CREATE MACRO keep_second(a, b) AS b;
+
+statement ok
+CREATE MACRO wrapped_address(a) AS keep_second(0, a);
+
+# Preserve every row value and its lineage across rejected statements.
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING _rowid AS rowid;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING _rowaddr AS address;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING _row_created_at_version AS created;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING _row_last_updated_at_version AS updated;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING CAST(_rowaddr AS BIGINT);
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING _rowaddr + 1, _rowaddr, rowid;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING keep_second(_rowid, _rowaddr) AS address;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING wrapped_address(_rowaddr), _rowid;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING wrapped_address(_rowaddr) AS nested_address;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING list_transform([_rowid], lambda _rowaddr : _rowaddr + _row_created_at_version);
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING list_reduce([_rowid], lambda a, b : a + b + _rowaddr);
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING list_transform([id], lambda x : list_transform([x], lambda y : y + _rowaddr));
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE id = 20 RETURNING * REPLACE (_rowaddr AS v);
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t AS t USING range(2) s(i) WHERE t.id = 20 RETURNING t._rowaddr;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+WITH deleted AS (DELETE FROM ns.main.t WHERE id = 20 RETURNING _rowaddr) SELECT * FROM deleted;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+PREPARE unsupported_returning AS DELETE FROM ns.main.t WHERE id = $1 RETURNING _rowaddr;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+EXPLAIN DELETE FROM ns.main.t WHERE id = 20 RETURNING _rowaddr;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+statement error
+DELETE FROM ns.main.t WHERE FALSE RETURNING _rowaddr;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query IIIIII rowsort unchanged_virtual_rows
+SELECT id, v, _rowid, _rowaddr, _row_created_at_version, _row_last_updated_at_version FROM ns.main.t;
+----
+
+# Ordinary expressions, macro expansion, and lambda locals keep native semantics.
+query IIII nosort signed_row_image
+SELECT id, rowid AS _rowaddr, keep_second(_rowaddr, rowid) AS r, CAST(rowid AS UBIGINT)
+FROM ns.main.t WHERE id = 20;
+----
+
+query IIII nosort signed_row_image
+DELETE FROM ns.main.t WHERE id = 20
+RETURNING id, rowid AS _rowaddr, keep_second(_rowaddr, rowid) AS r, CAST(rowid AS UBIGINT);
+----
+
+query II nosort signed_lambda_image
+SELECT list_transform([id], lambda _rowaddr : _rowaddr + rowid)[1],
+       list_transform([id], lambda x : x + v)[1]
+FROM ns.main.t WHERE id = 10;
+----
+
+query II nosort signed_lambda_image
+DELETE FROM ns.main.t WHERE id = 10
+RETURNING list_transform([id], lambda _rowaddr : _rowaddr + rowid)[1],
+          list_transform([id], lambda x : x + v)[1];
+----
+
+statement ok
+INSERT INTO ns.main.t VALUES (30, 300);
+
+query I
+DELETE FROM ns.main.t RETURNING * EXCLUDE (v);
+----
+30
+
+# A physical rowid shadows the signed virtual column. Ordinary UBIGINTs
+# and virtual-looking output aliases remain supported.
+statement ok
+CREATE TABLE ns.main.shadowed AS SELECT 1::UBIGINT AS address, 2::UBIGINT AS identifier, 3::BIGINT AS rowid;
+
+query III
+DELETE FROM ns.main.shadowed RETURNING address AS _rowaddr, identifier AS _rowid, rowid AS c;
+----
+1	2	3
+
+# Rejection also applies without stable row IDs and to multi-batch inputs.
+statement ok
+CREATE TABLE ns.main.plain AS SELECT i::BIGINT AS id FROM range(5000) r(i);
+
+query I rowsort unchanged_plain
+SELECT id FROM ns.main.plain;
+----
+
+statement error
+DELETE FROM ns.main.plain RETURNING _rowaddr;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+statement error
+DELETE FROM ns.main.plain RETURNING _row_created_at_version;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query I rowsort unchanged_plain
+SELECT id FROM ns.main.plain;
+----
+
+statement ok
+PREPARE supported_returning AS DELETE FROM ns.main.plain WHERE id = $1 RETURNING rowid AS address;
+
+query I
+EXECUTE supported_returning(4999);
+----
+4999
+
+query II rowsort plain_using_image
+SELECT id, rowid FROM ns.main.plain WHERE id < 2;
+----
+
+query II rowsort plain_using_image
+DELETE FROM ns.main.plain AS t USING range(3) s(i) WHERE t.id < 2 RETURNING t.id, t.rowid;
+----
+
+query I
+WITH deleted AS (DELETE FROM ns.main.plain WHERE id = 2 RETURNING rowid AS r) SELECT r FROM deleted;
+----
+2
+
+query I
+DELETE FROM ns.main.plain WHERE id = 3 RETURNING *;
+----
+3
+
+query I
+DELETE FROM ns.main.plain WHERE id = 4 RETURNING * REPLACE (id + 1 AS id);
+----
+5
+
+query I rowsort multi_batch_returning
+SELECT rowid FROM ns.main.plain;
+----
+
+query I rowsort multi_batch_returning
+DELETE FROM ns.main.plain RETURNING rowid AS r;
+----
+
+statement ok
+DETACH ns;

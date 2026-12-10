@@ -193,6 +193,22 @@ query II rowsort delete_returning_rowid
 DELETE FROM ns.main.returning_rows RETURNING id, rowid;
 ----
 
+statement ok
+INSERT INTO ns.main.returning_rows VALUES (60, 60, 'lance_rowid', NULL);
+
+statement error
+DELETE FROM ns.main.returning_rows RETURNING id, rowid, _rowid;
+----
+DELETE RETURNING does not support unsigned Lance virtual columns
+
+query I
+SELECT id FROM ns.main.returning_rows;
+----
+60
+
+statement ok
+DELETE FROM ns.main.returning_rows;
+
 # An error after several returned batches also rolls back every inserted row.
 statement error
 INSERT INTO ns.main.returning_rows (id, label)

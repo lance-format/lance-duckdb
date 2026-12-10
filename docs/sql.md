@@ -64,10 +64,11 @@ WHERE _row_last_updated_at_version > 12;
 ```
 
 Predicates on these columns are evaluated by DuckDB after the scan; they are not pushed to Lance. They
-are available when scanning a dataset path, including the `<name>.lance` directory of a table in an
-attached directory namespace, but not on a name bound through `ATTACH` (`_rowid` is also path-only;
-`rowid` is the attached-table equivalent) or on tables read through a REST namespace `query_table`
-endpoint.
+are available when scanning a dataset path (including the `<name>.lance` directory of a table in an
+attached directory namespace) as well as on attached namespace tables (`rowid` remains available as
+the signed 64-bit DuckDB equivalent). On tables read through a REST namespace `query_table`
+endpoint, `_rowid` is available while the row address and lineage columns (`_rowaddr`,
+`_row_created_at_version`, `_row_last_updated_at_version`) are not.
 
 ### Aggregate memory
 
@@ -356,9 +357,9 @@ Named parameters:
 
 Output:
 - Dataset columns plus `_distance` (smaller is closer).
-- `_rowid`, a virtual column as in a table scan: the row id of each hit, equal to the row id a
-  scan of the same dataset version returns (`_rowid` on a dataset path, `rowid` on an attached
-  table; the physical row address unless the dataset enables stable row ids). Select or filter it
+- `_rowid`, a virtual column as in a table scan: the row id of each hit, equal to the `_rowid` a
+  scan of the same dataset version returns (or `rowid` as the signed 64-bit DuckDB equivalent;
+  the physical row address unless the dataset enables stable row ids). Select or filter it
   by name; `SELECT *` leaves it out, so alias it to keep it in written results, for example
   `SELECT *, _rowid AS hit_rowid`. An explicit `version` returns row IDs from the selected snapshot.
   Inside a `DELETE`, an unversioned search of the attached target table reads
@@ -763,6 +764,15 @@ INSERT INTO ns.main.my_table VALUES (5, 'e') RETURNING id, s;
 UPDATE ns.main.my_table SET s = upper(s) WHERE id = 5 RETURNING *;
 DELETE FROM ns.main.my_table WHERE id = 5 RETURNING id, s;
 ```
+
+For `DELETE ... RETURNING`, ordinary columns and DuckDB's signed `rowid` are
+supported, including aliases and expressions. References to the unsigned Lance
+virtual columns (`_rowid`, `_rowaddr`, `_row_created_at_version`, and
+`_row_last_updated_at_version`) are rejected during binding, before deletion.
+This also applies when a macro expansion or lambda capture references one of
+these columns. A physical column named `rowid` follows normal DuckDB shadowing
+rules. The unsigned virtual columns remain available in table scans and DELETE
+predicates. `RETURNING *` expands ordinary columns.
 
 Returned rows have no guaranteed order. They describe the statement's affected
 rows; inside an explicit transaction they do not imply that `COMMIT` has

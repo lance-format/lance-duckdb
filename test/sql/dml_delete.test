@@ -165,3 +165,48 @@ SELECT count(*) FROM quoted_delete.items;
 
 statement ok
 DETACH quoted_delete;
+
+# Attached catalog tables expose `_rowid` (UBIGINT), including values above
+# INT64_MAX in fallback filter paths.
+statement ok
+ATTACH '{TEST_DIR}/delete_lance_rowid_namespace' AS lance_rowid_ns (TYPE LANCE);
+
+statement ok
+CREATE OR REPLACE TABLE lance_rowid_ns.main.items AS
+SELECT 1::BIGINT AS id
+UNION ALL
+SELECT 2::BIGINT AS id;
+
+query II
+SELECT _rowid, id FROM lance_rowid_ns.main.items ORDER BY id;
+----
+0	1
+1	2
+
+query I
+DELETE FROM lance_rowid_ns.main.items WHERE _rowid = 9223372036854775808;
+----
+0
+
+query I
+DELETE FROM lance_rowid_ns.main.items WHERE _rowid = 18446744073709551615;
+----
+0
+
+query I
+DELETE FROM lance_rowid_ns.main.items WHERE _rowid IN (9223372036854775808, 18446744073709551615);
+----
+0
+
+query I
+DELETE FROM lance_rowid_ns.main.items WHERE _rowid = 1;
+----
+1
+
+query II
+SELECT _rowid, id FROM lance_rowid_ns.main.items ORDER BY id;
+----
+0	1
+
+statement ok
+DETACH lance_rowid_ns;
