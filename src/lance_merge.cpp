@@ -917,25 +917,15 @@ PhysicalOperator &PlanLanceMergeInto(ClientContext &context,
       switch (bound_action->action_type) {
       case MergeActionType::MERGE_UPDATE: {
         vector<string> updated_coerced_columns;
-        vector<string> updated_json_columns;
         for (auto column_idx : bound_action->columns) {
           const auto &target_name =
               lance_table->PhysicalColumnName(column_idx.index);
           if (lance_table->IsCoercedColumn(target_name)) {
             updated_coerced_columns.push_back(target_name);
           }
-          if (lance_table->IsJsonColumn(target_name)) {
-            updated_json_columns.push_back(target_name);
-          }
         }
         if (!updated_coerced_columns.empty()) {
           throw coerced_write_error(updated_coerced_columns);
-        }
-        if (!updated_json_columns.empty()) {
-          throw NotImplementedException(
-              "MERGE INTO Lance table '" + lance_table->name +
-              "' is not supported because it writes JSON column(s) [" +
-              StringUtil::Join(updated_json_columns, ", ") + "]");
         }
         action->expressions = BuildMergeUpdateExpressions(op, *bound_action);
         action->update_columns = std::move(bound_action->columns);
@@ -949,12 +939,6 @@ PhysicalOperator &PlanLanceMergeInto(ClientContext &context,
       case MergeActionType::MERGE_INSERT:
         if (lance_table->HasCoercedColumns()) {
           throw coerced_write_error(lance_table->CoercedColumnNames());
-        }
-        if (lance_table->HasJsonColumns()) {
-          throw NotImplementedException(
-              "MERGE INTO Lance table '" + lance_table->name +
-              "' is not supported because it writes JSON column(s) [" +
-              StringUtil::Join(lance_table->JsonColumnNames(), ", ") + "]");
         }
         action->expressions = BuildMergeInsertExpressions(op, *bound_action);
         break;

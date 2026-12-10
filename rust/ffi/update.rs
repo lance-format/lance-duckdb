@@ -17,6 +17,7 @@ use arrow_buffer::NullBufferBuilder;
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance::dataset::rowids::load_row_id_sequence;
 use lance::dataset::transaction::{Operation, Transaction, UpdateMode};
+use lance_arrow::json::{has_json_fields, lance_json_to_arrow_json};
 use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
 use lance_core::datatypes::BLOB_V2_LOGICAL_TYPE;
 use lance_core::utils::address::RowAddress;
@@ -192,7 +193,7 @@ pub(super) fn import_struct_batch(
     super::write::reject_variable_width_fixed_size_list(arrow_schema.fields())
         .map_err(|message| FfiError::new(ErrorCode::InvalidArgument, message))?;
     if let Some(fields) = list_names_from.and_then(|stored| {
-        super::write::align_list_field_names(arrow_schema.fields(), stored.fields())
+        super::write::align_append_fields(arrow_schema.fields(), stored.fields())
     }) {
         arrow_schema.fields = fields;
     }
@@ -649,6 +650,19 @@ fn blob_inputs_to_binary_inner(
 /// materializes the left side that way regardless of the manifest's minimal
 /// two-child form.
 fn update_value_field(column_name: &str, target_field: &ArrowField) -> ArrowField {
+    // A JSON column is assigned VARCHAR text. Hand the native column updater
+    // the logical `arrow.json` shape, including JSON fields nested in structs
+    // or lists; `update_join` adapts that reader to the JSONB representation
+    // the fragment actually stores.
+    if has_json_fields(target_field) {
+        let logical = lance_json_to_arrow_json(target_field);
+        return ArrowField::new(
+            column_name,
+            logical.data_type().clone(),
+            target_field.is_nullable(),
+        )
+        .with_metadata(logical.metadata().clone());
+    }
     if !is_blob_v2_field(target_field) {
         return target_field.clone();
     }
@@ -752,13 +766,19 @@ fn build_blob_bytes_array(column_name: &str, array: &ArrayRef) -> Result<ArrayRe
 ///
 /// Blob v2 targets accept raw bytes (wrapped into the canonical logical
 /// struct) or an already-logical blob array (e.g. produced by the writer's
-/// input conversion for reference/ingest values). Non-blob columns are cast
-/// to the stored field when the DuckDB-exported type differs from it.
+/// input conversion for reference/ingest values). JSON targets keep their
+/// text in the logical `arrow.json` shape, which `update_join` encodes as
+/// JSONB. Other columns are cast to the stored field when the DuckDB-exported
+/// type differs from it.
 fn normalize_value_column(
     column_name: &str,
     array: &ArrayRef,
     target_field: &ArrowField,
 ) -> Result<ArrayRef, String> {
+    if has_json_fields(target_field) {
+        let logical = lance_json_to_arrow_json(target_field);
+        return cast_to_stored(column_name, array, logical.data_type());
+    }
     if is_blob_v2_field(target_field) {
         match array.data_type() {
             DataType::Struct(_) => Ok(array.clone()),

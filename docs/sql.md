@@ -103,16 +103,18 @@ text representation. Search predicates on JSON columns require
 `prefilter := false` when they cannot be pushed to Lance; they then filter the
 top-k results.
 
-`INSERT` and `MERGE INSERT` do not support tables containing JSON columns.
-`UPDATE` and `MERGE UPDATE` can change other columns, but cannot assign a
-JSON-containing column. `DELETE` remains supported. JSON columns can be renamed
-or dropped, but `ALTER COLUMN ... TYPE` rejects a JSON source. To populate a
-derived text column, add the column and then use a separate `UPDATE` statement.
+The same `VARCHAR` text representation is used for writes: `INSERT`, `UPDATE`,
+`MERGE UPDATE`, `MERGE INSERT` and `DELETE` all support tables with JSON
+columns. Text assigned to a JSON column must be valid JSON; Lance encodes it as
+JSONB. SQL `NULL` reads back as `NULL`, while the text `'null'` is the JSON
+null value. Invalid text (including bytes cast to `VARCHAR`) fails Lance's JSON
+encoding check and leaves the dataset unchanged. JSON columns can be renamed or
+dropped, but `ALTER COLUMN ... TYPE` rejects a JSON source.
 
-`COPY` creates datasets with its input Arrow types. To create or append native JSON, use DuckDB
-`JSON` input values with `arrow_lossless_conversion = true`. Appending ordinary
-`VARCHAR` or bytes to an existing JSON field fails Lance's schema check.
-Overwrite mode can replace the dataset schema.
+`COPY` creates datasets with its input Arrow types. To create native JSON, use
+DuckDB `JSON` input values with `arrow_lossless_conversion = true`. Appending
+`VARCHAR` text to an existing JSON field encodes it as JSON under the same
+validation. Overwrite mode can replace the dataset schema.
 
 ## Blob columns and write inputs
 
