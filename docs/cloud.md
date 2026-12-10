@@ -21,6 +21,7 @@ Common URI schemes:
 - Google Cloud Storage: `gs://...`
 - Azure Blob Storage: `az://...`
 - Alibaba Cloud OSS: `oss://...`
+- Tencent Cloud COS: `cos://...`
 - Hugging Face Hub (OpenDAL): `hf://...`
 - Local filesystem paths: `path/to/dataset.lance`
 
@@ -209,6 +210,27 @@ CREATE SECRET (
   OSS_SECRET_ACCESS_KEY '...'
 );
 ```
+
+## Tencent Cloud COS (`cos://`)
+
+Use the Tencent COS provider in Lance. A scoped secret can configure the
+endpoint and credentials:
+
+```sql
+CREATE SECRET (
+  TYPE LANCE,
+  PROVIDER config,
+  SCOPE 'cos://my-bucket-appid/',
+  COS_ENDPOINT 'https://cos.ap-shanghai.myqcloud.com',
+  COS_SECRET_ID '...',
+  COS_SECRET_KEY '...'
+);
+
+SELECT * FROM 'cos://my-bucket-appid/dataset.lance';
+```
+
+See the [upstream COS configuration](https://lance.org/guide/object_store/#tencent-cloud-cos-configuration)
+for supported options and write safety restrictions.
 
 ## Hugging Face Hub (`hf://`)
 

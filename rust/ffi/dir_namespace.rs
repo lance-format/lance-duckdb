@@ -83,7 +83,7 @@ fn snapshot_identity(locator: &str, options: &HashMap<String, String>) -> String
         return url.to_string();
     };
     let route = match url.scheme() {
-        "s3" | "s3+ddb" | "oss" | "memory" | "shared-memory" => "",
+        "s3" | "s3+ddb" | "oss" | "cos" | "memory" | "shared-memory" => "",
         // These providers set the OpenDAL operator root to the raw URL path.
         "gs" | "az" | "abfss"
             if !options

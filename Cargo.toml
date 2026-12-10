@@ -21,7 +21,7 @@ panic = "abort"
 [dependencies]
 
 # Lance and Arrow dependencies - using compatible versions
-lance = { version = "15.0.0", default-features = false, features = ["aws", "azure", "gcp", "oss", "huggingface"] }
+lance = { version = "15.0.0", default-features = false, features = ["aws", "azure", "gcp", "oss", "huggingface", "tencent"] }
 lance-arrow = "15.0.0"
 lance-core = "15.0.0"
 lance-datafusion = "15.0.0"
