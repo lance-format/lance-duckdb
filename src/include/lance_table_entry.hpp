@@ -114,6 +114,10 @@ public:
   TableFunction GetScanFunction(ClientContext &context,
                                 unique_ptr<FunctionData> &bind_data) override;
 
+  virtual_column_map_t GetVirtualColumns() const override;
+
+  vector<column_t> GetRowIdColumns() const override;
+
   // BLOB columns read as BLOB bytes but accept the shared Blob write input so
   // SQL can express bytes, external references, and managed ingest through the
   // same INSERT/UPDATE/MERGE value contract. Whether a URI value is legal

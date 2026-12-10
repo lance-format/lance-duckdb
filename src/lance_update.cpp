@@ -18,6 +18,7 @@
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
 #include "lance_returning.hpp"
+#include "lance_rowid.hpp"
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
 #include "lance_update.hpp"
@@ -55,6 +56,7 @@ class LanceUpdateValueGlobalState : public GlobalSinkState {
 public:
   explicit LanceUpdateValueGlobalState(ClientContext &context,
                                        const LanceTableEntry &table_p,
+                                       const LogicalType &rowid_type,
                                        bool return_chunk)
       : table(&table_p) {
     if (return_chunk) {
@@ -64,8 +66,8 @@ public:
     // values on the row id, so it takes exactly one value per affected row.
     // UPDATE ... FROM can match one target row through several source rows;
     // keep the first match that reaches this operator and drop the rest.
-    assigned_row_ids = make_uniq<RowIdDeduplicator>(
-        context, vector<LogicalType>{LogicalType::ROW_TYPE});
+    assigned_row_ids =
+        make_uniq<RowIdDeduplicator>(context, vector<LogicalType>{rowid_type});
   }
 
   unique_ptr<ColumnDataCollection> returning;
@@ -127,7 +129,8 @@ public:
 
   unique_ptr<GlobalSinkState>
   GetGlobalSinkState(ClientContext &context) const override {
-    return make_uniq<LanceUpdateValueGlobalState>(context, table, return_chunk);
+    return make_uniq<LanceUpdateValueGlobalState>(
+        context, table, value_chunk_types.back(), return_chunk);
   }
 
   unique_ptr<LocalSinkState>
@@ -196,15 +199,12 @@ public:
 
     if (return_chunk) {
       vector<uint64_t> row_ids;
-      UnifiedVectorFormat ids;
-      value_chunk.data[set_chunk_indices.size()].ToUnifiedFormat(ids);
-      auto data = UnifiedVectorFormat::GetData<int64_t>(ids);
-      for (idx_t i = 0; i < value_chunk.size(); i++) {
-        auto index = ids.sel->get_index(i);
-        if (!ids.validity.RowIsValid(index) || data[index] < 0) {
-          throw InternalException("Lance UPDATE received an invalid row id");
-        }
-        row_ids.push_back(NumericCast<uint64_t>(data[index]));
+      string rowid_detail;
+      if (LanceTryExtractRowIds(value_chunk.data[set_chunk_indices.size()],
+                                value_chunk.size(), row_ids,
+                                rowid_detail) != LanceRowIdExtractStatus::Ok) {
+        throw InternalException("Lance UPDATE received an invalid row id: " +
+                                rowid_detail);
       }
       LanceAppendReturningRows(context.client, *gstate.returning, table,
                                returning_needed, value_chunk, assigned_columns,

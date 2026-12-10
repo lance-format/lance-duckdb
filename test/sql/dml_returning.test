@@ -193,6 +193,28 @@ query II rowsort delete_returning_rowid
 DELETE FROM ns.main.returning_rows RETURNING id, rowid;
 ----
 
+statement ok
+INSERT INTO ns.main.returning_rows VALUES (60, 60, 'lance_rowid', NULL);
+
+query III rowsort delete_returning_lance_rowid
+SELECT id, rowid, _rowid FROM ns.main.returning_rows;
+----
+
+query III rowsort delete_returning_lance_rowid
+DELETE FROM ns.main.returning_rows RETURNING id, rowid, _rowid;
+----
+
+statement ok
+INSERT INTO ns.main.returning_rows VALUES (61, 61, 'lance_rowid_only', NULL);
+
+query II rowsort delete_returning_lance_rowid_only
+SELECT id, _rowid FROM ns.main.returning_rows;
+----
+
+query II rowsort delete_returning_lance_rowid_only
+DELETE FROM ns.main.returning_rows RETURNING id, _rowid;
+----
+
 # An error after several returned batches also rolls back every inserted row.
 statement error
 INSERT INTO ns.main.returning_rows (id, label)

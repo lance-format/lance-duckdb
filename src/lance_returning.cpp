@@ -1,18 +1,18 @@
 #include "lance_returning.hpp"
-#include "duckdb/planner/column_binding_map.hpp"
-#include "duckdb/planner/operator/logical_extension_operator.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_merge_into.hpp"
-#include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/planner/operator/logical_create_table.hpp"
-#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/planner/operator/logical_insert.hpp"
-#include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_extension_operator.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "lance_scan_bind_data.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
@@ -23,8 +23,8 @@
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_session_state.hpp"
-#include "lance_table_entry.hpp"
 #include "lance_storage.hpp"
+#include "lance_table_entry.hpp"
 #include "lance_write.hpp"
 
 namespace duckdb {
@@ -440,6 +440,60 @@ static void BindLanceDeleteReturning(LogicalDelete &del,
   MaskUnusedLanceTargetColumns(del, *get, del.table);
 }
 
+// Remap DELETE RETURNING virtual column references to match LogicalDelete's
+// map-key output order before VerifyPlan checks types.
+static void RemapDeleteReturningVirtualColumns(LogicalOperator &proj,
+                                               LogicalDelete &del) {
+  auto col_count = del.table.GetTypes().size();
+  auto virtual_columns = del.table.GetVirtualColumns();
+  if (virtual_columns.empty()) {
+    return;
+  }
+  optional_idx rowid_offset;
+  optional_idx lance_rowid_offset;
+  unordered_map<string, idx_t> name_to_offset;
+  idx_t offset = 0;
+  for (const auto &entry : virtual_columns) {
+    if (entry.first == COLUMN_IDENTIFIER_ROW_ID) {
+      rowid_offset = offset;
+    } else if (entry.first == LANCE_COLUMN_IDENTIFIER_ROW_ID) {
+      lance_rowid_offset = offset;
+    }
+    if (!entry.second.name.empty()) {
+      name_to_offset.emplace(
+          StringUtil::Lower(entry.second.name.GetIdentifierName()),
+          col_count + offset);
+    }
+    offset++;
+  }
+  for (auto &expression : proj.expressions) {
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+        expression,
+        [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &) {
+          if (ref.Binding().table_index != del.table_index ||
+              ref.Binding().column_index < col_count) {
+            return;
+          }
+          if (ref.GetReturnType() == LogicalType::ROW_TYPE &&
+              rowid_offset.IsValid()) {
+            ref.BindingMutable().column_index =
+                ProjectionIndex(col_count + rowid_offset.GetIndex());
+            return;
+          }
+          auto it = name_to_offset.find(
+              StringUtil::Lower(ref.GetName().GetIdentifierName()));
+          if (it != name_to_offset.end()) {
+            ref.BindingMutable().column_index = ProjectionIndex(it->second);
+            return;
+          }
+          if (lance_rowid_offset.IsValid()) {
+            ref.BindingMutable().column_index =
+                ProjectionIndex(col_count + lance_rowid_offset.GetIndex());
+          }
+        });
+  }
+}
+
 static void WrapReturningOperator(LogicalOperator &plan) {
   if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
       !plan.children.empty() && plan.children[0]) {
@@ -480,6 +534,9 @@ static void WrapReturningOperator(LogicalOperator &plan) {
       break;
     }
     if (returns && dynamic_cast<LanceTableEntry *>(table)) {
+      if (child.type == LogicalOperatorType::LOGICAL_DELETE) {
+        RemapDeleteReturningVirtualColumns(plan, child.Cast<LogicalDelete>());
+      }
       vector<bool> needed(child.GetColumnBindings().size(), false);
       for (auto &expression : plan.expressions) {
         ExpressionIterator::VisitExpression<BoundColumnRefExpression>(

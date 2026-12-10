@@ -548,8 +548,7 @@ static bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
   return true; // default on
 }
 
-static virtual_column_map_t LanceGetVirtualColumns(ClientContext &,
-                                                   optional_ptr<FunctionData>) {
+static virtual_column_map_t LanceBuildVirtualColumns() {
   virtual_column_map_t result;
   result.emplace(COLUMN_IDENTIFIER_ROW_ID,
                  TableColumn("rowid", LogicalType::ROW_TYPE));
@@ -562,6 +561,11 @@ static virtual_column_map_t LanceGetVirtualColumns(ClientContext &,
                    TableColumn(column.name, LogicalType::UBIGINT));
   }
   return result;
+}
+
+static virtual_column_map_t LanceGetVirtualColumns(ClientContext &,
+                                                   optional_ptr<FunctionData>) {
+  return LanceBuildVirtualColumns();
 }
 
 static vector<column_t> LanceGetRowIdColumns(ClientContext &,
@@ -3195,16 +3199,19 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
     // DuckDB may have pruned the rowid column from the scan projection after
     // moving the predicate into table filters (only the referenced data
     // columns remain in `projection_ids`). The recreated LogicalFilter above
-    // references the rowid binding, so the scan must keep producing it.
-    bool rowid_projected = false;
-    for (auto proj_id : get.projection_ids) {
-      if (proj_id == filter_index) {
-        rowid_projected = true;
-        break;
+    // references the rowid binding, so the scan must keep producing it. An
+    // empty `projection_ids` already projects all `column_ids`.
+    if (!get.projection_ids.empty()) {
+      bool rowid_projected = false;
+      for (auto proj_id : get.projection_ids) {
+        if (proj_id == filter_index) {
+          rowid_projected = true;
+          break;
+        }
       }
-    }
-    if (!rowid_projected) {
-      get.projection_ids.push_back(filter_index);
+      if (!rowid_projected) {
+        get.projection_ids.push_back(filter_index);
+      }
     }
 
     auto estimated = op->estimated_cardinality;
@@ -4552,6 +4559,14 @@ static void PopulateNamespaceQueryScanSchema(const LanceTableEntry &table,
   }
   result.json_columns = table.JsonColumnNames();
   result.blob_columns = table.GetBlobColumns();
+}
+
+virtual_column_map_t LanceTableEntry::GetVirtualColumns() const {
+  return LanceBuildVirtualColumns();
+}
+
+vector<column_t> LanceTableEntry::GetRowIdColumns() const {
+  return {LANCE_COLUMN_IDENTIFIER_ROW_ID};
 }
 
 TableFunction

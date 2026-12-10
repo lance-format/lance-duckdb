@@ -1,5 +1,5 @@
-#include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
@@ -20,6 +20,7 @@
 #include "lance_insert.hpp"
 #include "lance_merge.hpp"
 #include "lance_returning.hpp"
+#include "lance_rowid.hpp"
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
 #include "lance_write_fence.hpp"
@@ -119,26 +120,21 @@ static bool TryExtractRowIdsFromChunk(Vector &rowid_vec, idx_t count,
   out_row_ids.clear();
   out_error.clear();
 
-  UnifiedVectorFormat format;
-  rowid_vec.ToUnifiedFormat(format);
-  auto row_ids = UnifiedVectorFormat::GetData<int64_t>(format);
-
-  out_row_ids.reserve(count);
-  for (idx_t i = 0; i < count; i++) {
-    auto idx = format.sel->get_index(i);
-    if (!format.validity.RowIsValid(idx)) {
-      out_error = "MERGE target rowid is NULL for a mutating action";
-      return false;
-    }
-    auto rowid = row_ids[idx];
-    if (rowid < 0) {
-      out_error = "MERGE target rowid must be non-negative";
-      return false;
-    }
-    out_row_ids.push_back(NumericCast<uint64_t>(rowid));
+  string detail;
+  switch (LanceTryExtractRowIds(rowid_vec, count, out_row_ids, detail)) {
+  case LanceRowIdExtractStatus::Ok:
+    return true;
+  case LanceRowIdExtractStatus::NullRowId:
+    out_error = "MERGE target rowid is NULL for a mutating action";
+    return false;
+  case LanceRowIdExtractStatus::NegativeRowId:
+    out_error = "MERGE target rowid must be non-negative";
+    return false;
+  case LanceRowIdExtractStatus::InvalidType:
+    out_error = detail;
+    return false;
   }
-
-  return true;
+  return false;
 }
 
 static void

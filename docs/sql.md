@@ -64,10 +64,11 @@ WHERE _row_last_updated_at_version > 12;
 ```
 
 Predicates on these columns are evaluated by DuckDB after the scan; they are not pushed to Lance. They
-are available when scanning a dataset path, including the `<name>.lance` directory of a table in an
-attached directory namespace, but not on a name bound through `ATTACH` (`_rowid` is also path-only;
-`rowid` is the attached-table equivalent) or on tables read through a REST namespace `query_table`
-endpoint.
+are available when scanning a dataset path (including the `<name>.lance` directory of a table in an
+attached directory namespace) as well as on attached namespace tables (`rowid` remains available as
+the signed 64-bit DuckDB equivalent). On tables read through a REST namespace `query_table`
+endpoint, `_rowid` is available while the row address and lineage columns (`_rowaddr`,
+`_row_created_at_version`, `_row_last_updated_at_version`) are not.
 
 ### Aggregate memory
 
@@ -354,9 +355,9 @@ Named parameters:
 
 Output:
 - Dataset columns plus `_distance` (smaller is closer).
-- `_rowid`, a virtual column as in a table scan: the row id of each hit, equal to the row id a
-  scan of the same dataset version returns (`_rowid` on a dataset path, `rowid` on an attached
-  table; the physical row address unless the dataset enables stable row ids). Select or filter it
+- `_rowid`, a virtual column as in a table scan: the row id of each hit, equal to the `_rowid` a
+  scan of the same dataset version returns (or `rowid` as the signed 64-bit DuckDB equivalent;
+  the physical row address unless the dataset enables stable row ids). Select or filter it
   by name; `SELECT *` leaves it out, so alias it to keep it in written results, for example
   `SELECT *, _rowid AS hit_rowid`. An explicit `version` returns row IDs from the selected snapshot.
   Inside a `DELETE`, an unversioned search of the attached target table reads
