@@ -7,9 +7,6 @@
 namespace duckdb {
 
 class LanceDatasetCacheEntry;
-struct PlannerExtensionInfo;
-struct PlannerExtensionInput;
-class SQLStatement;
 class TableCatalogEntry;
 
 // The post-bind carrier supplies the columns consumed by DuckDB's RETURNING
@@ -22,9 +19,6 @@ public:
 
   void SetReturningNeeded(vector<bool> needed) {
     returning_needed = std::move(needed);
-  }
-
-  virtual void SetVirtualReturnColumns(vector<idx_t> /*virtual_expr_indices*/) {
   }
 
   vector<bool> returning_needed;
@@ -53,11 +47,6 @@ void LanceAppendReturningRows(ClientContext &context,
                               const vector<uint64_t> &row_ids,
                               const string &action = string());
 
-shared_ptr<PlannerExtensionInfo> LanceMakeReturningPlannerInfo();
-void LancePreBindReturning(PlannerExtensionInput &input,
-                           SQLStatement &statement);
-void LanceClearReturningHints(PlannerExtensionInput &input);
-void LanceWrapReturningOperator(PlannerExtensionInput &input,
-                                LogicalOperator &plan);
+void LanceWrapReturningOperator(LogicalOperator &plan);
 
 } // namespace duckdb

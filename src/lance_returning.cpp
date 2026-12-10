@@ -1,22 +1,6 @@
 #include "lance_returning.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/common/mutex.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
-#include "duckdb/parser/expression/columnref_expression.hpp"
-#include "duckdb/parser/expression/star_expression.hpp"
-#include "duckdb/parser/expression/subquery_expression.hpp"
-#include "duckdb/parser/parsed_data/create_table_info.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
-#include "duckdb/parser/query_node/list.hpp"
-#include "duckdb/parser/statement/copy_statement.hpp"
-#include "duckdb/parser/statement/create_statement.hpp"
-#include "duckdb/parser/statement/delete_statement.hpp"
-#include "duckdb/parser/statement/explain_statement.hpp"
-#include "duckdb/parser/statement/insert_statement.hpp"
-#include "duckdb/parser/statement/merge_into_statement.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/parser/statement/update_statement.hpp"
-#include "duckdb/parser/tableref/list.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -29,7 +13,6 @@
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
-#include "duckdb/planner/planner_extension.hpp"
 #include "lance_scan_bind_data.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
@@ -377,368 +360,14 @@ static void MaskUnusedLanceTargetColumns(LogicalOperator &op, LogicalGet &get,
   }
 }
 
-struct DeleteReturningHint {
-  struct Item {
-    bool is_star = false;
-    vector<string> candidates;
-    case_insensitive_set_t exclude_columns;
-    case_insensitive_map_t<vector<string>> replace_candidates;
-  };
-
-  string table_name_lower;
-  vector<Item> items;
-  bool consumed = false;
-};
-
-struct LanceReturningPlannerState final : public PlannerExtensionInfo {
-  mutex lock;
-  unordered_map<const Binder *, vector<DeleteReturningHint>>
-      delete_returning_hints;
-};
-
-static bool IsKnownLanceVirtualColumnName(const string &name_lower) {
-  return name_lower == "rowid" || name_lower == LANCE_ROW_ID_COLUMN_NAME ||
-         name_lower == LANCE_ROW_ADDR_COLUMN_NAME ||
-         name_lower == LANCE_ROW_CREATED_AT_VERSION_COLUMN_NAME ||
-         name_lower == LANCE_ROW_LAST_UPDATED_AT_VERSION_COLUMN_NAME;
-}
-
-static bool IsLanceLineageVirtualColumnId(column_t col_id) {
-  return col_id == LANCE_COLUMN_IDENTIFIER_ROW_ADDR ||
-         col_id == LANCE_COLUMN_IDENTIFIER_ROW_CREATED_AT_VERSION ||
-         col_id == LANCE_COLUMN_IDENTIFIER_ROW_LAST_UPDATED_AT_VERSION;
-}
-
-static void CollectDeleteHintsFromQueryNode(const QueryNode &node,
-                                            vector<DeleteReturningHint> &out);
-
-static void CollectDeleteHintsFromExpr(const ParsedExpression &expr,
-                                       vector<DeleteReturningHint> &out) {
-  if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-    const auto &subquery = expr.Cast<SubqueryExpression>();
-    if (subquery.Subquery() && subquery.Subquery()->node) {
-      CollectDeleteHintsFromQueryNode(*subquery.Subquery()->node, out);
-    }
-    return;
-  }
-  ParsedExpressionIterator::EnumerateChildren(
-      expr, [&](const ParsedExpression &child) {
-        CollectDeleteHintsFromExpr(child, out);
-      });
-}
-
-static void CollectDeleteHintsFromTableRef(const TableRef &ref,
-                                           vector<DeleteReturningHint> &out) {
-  switch (ref.type) {
-  case TableReferenceType::SUBQUERY: {
-    const auto &sq_ref = ref.Cast<SubqueryRef>();
-    if (sq_ref.subquery && sq_ref.subquery->node) {
-      CollectDeleteHintsFromQueryNode(*sq_ref.subquery->node, out);
-    }
-    break;
-  }
-  case TableReferenceType::JOIN: {
-    const auto &j_ref = ref.Cast<JoinRef>();
-    if (j_ref.left) {
-      CollectDeleteHintsFromTableRef(*j_ref.left, out);
-    }
-    if (j_ref.right) {
-      CollectDeleteHintsFromTableRef(*j_ref.right, out);
-    }
-    if (j_ref.condition) {
-      CollectDeleteHintsFromExpr(*j_ref.condition, out);
-    }
-    break;
-  }
-  case TableReferenceType::PIVOT: {
-    const auto &p_ref = ref.Cast<PivotRef>();
-    if (p_ref.source) {
-      CollectDeleteHintsFromTableRef(*p_ref.source, out);
-    }
-    for (const auto &aggr : p_ref.aggregates) {
-      if (aggr) {
-        CollectDeleteHintsFromExpr(*aggr, out);
-      }
-    }
-    break;
-  }
-  case TableReferenceType::TABLE_FUNCTION: {
-    const auto &tf_ref = ref.Cast<TableFunctionRef>();
-    if (tf_ref.function) {
-      CollectDeleteHintsFromExpr(*tf_ref.function, out);
-    }
-    break;
-  }
-  case TableReferenceType::EXPRESSION_LIST: {
-    const auto &el_ref = ref.Cast<ExpressionListRef>();
-    for (const auto &row : el_ref.values) {
-      for (const auto &val : row) {
-        if (val) {
-          CollectDeleteHintsFromExpr(*val, out);
-        }
-      }
-    }
-    break;
-  }
-  case TableReferenceType::SHOW_REF: {
-    const auto &show_ref = ref.Cast<ShowRef>();
-    if (show_ref.query) {
-      CollectDeleteHintsFromQueryNode(*show_ref.query, out);
-    }
-    break;
-  }
-  default:
-    break;
-  }
-}
-
-static void CollectVirtualColumnCandidates(const ParsedExpression &expr,
-                                           vector<string> &out) {
-  if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-    const auto &colref = expr.Cast<ColumnRefExpression>();
-    auto name_lower =
-        StringUtil::Lower(colref.GetColumnName().GetIdentifierName());
-    if (IsKnownLanceVirtualColumnName(name_lower)) {
-      out.push_back(std::move(name_lower));
-    }
-    return;
-  }
-  ParsedExpressionIterator::EnumerateChildren(
-      expr, [&](const ParsedExpression &child) {
-        CollectVirtualColumnCandidates(child, out);
-      });
-}
-
-static void CollectDeleteHintsFromQueryNode(const QueryNode &node,
-                                            vector<DeleteReturningHint> &out) {
-  for (const auto &kv : node.cte_map.map) {
-    if (kv.second && kv.second->query_node) {
-      CollectDeleteHintsFromQueryNode(*kv.second->query_node, out);
-    }
-  }
-  switch (node.type) {
-  case QueryNodeType::RECURSIVE_CTE_NODE: {
-    const auto &rcte = node.Cast<RecursiveCTENode>();
-    if (rcte.left) {
-      CollectDeleteHintsFromQueryNode(*rcte.left, out);
-    }
-    if (rcte.right) {
-      CollectDeleteHintsFromQueryNode(*rcte.right, out);
-    }
-    break;
-  }
-  case QueryNodeType::SELECT_NODE: {
-    const auto &sel = node.Cast<SelectNode>();
-    for (const auto &expr : sel.select_list) {
-      if (expr) {
-        CollectDeleteHintsFromExpr(*expr, out);
-      }
-    }
-    for (const auto &expr : sel.groups.group_expressions) {
-      if (expr) {
-        CollectDeleteHintsFromExpr(*expr, out);
-      }
-    }
-    if (sel.where_clause) {
-      CollectDeleteHintsFromExpr(*sel.where_clause, out);
-    }
-    if (sel.having) {
-      CollectDeleteHintsFromExpr(*sel.having, out);
-    }
-    if (sel.qualify) {
-      CollectDeleteHintsFromExpr(*sel.qualify, out);
-    }
-    if (sel.from_table) {
-      CollectDeleteHintsFromTableRef(*sel.from_table, out);
-    }
-    break;
-  }
-  case QueryNodeType::SET_OPERATION_NODE: {
-    const auto &setop = node.Cast<SetOperationNode>();
-    for (const auto &child : setop.children) {
-      if (child) {
-        CollectDeleteHintsFromQueryNode(*child, out);
-      }
-    }
-    break;
-  }
-  case QueryNodeType::DELETE_QUERY_NODE: {
-    const auto &del = node.Cast<DeleteQueryNode>();
-    for (const auto &using_clause : del.using_clauses) {
-      if (using_clause) {
-        CollectDeleteHintsFromTableRef(*using_clause, out);
-      }
-    }
-    if (del.condition) {
-      CollectDeleteHintsFromExpr(*del.condition, out);
-    }
-    if (!del.returning_list.empty()) {
-      DeleteReturningHint hint;
-      if (del.table && del.table->type == TableReferenceType::BASE_TABLE) {
-        const auto &base_ref = del.table->Cast<BaseTableRef>();
-        hint.table_name_lower = StringUtil::Lower(
-            base_ref.GetQualifiedName().Name().GetIdentifierName());
-      }
-      for (const auto &expr : del.returning_list) {
-        if (!expr) {
-          continue;
-        }
-        DeleteReturningHint::Item item;
-        if (expr->GetExpressionClass() == ExpressionClass::STAR) {
-          const auto &star = expr->Cast<StarExpression>();
-          item.is_star = true;
-          for (const auto &excl : star.ExcludeList()) {
-            item.exclude_columns.insert(excl.column.GetIdentifierName());
-          }
-          for (const auto &rep : star.ReplaceList()) {
-            if (!rep.second) {
-              continue;
-            }
-            vector<string> candidates;
-            CollectVirtualColumnCandidates(*rep.second, candidates);
-            if (!candidates.empty()) {
-              item.replace_candidates.emplace(rep.first.GetIdentifierName(),
-                                              std::move(candidates));
-            }
-          }
-          if (star.Expression()) {
-            CollectVirtualColumnCandidates(*star.Expression(), item.candidates);
-          }
-        } else {
-          CollectVirtualColumnCandidates(*expr, item.candidates);
-        }
-        hint.items.push_back(std::move(item));
-      }
-      out.push_back(std::move(hint));
-    }
-    break;
-  }
-  case QueryNodeType::INSERT_QUERY_NODE: {
-    const auto &ins = node.Cast<InsertQueryNode>();
-    if (ins.select_statement && ins.select_statement->node) {
-      CollectDeleteHintsFromQueryNode(*ins.select_statement->node, out);
-    }
-    if (ins.table_ref) {
-      CollectDeleteHintsFromTableRef(*ins.table_ref, out);
-    }
-    break;
-  }
-  case QueryNodeType::UPDATE_QUERY_NODE: {
-    const auto &upd = node.Cast<UpdateQueryNode>();
-    if (upd.from_table) {
-      CollectDeleteHintsFromTableRef(*upd.from_table, out);
-    }
-    if (upd.set_info) {
-      for (const auto &expr : upd.set_info->expressions) {
-        if (expr) {
-          CollectDeleteHintsFromExpr(*expr, out);
-        }
-      }
-      if (upd.set_info->condition) {
-        CollectDeleteHintsFromExpr(*upd.set_info->condition, out);
-      }
-    }
-    break;
-  }
-  case QueryNodeType::MERGE_QUERY_NODE: {
-    const auto &merge = node.Cast<MergeQueryNode>();
-    if (merge.source) {
-      CollectDeleteHintsFromTableRef(*merge.source, out);
-    }
-    if (merge.join_condition) {
-      CollectDeleteHintsFromExpr(*merge.join_condition, out);
-    }
-    break;
-  }
-  case QueryNodeType::COPY_QUERY_NODE: {
-    const auto &copy = node.Cast<CopyQueryNode>();
-    if (copy.info && copy.info->select_statement) {
-      CollectDeleteHintsFromQueryNode(*copy.info->select_statement, out);
-    }
-    break;
-  }
-  default:
-    break;
-  }
-}
-
-static void CollectDeleteHintsFromStatement(const SQLStatement &statement,
-                                            vector<DeleteReturningHint> &out) {
-  switch (statement.type) {
-  case StatementType::DELETE_STATEMENT: {
-    const auto &del = statement.Cast<DeleteStatement>();
-    if (del.node) {
-      CollectDeleteHintsFromQueryNode(*del.node, out);
-    }
-    break;
-  }
-  case StatementType::SELECT_STATEMENT: {
-    const auto &sel = statement.Cast<SelectStatement>();
-    if (sel.node) {
-      CollectDeleteHintsFromQueryNode(*sel.node, out);
-    }
-    break;
-  }
-  case StatementType::INSERT_STATEMENT: {
-    const auto &ins = statement.Cast<InsertStatement>();
-    if (ins.node) {
-      CollectDeleteHintsFromQueryNode(*ins.node, out);
-    }
-    break;
-  }
-  case StatementType::UPDATE_STATEMENT: {
-    const auto &upd = statement.Cast<UpdateStatement>();
-    if (upd.node) {
-      CollectDeleteHintsFromQueryNode(*upd.node, out);
-    }
-    break;
-  }
-  case StatementType::MERGE_INTO_STATEMENT: {
-    const auto &merge = statement.Cast<MergeIntoStatement>();
-    if (merge.node) {
-      CollectDeleteHintsFromQueryNode(*merge.node, out);
-    }
-    break;
-  }
-  case StatementType::COPY_STATEMENT: {
-    const auto &copy = statement.Cast<CopyStatement>();
-    if (copy.info && copy.info->select_statement) {
-      CollectDeleteHintsFromQueryNode(*copy.info->select_statement, out);
-    }
-    break;
-  }
-  case StatementType::CREATE_STATEMENT: {
-    const auto &create = statement.Cast<CreateStatement>();
-    if (create.info && create.info->type == CatalogType::TABLE_ENTRY) {
-      const auto &table_info = create.info->Cast<CreateTableInfo>();
-      if (table_info.query && table_info.query->node) {
-        CollectDeleteHintsFromQueryNode(*table_info.query->node, out);
-      }
-    }
-    break;
-  }
-  case StatementType::EXPLAIN_STATEMENT: {
-    const auto &explain = statement.Cast<ExplainStatement>();
-    if (explain.stmt) {
-      CollectDeleteHintsFromStatement(*explain.stmt, out);
-    }
-    break;
-  }
-  default:
-    break;
-  }
-}
-
 // A pass-through logical carrier placed between the SQL RETURNING projection
 // and the DML operator. It keeps the full-width row image schema while
 // telling the sink which columns the projection references.
 class LanceReturningCarrier final : public LogicalExtensionOperator {
 public:
   LanceReturningCarrier(unique_ptr<LogicalOperator> child,
-                        vector<bool> returning_needed_p,
-                        vector<idx_t> virtual_expr_indices_p = {})
-      : returning_needed(std::move(returning_needed_p)),
-        virtual_expr_indices(std::move(virtual_expr_indices_p)) {
+                        vector<bool> returning_needed_p)
+      : returning_needed(std::move(returning_needed_p)) {
     children.push_back(std::move(child));
   }
 
@@ -753,8 +382,8 @@ public:
   }
 
   unique_ptr<LogicalOperator> Copy(ClientContext &context) const override {
-    return make_uniq<LanceReturningCarrier>(
-        children[0]->Copy(context), returning_needed, virtual_expr_indices);
+    return make_uniq<LanceReturningCarrier>(children[0]->Copy(context),
+                                            returning_needed);
   }
 
   PhysicalOperator &CreatePlan(ClientContext &context,
@@ -766,9 +395,6 @@ public:
           "Lance RETURNING wrapper did not plan a Lance DML operator");
     }
     physical->SetReturningNeeded(returning_needed);
-    if (!virtual_expr_indices.empty()) {
-      physical->SetVirtualReturnColumns(virtual_expr_indices);
-    }
     (void)context;
     return plan;
   }
@@ -785,7 +411,6 @@ public:
 private:
   const string identifier = "lance_returning";
   vector<bool> returning_needed;
-  vector<idx_t> virtual_expr_indices;
 };
 
 } // namespace
@@ -793,8 +418,8 @@ private:
 // External DELETE initially maps table columns to GET positions. Bind the
 // requested values as expressions so native join/projection rewrites resolve
 // their final sink positions just as they resolve the target row identity.
-static vector<idx_t> BindLanceDeleteReturning(LogicalDelete &del,
-                                              const vector<bool> &needed) {
+static void BindLanceDeleteReturning(LogicalDelete &del,
+                                     const vector<bool> &needed) {
   auto &row_id = del.expressions[0]->Cast<BoundColumnRefExpression>();
   auto *get =
       FindGetByTableIndex(*del.children[0], row_id.Binding().table_index);
@@ -812,159 +437,54 @@ static vector<idx_t> BindLanceDeleteReturning(LogicalDelete &del,
           ColumnBinding(get->table_index, ProjectionIndex(scan_index))));
     }
   }
-  auto virtual_columns = del.table.GetVirtualColumns();
-  vector<idx_t> virtual_expr_indices(virtual_columns.size(),
-                                     DConstants::INVALID_INDEX);
-  bool added_virtual_column = false;
-  idx_t virtual_offset = 0;
-  for (const auto &entry : virtual_columns) {
-    auto output_idx = del.return_columns.size() + virtual_offset;
-    if (output_idx < needed.size() && needed[output_idx] &&
-        IsLanceLineageVirtualColumnId(entry.first)) {
-      auto scan_proj_idx = get->TryGetProjectionIndex(entry.first);
-      if (!scan_proj_idx.IsValid()) {
-        scan_proj_idx = get->AddColumnId(entry.first);
-        added_virtual_column = true;
-      }
-      virtual_expr_indices[virtual_offset] = del.expressions.size();
-      del.expressions.push_back(make_uniq<BoundColumnRefExpression>(
-          entry.second.type, ColumnBinding(get->table_index, scan_proj_idx)));
-    }
-    virtual_offset++;
-  }
-  if (added_virtual_column && !del.children.empty() && del.children[0]) {
-    del.children[0]->ResolveOperatorTypes();
-  }
   MaskUnusedLanceTargetColumns(del, *get, del.table);
-  return virtual_expr_indices;
 }
 
-static const DeleteReturningHint *
-ClaimDeleteReturningHint(vector<DeleteReturningHint> &hints,
-                         const TableCatalogEntry &table) {
-  auto table_name_lower = StringUtil::Lower(table.name.GetIdentifierName());
-  for (auto &hint : hints) {
-    if (!hint.consumed && !hint.table_name_lower.empty() &&
-        hint.table_name_lower == table_name_lower) {
-      hint.consumed = true;
-      return &hint;
-    }
-  }
-  for (auto &hint : hints) {
-    if (!hint.consumed && hint.table_name_lower.empty()) {
-      hint.consumed = true;
-      return &hint;
-    }
-  }
-  return nullptr;
-}
-
-// Remap DELETE RETURNING virtual column references to match LogicalDelete's
-// map-key output order before VerifyPlan checks types.
-static void
-RemapDeleteReturningVirtualColumns(LogicalOperator &proj, LogicalDelete &del,
-                                   const DeleteReturningHint *hint) {
-  auto col_count = del.table.GetTypes().size();
-  auto virtual_columns = del.table.GetVirtualColumns();
-  if (virtual_columns.empty()) {
-    return;
-  }
-  optional_idx rowid_offset;
-  vector<LogicalType> virtual_types;
-  virtual_types.reserve(virtual_columns.size());
-  unordered_map<string, idx_t> name_to_offset;
-  idx_t offset = 0;
-  for (const auto &entry : virtual_columns) {
+// DuckDB assigns RETURNING virtual positions in first-reference order, while
+// LogicalDelete emits them in virtual-map order. Only signed rowid has a unique
+// type that preserves its identity after binding; aliases cannot identify the
+// unsigned columns. Reject those references before any mutation is planned.
+static void BindDeleteReturningVirtualColumns(LogicalOperator &projection,
+                                              LogicalDelete &del) {
+  const auto column_count = del.table.GetTypes().size();
+  optional_idx rowid_output;
+  idx_t output = column_count;
+  for (const auto &entry : del.table.GetVirtualColumns()) {
     if (entry.first == COLUMN_IDENTIFIER_ROW_ID) {
-      rowid_offset = offset;
+      rowid_output = output;
     }
-    virtual_types.push_back(entry.second.type);
-    if (!entry.second.name.empty()) {
-      name_to_offset.emplace(
-          StringUtil::Lower(entry.second.name.GetIdentifierName()), offset);
-    }
-    offset++;
+    output++;
   }
-
-  vector<idx_t> ordered_virtual_offsets;
-  if (hint) {
-    unordered_set<idx_t> seen_offsets;
-    auto push_candidate = [&](const string &name_lower) {
-      if (del.table.ColumnExists(Identifier(name_lower))) {
-        return;
-      }
-      auto it = name_to_offset.find(name_lower);
-      if (it == name_to_offset.end()) {
-        return;
-      }
-      if (seen_offsets.insert(it->second).second) {
-        ordered_virtual_offsets.push_back(it->second);
-      }
-    };
-    for (const auto &item : hint->items) {
-      if (item.is_star) {
-        for (const auto &col : del.table.GetColumns().Logical()) {
-          const auto &col_name = col.Name().GetIdentifierName();
-          if (item.exclude_columns.count(col_name)) {
-            continue;
-          }
-          auto rep_it = item.replace_candidates.find(col_name);
-          if (rep_it != item.replace_candidates.end()) {
-            for (const auto &candidate : rep_it->second) {
-              push_candidate(candidate);
-            }
-          }
-        }
-        for (const auto &candidate : item.candidates) {
-          push_candidate(candidate);
-        }
-      } else {
-        for (const auto &candidate : item.candidates) {
-          push_candidate(candidate);
-        }
-      }
-    }
-  }
-
-  for (auto &expression : proj.expressions) {
+  for (auto &expression : projection.expressions) {
+    // DuckDB hoists lambda captures into the enclosing function's children.
+    // Visiting bound column references reaches table captures without touching
+    // the lambda body's local BoundReferenceExpressions.
     ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
         expression,
         [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &) {
           if (ref.Binding().table_index != del.table_index ||
-              ref.Binding().column_index < col_count) {
+              ref.Binding().column_index < column_count) {
             return;
           }
-          if (ref.GetReturnType() == LogicalType::ROW_TYPE &&
-              rowid_offset.IsValid()) {
-            ref.BindingMutable().column_index =
-                ProjectionIndex(col_count + rowid_offset.GetIndex());
-            return;
+          if (ref.GetReturnType() != LogicalType::ROW_TYPE) {
+            throw NotImplementedException(
+                "DELETE RETURNING does not support unsigned Lance virtual "
+                "columns; ordinary columns and signed rowid are supported");
           }
-          auto virtual_bind_order = ref.Binding().column_index - col_count;
-          if (virtual_bind_order < ordered_virtual_offsets.size()) {
-            auto mapped_offset = ordered_virtual_offsets[virtual_bind_order];
-            if (virtual_types[mapped_offset] == ref.GetReturnType()) {
-              ref.BindingMutable().column_index =
-                  ProjectionIndex(col_count + mapped_offset);
-              return;
-            }
+          if (!rowid_output.IsValid()) {
+            throw InternalException(
+                "Lance DELETE RETURNING is missing signed rowid");
           }
-          auto it = name_to_offset.find(
-              StringUtil::Lower(ref.GetName().GetIdentifierName()));
-          if (it != name_to_offset.end() &&
-              virtual_types[it->second] == ref.GetReturnType()) {
-            ref.BindingMutable().column_index =
-                ProjectionIndex(col_count + it->second);
-          }
+          ref.BindingMutable().column_index =
+              ProjectionIndex(rowid_output.GetIndex());
         });
   }
 }
 
-static void WrapReturningOperator(LogicalOperator &plan,
-                                  vector<DeleteReturningHint> &hints) {
+static void WrapReturningOperator(LogicalOperator &plan) {
   for (auto &child : plan.children) {
     if (child) {
-      WrapReturningOperator(*child, hints);
+      WrapReturningOperator(*child);
     }
   }
   if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
@@ -1008,8 +528,7 @@ static void WrapReturningOperator(LogicalOperator &plan,
     if (returns && dynamic_cast<LanceTableEntry *>(table)) {
       if (child.type == LogicalOperatorType::LOGICAL_DELETE) {
         auto &del = child.Cast<LogicalDelete>();
-        const auto *hint = ClaimDeleteReturningHint(hints, del.table);
-        RemapDeleteReturningVirtualColumns(plan, del, hint);
+        BindDeleteReturningVirtualColumns(plan, del);
       }
       vector<bool> needed(child.GetColumnBindings().size(), false);
       for (auto &expression : plan.expressions) {
@@ -1020,10 +539,8 @@ static void WrapReturningOperator(LogicalOperator &plan,
               }
             });
       }
-      vector<idx_t> virtual_expr_indices;
       if (child.type == LogicalOperatorType::LOGICAL_DELETE) {
-        virtual_expr_indices =
-            BindLanceDeleteReturning(child.Cast<LogicalDelete>(), needed);
+        BindLanceDeleteReturning(child.Cast<LogicalDelete>(), needed);
       } else if (child.type == LogicalOperatorType::LOGICAL_MERGE_INTO) {
         auto &merge = child.Cast<LogicalMergeInto>();
         auto get = FindLanceMergeTargetGet(merge);
@@ -1032,8 +549,7 @@ static void WrapReturningOperator(LogicalOperator &plan,
         }
       }
       plan.children[0] = make_uniq<LanceReturningCarrier>(
-          std::move(plan.children[0]), std::move(needed),
-          std::move(virtual_expr_indices));
+          std::move(plan.children[0]), std::move(needed));
     }
   }
 }
@@ -1098,47 +614,7 @@ static void CountWriteOperators(LogicalOperator &plan, idx_t &count,
   }
 }
 
-shared_ptr<PlannerExtensionInfo> LanceMakeReturningPlannerInfo() {
-  return make_shared_ptr<LanceReturningPlannerState>();
-}
-
-void LancePreBindReturning(PlannerExtensionInput &input,
-                           SQLStatement &statement) {
-  auto *state = dynamic_cast<LanceReturningPlannerState *>(input.info.get());
-  if (!state) {
-    return;
-  }
-  vector<DeleteReturningHint> hints;
-  CollectDeleteHintsFromStatement(statement, hints);
-  lock_guard<mutex> guard(state->lock);
-  if (hints.empty()) {
-    state->delete_returning_hints.erase(&input.binder);
-  } else {
-    state->delete_returning_hints[&input.binder] = std::move(hints);
-  }
-}
-
-void LanceClearReturningHints(PlannerExtensionInput &input) {
-  auto *state = dynamic_cast<LanceReturningPlannerState *>(input.info.get());
-  if (!state) {
-    return;
-  }
-  lock_guard<mutex> guard(state->lock);
-  state->delete_returning_hints.erase(&input.binder);
-}
-
-void LanceWrapReturningOperator(PlannerExtensionInput &input,
-                                LogicalOperator &plan) {
-  vector<DeleteReturningHint> hints;
-  if (auto *state =
-          dynamic_cast<LanceReturningPlannerState *>(input.info.get())) {
-    lock_guard<mutex> guard(state->lock);
-    auto it = state->delete_returning_hints.find(&input.binder);
-    if (it != state->delete_returning_hints.end()) {
-      hints = std::move(it->second);
-      state->delete_returning_hints.erase(it);
-    }
-  }
+void LanceWrapReturningOperator(LogicalOperator &plan) {
   idx_t count = 0;
   bool writes_lance = false;
   bool has_modifying_cte = false;
@@ -1151,7 +627,7 @@ void LanceWrapReturningOperator(PlannerExtensionInput &input,
         "Multiple writes in a single query involving Lance are not "
         "supported");
   }
-  WrapReturningOperator(plan, hints);
+  WrapReturningOperator(plan);
 }
 
 } // namespace duckdb

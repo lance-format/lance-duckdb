@@ -763,6 +763,15 @@ UPDATE ns.main.my_table SET s = upper(s) WHERE id = 5 RETURNING *;
 DELETE FROM ns.main.my_table WHERE id = 5 RETURNING id, s;
 ```
 
+For `DELETE ... RETURNING`, ordinary columns and DuckDB's signed `rowid` are
+supported, including aliases and expressions. References to the unsigned Lance
+virtual columns (`_rowid`, `_rowaddr`, `_row_created_at_version`, and
+`_row_last_updated_at_version`) are rejected during binding, before deletion.
+This also applies when a macro expansion or lambda capture references one of
+these columns. A physical column named `rowid` follows normal DuckDB shadowing
+rules. The unsigned virtual columns remain available in table scans and DELETE
+predicates. `RETURNING *` expands ordinary columns.
+
 Returned rows have no guaranteed order. They describe the statement's affected
 rows; inside an explicit transaction they do not imply that `COMMIT` has
 succeeded. The existing [transaction restrictions](#transactions) still apply.
