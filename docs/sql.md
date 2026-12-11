@@ -370,7 +370,7 @@ Output:
 Filter semantics:
 - If `prefilter=false`, filter pushdown is best-effort. If pushdown fails, the query is retried without pushed filters and DuckDB applies filters for correctness.
 - If `prefilter=true`, prefilterable filters must be pushed down, otherwise the query fails with an error.
-- `WHERE` predicates push down for both dataset paths and attached namespace tables. An unversioned namespace search sends pushed predicates to the namespace `query_table` endpoint. A versioned directory search applies them to the selected Lance snapshot.
+- `WHERE` predicates push down for both dataset paths and attached namespace tables. Delegated searches send pushed predicates to `query_table`. Direct searches apply them to the selected Lance dataset.
 
 #### Stable row IDs after compaction
 
@@ -546,9 +546,11 @@ Scans of REST namespace tables use the Lance Namespace `query_table` API.
 Projection, supported filters, and `LIMIT`/`OFFSET` pairs are pushed into the
 request; unsupported filters and standalone `OFFSET` operations remain in
 DuckDB. Directory namespace scans continue to read the Lance dataset directly.
-Set `lance_namespace_query_table = false` to have REST namespace scans open
-the underlying dataset directly as well, e.g. when the namespace server does
-not implement `query_table`.
+Set `lance_namespace_query_table = false` to read the underlying dataset
+directly for REST namespace scans and unversioned `lance_vector_search` and
+`lance_fts` calls. This supports namespace servers that only serve metadata.
+The namespace still resolves the table. Direct reads use namespace-vended
+storage options or a matching DuckDB secret when available.
 
 ### Time travel
 

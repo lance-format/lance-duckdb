@@ -475,14 +475,12 @@ void *lance_create_knn_stream_ir(void *dataset, const char *vector_column,
                                  uint8_t use_index);
 
 const char *lance_normalize_distance_type(const char *distance_type);
-const char *lance_explain_knn_scan_ir(void *dataset, const char *vector_column,
-                                      LanceKnnQuery query, uint64_t k,
-                                      uint64_t nprobes, uint64_t refine_factor,
-                                      uint64_t ef, const char *distance_type,
-                                      const char **columns, size_t columns_len,
-                                      const uint8_t *filter_ir,
-                                      size_t filter_ir_len, uint8_t prefilter,
-                                      uint8_t use_index, uint8_t verbose);
+const char *lance_explain_knn_scan_ir(
+    void *dataset, const char *vector_column, LanceKnnQuery query, uint64_t k,
+    uint64_t nprobes, uint64_t refine_factor, uint64_t ef,
+    const char *distance_type, const char **columns, size_t columns_len,
+    const uint8_t *filter_ir, size_t filter_ir_len, const char *filter_sql,
+    uint8_t prefilter, uint8_t use_index, uint8_t verbose);
 
 // In the FTS and hybrid calls, a null text_column means the query is a Lance
 // FtsQuery in its JSON form.
