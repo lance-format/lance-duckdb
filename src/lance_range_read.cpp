@@ -7,13 +7,17 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include "lance_common.hpp"
+#include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
+#include "lance_resolver.hpp"
 
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace duckdb {
@@ -38,7 +42,6 @@ static constexpr const char *LANCE_BLOB_RESULT_VERSION = "version";
 // byte budget derived from DuckDB's memory_limit, so a single input chunk
 // cannot force arbitrary simultaneous materialization.
 struct LanceBlobRangeReadBindData : public TableFunctionData {
-  string dataset_path;
   string column;
   uint8_t selector = LANCE_FFI_BLOB_SELECTOR_ROW_ADDRESS;
   idx_t request_id_idx = DConstants::INVALID_INDEX;
@@ -46,16 +49,9 @@ struct LanceBlobRangeReadBindData : public TableFunctionData {
   idx_t offset_idx = DConstants::INVALID_INDEX;
   idx_t length_idx = DConstants::INVALID_INDEX;
   LogicalType request_id_type;
-  void *dataset = nullptr;
+  shared_ptr<LanceDatasetCacheEntry> dataset;
   uint64_t dataset_version = 0;
   uint64_t range_bytes_budget = 0;
-
-  ~LanceBlobRangeReadBindData() override {
-    if (dataset) {
-      lance_close_dataset(dataset);
-      dataset = nullptr;
-    }
-  }
 
   // The bind data pins a dataset handle and the memory_limit-derived window
   // budget. Both must be refreshed per execution so prepared statements with
@@ -156,7 +152,7 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
                        vector<Identifier> &names) {
   if (input.inputs[0].IsNull()) {
     throw BinderException(
-        "lance_read_blob_ranges: dataset URI must not be NULL");
+        "lance_read_blob_ranges: dataset path or table name must not be NULL");
   }
   if (input.inputs[1].IsNull()) {
     throw BinderException("lance_read_blob_ranges: column must not be NULL");
@@ -166,11 +162,11 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
   }
 
   auto result = make_uniq<LanceBlobRangeReadBindData>();
-  result->dataset_path = input.inputs[0].GetValue<string>();
+  auto identifier = input.inputs[0].GetValue<string>();
   result->column = input.inputs[1].GetValue<string>();
-  if (result->dataset_path.empty()) {
+  if (identifier.empty()) {
     throw BinderException(
-        "lance_read_blob_ranges: dataset URI must not be empty");
+        "lance_read_blob_ranges: dataset path or table name must not be empty");
   }
   if (result->column.empty()) {
     throw BinderException("lance_read_blob_ranges: column must not be empty");
@@ -241,19 +237,35 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
   }
   result->request_id_type = input.input_table_types[result->request_id_idx];
 
-  result->dataset =
-      LanceOpenDatasetAtVersion(context, result->dataset_path, version);
+  unique_ptr<BoundAtClause> at;
+  if (version.IsValid()) {
+    at = make_uniq<BoundAtClause>(Identifier("VERSION"),
+                                  Value::UBIGINT(version.GetIndex()));
+  }
+  auto target = ResolveLanceDataset(
+      context, input.inputs[0], LanceResolvePolicy::FALLBACK_TO_PATH,
+      "lance_read_blob_ranges", at.get(), LanceVersionScope::ALL_NAMESPACES);
+  if (target.table) {
+    string display_uri;
+    result->dataset = target.GetOrOpenCached(context, display_uri, nullptr);
+  } else {
+    std::unique_ptr<void, decltype(&lance_close_dataset)> handle(
+        LanceOpenDatasetAtVersion(context, target.path, version),
+        lance_close_dataset);
+    if (handle) {
+      result->dataset =
+          make_shared_ptr<LanceDatasetCacheEntry>(handle.get(), target.path);
+      handle.release();
+    }
+  }
   if (!result->dataset) {
-    throw IOException("Failed to open Lance dataset '" + result->dataset_path +
+    throw IOException("Failed to open Lance dataset '" + identifier +
                       "' for blob range read" + LanceFormatErrorSuffix());
   }
   uint64_t actual_version = 0;
-  if (lance_dataset_version(result->dataset, &actual_version) != 0) {
-    auto error_message = LanceConsumeLastError();
-    lance_close_dataset(result->dataset);
-    result->dataset = nullptr;
+  if (lance_dataset_version(result->dataset->Handle(), &actual_version) != 0) {
     throw IOException("Failed to read Lance dataset version for '" +
-                      result->dataset_path + "': " + error_message);
+                      identifier + "'" + LanceFormatErrorSuffix());
   }
   result->dataset_version = actual_version;
 
@@ -263,13 +275,10 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
     // ids. Otherwise it is the physical address, which must stay bound to the
     // snapshot it was read from.
     uint8_t uses_stable_row_ids = 0;
-    if (lance_dataset_uses_stable_row_ids(result->dataset,
+    if (lance_dataset_uses_stable_row_ids(result->dataset->Handle(),
                                           &uses_stable_row_ids) != 0) {
-      auto error_message = LanceConsumeLastError();
-      lance_close_dataset(result->dataset);
-      result->dataset = nullptr;
       throw IOException("Failed to read Lance stable row-id flag for '" +
-                        result->dataset_path + "': " + error_message);
+                        identifier + "'" + LanceFormatErrorSuffix());
     }
     if (!uses_stable_row_ids) {
       throw BinderException(
@@ -400,10 +409,10 @@ static OperatorResultType LanceBlobRangeReadFunc(ExecutionContext &,
   }
 
   LanceBlobRangeResultGuard result_guard;
-  if (lance_read_blob_ranges(bind_data.dataset, bind_data.column.c_str(),
-                             bind_data.selector, requests.data(),
-                             requests.size(), &result_guard.results,
-                             &result_guard.results_len) != 0) {
+  if (lance_read_blob_ranges(
+          bind_data.dataset->Handle(), bind_data.column.c_str(),
+          bind_data.selector, requests.data(), requests.size(),
+          &result_guard.results, &result_guard.results_len) != 0) {
     throw IOException("Lance blob range read failed: " +
                       LanceConsumeLastError());
   }

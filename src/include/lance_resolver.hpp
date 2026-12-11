@@ -14,6 +14,8 @@ enum class LanceResolvePolicy : uint8_t {
   FALLBACK_TO_PATH,
 };
 
+enum class LanceVersionScope : uint8_t { DIRECTORY, ALL_NAMESPACES };
+
 // Bind data retains identity, not catalog entry pointers or credentials.
 struct LanceDatasetReference {
   string identifier;
@@ -41,6 +43,7 @@ struct LanceResolvedDataset {
 LanceResolvedDataset
 ResolveLanceDataset(ClientContext &context, const Value &input,
                     LanceResolvePolicy policy, const string &function_name,
-                    optional_ptr<BoundAtClause> search_version = nullptr);
+                    optional_ptr<BoundAtClause> version = nullptr,
+                    LanceVersionScope scope = LanceVersionScope::DIRECTORY);
 
 } // namespace duckdb

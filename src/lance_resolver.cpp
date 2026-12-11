@@ -25,39 +25,42 @@ static bool HasUnquotedPathSeparator(const string &input) {
   return false;
 }
 
-static bool CanResolveDirectoryTable(ClientContext &context,
-                                     const QualifiedName &name) {
-  auto is_directory = [&](const Identifier &catalog_name) {
+static bool CanResolveVersionedTable(ClientContext &context,
+                                     const QualifiedName &name,
+                                     LanceVersionScope scope) {
+  auto accepts_catalog = scope == LanceVersionScope::ALL_NAMESPACES
+                             ? IsLanceCatalog
+                             : IsLanceDirectoryCatalog;
+  auto supports_version = [&](const Identifier &catalog_name) {
     auto catalog = Catalog::GetCatalogEntry(context, catalog_name);
-    return catalog && IsLanceDirectoryCatalog(*catalog);
+    return catalog && accepts_catalog(*catalog);
   };
   if (!name.Catalog().empty()) {
-    return is_directory(name.Catalog());
+    return supports_version(name.Catalog());
   }
   if (name.Path().size() == 1) {
     // DuckDB also resolves a bare catalog name to its ATTACH DEFAULT_TABLE.
     auto catalog = Catalog::GetCatalogEntry(context, name.Name());
-    if (catalog && catalog->HasDefaultTable() &&
-        IsLanceDirectoryCatalog(*catalog)) {
+    if (catalog && catalog->HasDefaultTable() && accepts_catalog(*catalog)) {
       return true;
     }
   }
   auto &search_path = *ClientData::Get(context).catalog_search_path;
   for (const auto &entry : search_path.Get()) {
     if ((name.Schema().empty() || entry.GetSchema() == name.Schema()) &&
-        is_directory(entry.GetCatalog())) {
+        supports_version(entry.GetCatalog())) {
       return true;
     }
   }
-  return is_directory(search_path.ResolveCatalog(name.Schema()));
+  return supports_version(search_path.ResolveCatalog(name.Schema()));
 }
 
 static optional_ptr<CatalogEntry>
 LookupDatasetEntry(ClientContext &context, const QualifiedName &name,
-                   optional_ptr<BoundAtClause> version) {
-  // Only a directory lookup needs AT. Other catalogs can reject AT outright,
-  // even for a missing name that would otherwise resolve to a relative path.
-  if (version && CanResolveDirectoryTable(context, name)) {
+                   optional_ptr<BoundAtClause> version,
+                   LanceVersionScope scope) {
+  // Other catalogs can reject AT even when a missing name is a relative path.
+  if (version && CanResolveVersionedTable(context, name, scope)) {
     EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name, version,
                            QueryErrorContext());
     return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -68,27 +71,30 @@ LookupDatasetEntry(ClientContext &context, const QualifiedName &name,
 
 static optional_ptr<CatalogEntry>
 LookupDatasetTable(ClientContext &context, QualifiedName &name,
-                   optional_ptr<BoundAtClause> version) {
+                   optional_ptr<BoundAtClause> version,
+                   LanceVersionScope scope) {
   // A two-part string can name an attached table or a relative dataset path.
   // Apply DuckDB's ambiguity check only when the attachment contains a match.
   if (version && name.Path().size() == 2) {
     auto catalog = Catalog::GetCatalogEntry(context, name.Schema());
     if (catalog && IsLanceCatalog(*catalog)) {
       QualifiedName qualified(name.Schema(), Identifier(), name.Name());
-      auto entry = LookupDatasetEntry(context, qualified, version);
+      auto entry = LookupDatasetEntry(context, qualified, version, scope);
       if (entry) {
         Binder::BindSchemaOrCatalog(context, name);
         return entry;
       }
     }
   }
-  return LookupDatasetEntry(context, name, version);
+  return LookupDatasetEntry(context, name, version, scope);
 }
 
-LanceResolvedDataset
-ResolveLanceDataset(ClientContext &context, const Value &input,
-                    LanceResolvePolicy policy, const string &function_name,
-                    optional_ptr<BoundAtClause> search_version) {
+LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
+                                         const Value &input,
+                                         LanceResolvePolicy policy,
+                                         const string &function_name,
+                                         optional_ptr<BoundAtClause> version,
+                                         LanceVersionScope scope) {
   if (input.IsNull()) {
     throw InvalidInputException(
         function_name + " requires a non-null dataset path or table name");
@@ -112,15 +118,21 @@ ResolveLanceDataset(ClientContext &context, const Value &input,
   if (QualifiedName::TryParse(input_str, name, error)) {
     // Only a missing/non-Lance entry falls back to a path. Namespace and
     // storage failures must propagate instead of being retried as path opens.
-    auto entry = LookupDatasetTable(context, name, search_version);
+    auto entry = LookupDatasetTable(context, name, version, scope);
     if (entry) {
       auto *table = dynamic_cast<LanceTableEntry *>(entry.get());
       if (table) {
-        if (search_version && (!table->IsNamespaceBacked() ||
-                               !table->NamespaceConfig().IsDirectory() ||
-                               !table->IsHistorical())) {
+        if (version && scope == LanceVersionScope::DIRECTORY &&
+            (!table->IsNamespaceBacked() ||
+             !table->NamespaceConfig().IsDirectory() ||
+             !table->IsHistorical())) {
           throw BinderException("Search by version requires a dataset path, "
                                 "URI or directory-attached Lance table");
+        }
+        if (version && !table->IsHistorical()) {
+          throw BinderException(
+              function_name +
+              ": could not bind table at the requested version");
         }
         return {string(), table};
       }
