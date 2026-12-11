@@ -438,44 +438,6 @@ bool TryLanceNamespaceDescribeTable(
   return true;
 }
 
-bool TryLanceNamespaceCreateEmptyTable(
-    ClientContext &context, const string &endpoint, const string &table_id,
-    const string &bearer_token, const string &api_key, const string &delimiter,
-    const string &headers_tsv, string &out_location,
-    vector<string> &out_option_keys, vector<string> &out_option_values,
-    string &out_error) {
-  (void)context;
-  out_location.clear();
-  out_option_keys.clear();
-  out_option_values.clear();
-  out_error.clear();
-
-  const char *bearer_ptr =
-      bearer_token.empty() ? nullptr : bearer_token.c_str();
-  const char *api_key_ptr = api_key.empty() ? nullptr : api_key.c_str();
-  const char *delimiter_ptr = delimiter.empty() ? nullptr : delimiter.c_str();
-  const char *headers_ptr = headers_tsv.empty() ? nullptr : headers_tsv.c_str();
-
-  const char *location_ptr = nullptr;
-  const char *options_ptr = nullptr;
-  auto rc = lance_namespace_create_empty_table(
-      endpoint.c_str(), table_id.c_str(), bearer_ptr, api_key_ptr,
-      delimiter_ptr, headers_ptr, &location_ptr, &options_ptr);
-  if (rc != 0) {
-    out_error = LanceConsumeLastError();
-    if (out_error.empty()) {
-      out_error = "unknown error";
-    }
-    return false;
-  }
-  if (location_ptr) {
-    out_location = location_ptr;
-    lance_free_string(location_ptr);
-  }
-  ParseStorageOptionsTsv(options_ptr, out_option_keys, out_option_values);
-  return true;
-}
-
 bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &table_id,
                                 const string &bearer_token,

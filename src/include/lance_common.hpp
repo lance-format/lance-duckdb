@@ -116,13 +116,6 @@ bool TryLanceNamespaceDescribeTable(
     vector<string> &out_option_keys, vector<string> &out_option_values,
     string &out_error, const string &expected_managed_uri = {});
 
-bool TryLanceNamespaceCreateEmptyTable(
-    ClientContext &context, const string &endpoint, const string &table_id,
-    const string &bearer_token, const string &api_key, const string &delimiter,
-    const string &headers_tsv, string &out_location,
-    vector<string> &out_option_keys, vector<string> &out_option_values,
-    string &out_error);
-
 bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &table_id,
                                 const string &bearer_token,

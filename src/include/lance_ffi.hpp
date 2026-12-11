@@ -145,10 +145,6 @@ int32_t lance_namespace_describe_table(
     const char *api_key, const char *delimiter, const char *headers_tsv,
     const char **out_location, const char **out_storage_options_tsv,
     const char *expected_managed_uri);
-int32_t lance_namespace_create_empty_table(
-    const char *endpoint, const char *table_id, const char *bearer_token,
-    const char *api_key, const char *delimiter, const char *headers_tsv,
-    const char **out_location, const char **out_storage_options_tsv);
 int32_t lance_namespace_drop_table(const char *endpoint, const char *table_id,
                                    const char *bearer_token,
                                    const char *api_key, const char *delimiter,
@@ -357,13 +353,23 @@ void *lance_create_dataset_take_stream_unfiltered(void *dataset,
                                                   const char **columns,
                                                   size_t columns_len);
 
+struct LanceNamespaceCreateTarget {
+  const char *endpoint;
+  const char *table_id;
+  const char *bearer_token;
+  const char *api_key;
+  const char *delimiter;
+  const char *headers_tsv;
+};
+
 void *lance_open_writer_with_storage_options(
-    const char *path, const char *mode, const char **option_keys,
-    const char **option_values, size_t options_len, uint64_t max_rows_per_file,
-    uint64_t max_rows_per_group, uint64_t max_bytes_per_file,
-    const char *data_storage_version, int8_t enable_stable_row_ids,
-    void *session, const ArrowSchema *schema, const uint8_t *blob_columns,
-    size_t blob_columns_len, uint64_t ingest_batch_budget);
+    const LanceNamespaceCreateTarget *namespace_target, const char *path,
+    const char *mode, const char **option_keys, const char **option_values,
+    size_t options_len, uint64_t max_rows_per_file, uint64_t max_rows_per_group,
+    uint64_t max_bytes_per_file, const char *data_storage_version,
+    int8_t enable_stable_row_ids, void *session, const ArrowSchema *schema,
+    const uint8_t *blob_columns, size_t blob_columns_len,
+    uint64_t ingest_batch_budget);
 void *lance_open_uncommitted_writer_with_storage_options(
     const char *path, const char *mode, const char **option_keys,
     const char **option_values, size_t options_len, uint64_t max_rows_per_file,

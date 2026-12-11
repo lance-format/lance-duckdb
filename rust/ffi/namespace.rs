@@ -1,20 +1,28 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::ffi::FFI_ArrowSchema;
 use async_trait::async_trait;
 use lance::dataset::builder::DatasetBuilder;
+use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::session::Session;
 use lance_core::Error as LanceError;
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+};
+use lance_table::io::commit::{
+    external_manifest::ExternalManifestCommitHandler, CommitHandler, ManifestLocation,
+};
 use object_store::path::Path as ObjectPath;
 
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateTableVersionRequest, CreateTableVersionResponse,
     DeclareTableRequest, DescribeTableRequest, DescribeTableResponse, DescribeTableVersionRequest,
     DescribeTableVersionResponse, DropNamespaceRequest, DropTableRequest, ListNamespacesRequest,
-    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest,
+    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, TableVersion,
 };
 use lance_namespace::schema::convert_json_arrow_schema;
 use lance_namespace::{LanceNamespace, NamespaceError};
@@ -105,9 +113,47 @@ struct NamespaceDescribeObservation {
 }
 
 #[derive(Debug)]
+pub(super) struct RegisteredManifest {
+    path: ObjectPath,
+    size: Option<u64>,
+}
+
+impl RegisteredManifest {
+    fn parse(record: &TableVersion, version: i64) -> Result<Self, String> {
+        if record.version != version {
+            return Err("namespace returned a different version".into());
+        }
+        let path = ObjectPath::parse(&record.manifest_path)
+            .map_err(|err| format!("invalid registered manifest path: {err}"))?;
+        let size = record
+            .manifest_size
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| "invalid registered manifest size".to_string())?;
+        Ok(Self { path, size })
+    }
+
+    pub(super) fn matches(&self, location: &ManifestLocation) -> bool {
+        self.path == location.path && self.size.is_none_or(|size| Some(size) == location.size)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum InitialPublication {
+    Pending,
+    Acknowledged,
+    Conflict(Option<RegisteredManifest>),
+    Failed(String),
+}
+
+#[derive(Debug)]
 enum NamespaceSnapshot {
     Latest,
     Storage(i64),
+    Creating {
+        uri: String,
+        publication: Arc<Mutex<InitialPublication>>,
+    },
     Registered {
         uri: String,
         record: DescribeTableVersionResponse,
@@ -167,7 +213,9 @@ impl LanceNamespace for DescribeObservingNamespace {
                 response.location = Some(uri.clone());
             }
         }
-        if let NamespaceSnapshot::Registered { uri, .. } = &self.snapshot {
+        if let NamespaceSnapshot::Registered { uri, .. } | NamespaceSnapshot::Creating { uri, .. } =
+            &self.snapshot
+        {
             if !managed || response.location.as_ref() != Some(uri) {
                 return Err(LanceError::io(
                     "namespace table changed while binding a managed snapshot",
@@ -206,7 +254,38 @@ impl LanceNamespace for DescribeObservingNamespace {
                 return Ok(record.clone());
             }
         }
-        self.inner.describe_table_version(request).await
+        let requested = request.version;
+        let result = self.inner.describe_table_version(request).await;
+        if let NamespaceSnapshot::Creating { publication, .. } = &self.snapshot {
+            if !matches!(*publication.lock().unwrap(), InitialPublication::Pending) {
+                // During recovery a canonical manifest alone cannot confirm a catalog commit.
+                return result
+                    .and_then(|record| {
+                        if requested != Some(1) {
+                            return Err(LanceError::io("expected the initial version"));
+                        }
+                        let registered = RegisteredManifest::parse(&record.version, 1)
+                            .map_err(LanceError::io)?;
+                        if let InitialPublication::Conflict(target) =
+                            &mut *publication.lock().unwrap()
+                        {
+                            *target = Some(registered);
+                        }
+                        Ok(record)
+                    })
+                    .map_err(|err| match downcast_namespace_error(&err) {
+                        Some(
+                            NamespaceError::TableNotFound { .. }
+                            | NamespaceError::TableBranchNotFound { .. }
+                            | NamespaceError::TableVersionNotFound { .. },
+                        ) => LanceError::io(format!(
+                            "cannot confirm initial version registration: {err}"
+                        )),
+                        _ => err,
+                    });
+            }
+        }
+        result
     }
 
     async fn list_table_versions(
@@ -220,7 +299,42 @@ impl LanceNamespace for DescribeObservingNamespace {
         &self,
         request: CreateTableVersionRequest,
     ) -> lance_core::Result<CreateTableVersionResponse> {
-        self.inner.create_table_version(request).await
+        let NamespaceSnapshot::Creating { publication, .. } = &self.snapshot else {
+            return self.inner.create_table_version(request).await;
+        };
+        let staged_size = request.manifest_size;
+        let result = self
+            .inner
+            .create_table_version(request)
+            .await
+            .and_then(|response| {
+                if response.version.as_ref().is_some_and(|v| {
+                    v.version == 1
+                        && !v.manifest_path.is_empty()
+                        && v.manifest_size
+                            .is_none_or(|size| size >= 0 && Some(size) == staged_size)
+                }) {
+                    Ok(response)
+                } else {
+                    Err(LanceError::io(
+                        "namespace did not acknowledge the first version",
+                    ))
+                }
+            });
+        // The external manifest handler maps every failed namespace put to a conflict.
+        *publication.lock().unwrap() = match &result {
+            Ok(_) => InitialPublication::Acknowledged,
+            Err(err)
+                if matches!(
+                    downcast_namespace_error(err),
+                    Some(NamespaceError::ConcurrentModification { .. })
+                ) =>
+            {
+                InitialPublication::Conflict(None)
+            }
+            Err(err) => InitialPublication::Failed(err.to_string()),
+        };
+        result
     }
 
     fn namespace_id(&self) -> String {
@@ -892,112 +1006,129 @@ pub unsafe extern "C" fn lance_namespace_describe_table(
     }
 }
 
-fn create_empty_table_inner(
+#[repr(C)]
+pub struct LanceNamespaceCreateTarget {
     endpoint: *const c_char,
     table_id: *const c_char,
     bearer_token: *const c_char,
     api_key: *const c_char,
     delimiter: *const c_char,
     headers_tsv: *const c_char,
-) -> FfiResult<(String, String)> {
-    let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
-    let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
-    let delimiter = unsafe { optional_cstr_to_string(delimiter, "delimiter")? };
-    let bearer_token = unsafe { optional_cstr_to_string(bearer_token, "bearer_token")? };
-    let api_key = unsafe { optional_cstr_to_string(api_key, "api_key")? };
-    let headers_tsv = unsafe { optional_cstr_to_string(headers_tsv, "headers_tsv")? };
+}
 
-    let delimiter = delimiter.unwrap_or_else(|| "$".to_string());
-    let namespace = build_config(
-        endpoint,
-        bearer_token.as_deref(),
-        api_key.as_deref(),
-        headers_tsv.as_deref(),
-    )
-    .delimiter(delimiter.clone())
-    .build();
+// The native provider refreshes credentials through the authenticated namespace.
+// Each declaration needs its own object-store cache identity in a shared DuckDB session.
+#[derive(Debug)]
+struct DeclaredCredentials {
+    inner: LanceNamespaceStorageOptionsProvider,
+    id: u64,
+}
 
-    let table_id_segments: Vec<String> = table_id
-        .split(delimiter.as_str())
-        .map(|s| s.to_string())
-        .collect();
-    let (location, storage_options_tsv) = runtime::block_on(async move {
-        let mut req = DeclareTableRequest::new();
-        req.id = Some(table_id_segments);
-        let resp = namespace.declare_table(req).await.map_err(|err| {
+#[async_trait]
+impl StorageOptionsProvider for DeclaredCredentials {
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        self.inner.fetch_storage_options().await
+    }
+
+    fn provider_id(&self) -> String {
+        format!("duckdb-lance-create-{}", self.id)
+    }
+}
+
+fn declared_credentials(
+    namespace: Arc<dyn LanceNamespace>,
+    table_id: Vec<String>,
+    options: HashMap<String, String>,
+) -> Arc<StorageOptionsAccessor> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let provider = DeclaredCredentials {
+        inner: LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    };
+    Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+        options,
+        Arc::new(provider),
+    ))
+}
+
+pub(super) struct DeclaredTable {
+    pub uri: String,
+    pub publication: Option<Arc<Mutex<InitialPublication>>>,
+    pub credentials: Option<Arc<StorageOptionsAccessor>>,
+    pub commit_handler: Option<Arc<dyn CommitHandler>>,
+}
+
+impl LanceNamespaceCreateTarget {
+    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
+        // The writer's FFI call owns the input strings until declaration returns.
+        let connection = unsafe {
+            parse_namespace_connection(
+                self.endpoint,
+                self.table_id,
+                self.bearer_token,
+                self.api_key,
+                self.delimiter,
+                self.headers_tsv,
+            )?
+        };
+        let namespace: Arc<dyn LanceNamespace> = Arc::new(build_namespace(&connection));
+        let table_id = connection.namespace_parts;
+        let response = runtime::block_on(namespace.declare_table(DeclareTableRequest {
+            id: Some(table_id.clone()),
+            ..Default::default()
+        }))
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
+        .map_err(|err| {
             FfiError::new(
                 ErrorCode::NamespaceCreateEmptyTable,
                 format!("namespace declare_table: {err}"),
             )
         })?;
-        let location = resp.location.ok_or_else(|| {
-            FfiError::new(
-                ErrorCode::NamespaceCreateEmptyTable,
-                "namespace declare_table: missing location",
+        let uri = response
+            .location
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_s3_uri(&s))
+            .ok_or_else(|| {
+                FfiError::new(
+                    ErrorCode::NamespaceCreateEmptyTable,
+                    "namespace declare_table: missing location",
+                )
+            })?;
+        let managed = response.managed_versioning == Some(true);
+        let publication = managed.then(|| Arc::new(Mutex::new(InitialPublication::Pending)));
+        let namespace: Arc<dyn LanceNamespace> = if let Some(state) = &publication {
+            Arc::new(DescribeObservingNamespace::new(
+                namespace,
+                NamespaceSnapshot::Creating {
+                    uri: uri.clone(),
+                    publication: state.clone(),
+                },
+            ))
+        } else {
+            namespace
+        };
+        let commit_handler = if managed {
+            let store = LanceNamespaceExternalManifestStore::for_table_uri(
+                namespace.clone(),
+                table_id.clone(),
+                &uri,
             )
-        })?;
-        let storage_options_tsv = storage_options_to_tsv(resp.storage_options.unwrap_or_default());
-        Ok::<_, FfiError>((location, storage_options_tsv))
-    })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))??;
-
-    Ok((location, storage_options_tsv))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lance_namespace_create_empty_table(
-    endpoint: *const c_char,
-    table_id: *const c_char,
-    bearer_token: *const c_char,
-    api_key: *const c_char,
-    delimiter: *const c_char,
-    headers_tsv: *const c_char,
-    out_location: *mut *const c_char,
-    out_storage_options_tsv: *mut *const c_char,
-) -> i32 {
-    if !out_location.is_null() {
-        unsafe {
-            std::ptr::write_unaligned(out_location, ptr::null());
-        }
-    }
-    if !out_storage_options_tsv.is_null() {
-        unsafe {
-            std::ptr::write_unaligned(out_storage_options_tsv, ptr::null());
-        }
-    }
-
-    match create_empty_table_inner(
-        endpoint,
-        table_id,
-        bearer_token,
-        api_key,
-        delimiter,
-        headers_tsv,
-    ) {
-        Ok((location, storage_options_tsv)) => {
-            clear_last_error();
-            if !out_location.is_null() {
-                let c = CString::new(location).unwrap_or_else(|_| to_c_string("invalid location"));
-                unsafe {
-                    std::ptr::write_unaligned(out_location, c.into_raw() as *const c_char);
-                }
-            }
-            if !out_storage_options_tsv.is_null() {
-                let c = CString::new(storage_options_tsv)
-                    .unwrap_or_else(|_| to_c_string("invalid storage options"));
-                unsafe {
-                    std::ptr::write_unaligned(
-                        out_storage_options_tsv,
-                        c.into_raw() as *const c_char,
-                    );
-                }
-            }
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+            .map_err(|err| FfiError::new(ErrorCode::DatasetWriteOpen, err.to_string()))?;
+            Some(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(store),
+            }) as Arc<dyn CommitHandler>)
+        } else {
+            None
+        };
+        let credentials = response
+            .storage_options
+            .map(|options| declared_credentials(namespace, table_id, options));
+        Ok(DeclaredTable {
+            uri,
+            publication,
+            credentials,
+            commit_handler,
+        })
     }
 }
 
@@ -1254,24 +1385,9 @@ async fn open_registered_version(
                 format!("namespace describe_table_version: {err}"),
             )
         })?;
-    if record.version.version != version {
-        return Err(FfiError::new(
-            ErrorCode::DatasetOpen,
-            "namespace returned a different version",
-        ));
-    }
-    let path = ObjectPath::parse(&record.version.manifest_path).map_err(|err| {
-        FfiError::new(
-            ErrorCode::DatasetOpen,
-            format!("invalid registered manifest path: {err}"),
-        )
-    })?;
-    let size = record
-        .version
-        .manifest_size
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| FfiError::new(ErrorCode::DatasetOpen, "invalid registered manifest size"))?;
+    let registered = RegisteredManifest::parse(&record.version, version)
+        .map_err(|message| FfiError::new(ErrorCode::DatasetOpen, message))?;
+    let path = &registered.path;
     if path.extension() != Some("manifest") {
         let filename = path.filename().unwrap_or_default();
         if let Some((base, suffix)) = filename.split_once(".manifest-") {
@@ -1311,10 +1427,7 @@ async fn open_registered_version(
     )
     .await?;
     let location = handle.dataset.manifest_location();
-    if handle.dataset.version_id() != version as u64
-        || location.path != path
-        || size.is_some_and(|expected| location.size != Some(expected))
-    {
+    if handle.dataset.version_id() != version as u64 || !registered.matches(location) {
         return Err(FfiError::new(
             ErrorCode::DatasetOpen,
             format!("opened manifest does not match the registration for version {version}"),
@@ -1784,6 +1897,31 @@ mod tests {
     use crate::ffi::source_resolver::{create_source_session, SourceResolverCallbacks};
     use crate::ffi::types::SessionHandle;
     use crate::runtime;
+
+    #[test]
+    fn declared_writers_keep_separate_storage_credentials() {
+        let accessor = |key: &str| {
+            let namespace =
+                Arc::new(build_config("http://localhost", None, Some(key), None).build());
+            declared_credentials(
+                namespace,
+                vec!["db".into(), "t".into()],
+                HashMap::from([("credential".into(), key.into())]),
+            )
+        };
+        let first = accessor("first");
+        let second = accessor("second");
+        assert_ne!(first.accessor_id(), second.accessor_id());
+        assert_eq!(first.accessor_id(), Arc::clone(&first).accessor_id());
+        assert_eq!(
+            first.initial_storage_options().unwrap()["credential"],
+            "first"
+        );
+        assert_eq!(
+            second.initial_storage_options().unwrap()["credential"],
+            "second"
+        );
+    }
 
     #[derive(Default)]
     struct TestResolverBuffers {
