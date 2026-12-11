@@ -17,7 +17,9 @@ use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, Schema
 use lance::dataset::scanner::RowAddrTreeMap;
 use lance::dataset::transaction::Transaction;
 use lance::dataset::write::ExternalBlobMode;
-use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
+use lance::dataset::{
+    CommitBuilder, Dataset, InsertBuilder, WriteDestination, WriteMode, WriteParams,
+};
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_arrow::json::{is_arrow_json_field, is_json_field, ARROW_JSON_EXT_NAME};
 use lance_arrow::BLOB_V2_EXT_NAME;
@@ -115,10 +117,25 @@ struct VectorConversion {
     element_type: VectorElementType,
 }
 
+#[derive(Clone)]
+enum WriterDestination {
+    Uri(String),
+    Dataset(Arc<Dataset>),
+}
+
+impl WriterDestination {
+    fn as_lance_destination(&self) -> WriteDestination<'_> {
+        match self {
+            Self::Uri(uri) => WriteDestination::Uri(uri),
+            Self::Dataset(dataset) => WriteDestination::Dataset(dataset.clone()),
+        }
+    }
+}
+
 struct WriterState {
     #[allow(dead_code)]
     kind: WriterKind,
-    path: String,
+    destination: WriterDestination,
     params: WriteParams,
     /// The destination's fields when appending to an existing dataset.
     append_reference: Option<Fields>,
@@ -206,7 +223,7 @@ impl WriterState {
         reject_unstorable_types(schema.fields())?;
         let (sender, receiver) = sync_channel::<RecordBatch>(2);
         self.output_join = Some(spawn_writer_thread(
-            self.path.clone(),
+            self.destination.clone(),
             self.params.clone(),
             schema.clone(),
             receiver,
@@ -626,33 +643,39 @@ fn convert_list_array_to_fixed_size(
 /// `None` when the dataset does not exist yet, in which case an append behaves
 /// like a create.
 fn existing_dataset_context(
-    path: &str,
+    destination: &WriterDestination,
     store_params: &ObjectStoreParams,
     must_resolve: bool,
 ) -> FfiResult<Option<(Schema, String, bool)>> {
-    let builder = lance::dataset::builder::DatasetBuilder::from_uri(path)
-        .with_store_params(store_params.clone());
-    let loaded = runtime::block_on(builder.load());
-    let dataset = match loaded {
-        Ok(Ok(dataset)) => dataset,
-        Ok(Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. })) => {
-            return Ok(None)
+    let opened;
+    let dataset = match destination {
+        WriterDestination::Dataset(dataset) => dataset.as_ref(),
+        WriterDestination::Uri(uri) => {
+            let builder = lance::dataset::builder::DatasetBuilder::from_uri(uri)
+                .with_store_params(store_params.clone());
+            opened = match runtime::block_on(builder.load()) {
+                Ok(Ok(dataset)) => dataset,
+                Ok(Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. })) => {
+                    return Ok(None)
+                }
+                // A write that depends on the existing dataset's setting
+                // must propagate a load failure.
+                Ok(Err(err)) if must_resolve => {
+                    return Err(FfiError::new(
+                        ErrorCode::DatasetWriteOpen,
+                        format!("open existing dataset: {err}"),
+                    ))
+                }
+                Err(err) if must_resolve => {
+                    return Err(FfiError::new(
+                        ErrorCode::DatasetWriteOpen,
+                        format!("runtime: {err}"),
+                    ))
+                }
+                _ => return Ok(None),
+            };
+            &opened
         }
-        // A write that depends on the dataset's setting must not proceed on a
-        // load failure; one that does not keeps writing, as before.
-        Ok(Err(err)) if must_resolve => {
-            return Err(FfiError::new(
-                ErrorCode::DatasetWriteOpen,
-                format!("open existing dataset: {err}"),
-            ))
-        }
-        Err(err) if must_resolve => {
-            return Err(FfiError::new(
-                ErrorCode::DatasetWriteOpen,
-                format!("runtime: {err}"),
-            ))
-        }
-        _ => return Ok(None),
     };
     let version = dataset
         .manifest
@@ -1152,7 +1175,7 @@ fn convert_record_batch(
 }
 
 fn spawn_writer_thread(
-    path: String,
+    destination: WriterDestination,
     params: WriteParams,
     schema: SchemaRef,
     receiver: Receiver<RecordBatch>,
@@ -1165,7 +1188,7 @@ fn spawn_writer_thread(
         // publish an earlier batch's data. Committed callers commit explicitly
         // in `writer_finish_inner`.
         let source: Box<dyn RecordBatchReader + Send> = Box::new(reader);
-        let builder = InsertBuilder::new(path.as_str()).with_params(&params);
+        let builder = InsertBuilder::new(destination.as_lance_destination()).with_params(&params);
         let fut = builder.execute_uncommitted_stream(source);
         let result = match runtime::block_on(fut) {
             Ok(Ok(txn)) => Ok(WriterResult(Box::new(txn))),
@@ -1203,6 +1226,7 @@ pub unsafe extern "C" fn lance_open_writer_with_storage_options(
     match open_writer_inner(
         WriterKind::Committed,
         unsafe { namespace_target.as_ref() },
+        ptr::null_mut(),
         path,
         mode,
         option_keys,
@@ -1232,6 +1256,7 @@ pub unsafe extern "C" fn lance_open_writer_with_storage_options(
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_open_uncommitted_writer_with_storage_options(
+    dataset: *mut c_void,
     path: *const c_char,
     mode: *const c_char,
     option_keys: *const *const c_char,
@@ -1251,6 +1276,7 @@ pub unsafe extern "C" fn lance_open_uncommitted_writer_with_storage_options(
     match open_writer_inner(
         WriterKind::Uncommitted,
         None,
+        dataset,
         path,
         mode,
         option_keys,
@@ -1308,6 +1334,7 @@ fn parse_data_storage_version_arg(
 fn open_writer_inner(
     kind: WriterKind,
     namespace_target: Option<&LanceNamespaceCreateTarget>,
+    dataset: *mut c_void,
     path: *const c_char,
     mode: *const c_char,
     option_keys: *const *const c_char,
@@ -1394,25 +1421,29 @@ fn open_writer_inner(
     let mut existing_schema = None;
     let mut existing_version = None;
     let mut existing_stable_row_ids = None;
-    let (path, credentials, commit_handler, publication) = match namespace_target {
+    let (destination, credentials, commit_handler, publication) = match namespace_target {
         Some(target) => {
             let declared = target.declare()?;
             if declared.commit_handler.is_some() {
                 write_mode = WriteMode::Create;
             }
             (
-                declared.uri,
+                WriterDestination::Uri(declared.uri),
                 declared.credentials,
                 declared.commit_handler,
                 declared.publication,
             )
         }
-        None => (
-            unsafe { cstr_to_str(path, "path")? }.to_owned(),
-            None,
-            None,
-            None,
-        ),
+        None => {
+            let destination = if dataset.is_null() {
+                // SAFETY: without a dataset handle, the caller supplies a valid path.
+                WriterDestination::Uri(unsafe { cstr_to_str(path, "path")? }.to_owned())
+            } else {
+                // SAFETY: the caller retains this dataset handle until open returns.
+                WriterDestination::Dataset(unsafe { dataset_handle(dataset)? }.dataset.clone())
+            };
+            (destination, None, None, None)
+        }
     };
     let store_params = ObjectStoreParams {
         storage_options_accessor: credentials.or_else(|| {
@@ -1427,7 +1458,7 @@ fn open_writer_inner(
     // without a request leaves the setting to Lance and needs no load.
     if appends || (stable_row_ids.is_some() && matches!(write_mode, WriteMode::Overwrite)) {
         if let Some((existing, version, stable)) =
-            existing_dataset_context(&path, &store_params, stable_row_ids.is_some())?
+            existing_dataset_context(&destination, &store_params, stable_row_ids.is_some())?
         {
             existing_stable_row_ids = Some(stable);
             if appends {
@@ -1490,7 +1521,11 @@ fn open_writer_inner(
             })
         })
         .transpose()?;
-    let session = unsafe { optional_session_handle(session)? };
+    let session = match &destination {
+        WriterDestination::Dataset(dataset) => Some(dataset.session()),
+        // SAFETY: the supplied session handle is null or valid for this call.
+        WriterDestination::Uri(_) => unsafe { optional_session_handle(session)? },
+    };
 
     let blob_flags = if blob_columns_len == 0 {
         Vec::new()
@@ -1596,7 +1631,7 @@ fn open_writer_inner(
         data_type,
         state: Mutex::new(WriterState {
             kind,
-            path,
+            destination,
             params,
             append_reference,
             vector_candidates,
@@ -1816,14 +1851,14 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
         .finish()
         .map_err(|e| FfiError::new(ErrorCode::DatasetWriteFinish, e))?
         .0;
-    let (path, params) = {
+    let (destination, params) = {
         let guard = handle
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.path.clone(), guard.params.clone())
+        (guard.destination.clone(), guard.params.clone())
     };
-    let mut builder = CommitBuilder::new(path.as_str())
+    let mut builder = CommitBuilder::new(destination.as_lance_destination())
         .with_store_params(params.store_params.unwrap_or_default())
         .use_stable_row_ids(params.enable_stable_row_ids);
     if let Some(handler) = params.commit_handler {
@@ -2757,6 +2792,7 @@ mod lifecycle_tests {
             let mut writer = open_writer_inner(
                 kind,
                 None,
+                ptr::null_mut(),
                 path.as_ptr(),
                 c"create".as_ptr(),
                 ptr::null(),
@@ -2846,6 +2882,7 @@ mod lifecycle_tests {
         let mut writer = open_writer_inner(
             WriterKind::Committed,
             None,
+            ptr::null_mut(),
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -2929,6 +2966,7 @@ mod lifecycle_tests {
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
             None,
+            ptr::null_mut(),
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -2991,6 +3029,7 @@ mod lifecycle_tests {
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
             None,
+            ptr::null_mut(),
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -3109,6 +3148,7 @@ mod lifecycle_tests {
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
             None,
+            ptr::null_mut(),
             path.as_ptr(),
             c"append".as_ptr(),
             ptr::null(),
@@ -3181,6 +3221,7 @@ mod lifecycle_tests {
         let mut writer = open_writer_inner(
             kind,
             None,
+            ptr::null_mut(),
             path.as_ptr(),
             mode.as_ptr(),
             ptr::null(),

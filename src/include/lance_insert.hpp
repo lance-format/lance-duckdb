@@ -32,10 +32,9 @@ void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
                                 void *lance_transaction,
                                 LanceWriteTicketPtr write_ticket);
 
-// Hands a staged DELETE, UPDATE, MERGE or index transaction to the DuckDB
-// transaction, which commits or frees it. The transaction was built on
-// `dataset`, the version the statement's scans read; the commit goes to that
-// handle, so Lance checks it against every commit made since.
+// Retains the dataset used to build the staged write. At commit, Lance uses
+// that handle's storage and namespace context and resolves any conflicts with
+// versions committed since the write was staged.
 void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceTableEntry &table,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
