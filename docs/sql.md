@@ -1054,9 +1054,18 @@ If a relative path also names a table, prefix it with `./` to select the path.
 
 Lance applies the default prewarm for the index type. For example, full-text
 prewarming caches posting lists. A phrase query may still fetch positions.
-Connections to the same DuckDB database share the cache for local searches.
-Entries can be evicted. Namespace-delegated searches use the service's cache.
-Prewarming preserves the dataset version.
+The cache belongs to the DuckDB database instance in the calling process.
+Connections to that instance can reuse it when they search the dataset directly.
+For ordinary unversioned vector and full-text searches on tables without Blob
+columns, cache reuse depends on the attachment.
+
+- On a **REST attachment**, set `lance_namespace_query_table = false` to search locally and
+  reuse the warmed cache. With the default setting (`true`), the REST service
+  executes the search using its own cache.
+- On a **directory attachment**, these searches run in a separate Lance session under either
+  setting. Prewarming the attached table benefits local dataset reads only.
+
+Entries can be evicted. Prewarming preserves the dataset version.
 
 ### `DROP INDEX`
 
