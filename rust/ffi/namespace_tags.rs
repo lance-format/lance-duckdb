@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use lance::dataset::refs::{Refs, TagContents};
 use lance_namespace::models::{
-    DescribeTableVersionRequest, GetTableTagVersionRequest, ListTableTagsRequest,
+    CreateTableTagRequest, DeleteTableTagRequest, DescribeTableVersionRequest,
+    GetTableTagVersionRequest, ListTableTagsRequest,
 };
 use lance_namespace::{LanceNamespace, NamespaceError};
 
@@ -184,6 +185,49 @@ impl ManagedTags {
                 Ok(false)
             }
             Err(err) => Err(namespace_error("describe_table_version", err)),
+        }
+    }
+
+    pub(super) async fn check_mutation(&self, tag: &str, version: Option<i64>) -> FfiResult<()> {
+        if let Some(version) = version {
+            if !self.registered(None, version).await? {
+                return Err(tag_error(format!(
+                    "no final registration for version {version}"
+                )));
+            }
+        } else if !self.read_tags(Some(tag)).await?.contains_key(tag) {
+            // Some services perform case-insensitive point deletes. Only the
+            // catalog listing exposes the original spelling.
+            return Err(tag_error(format!(
+                "catalog tag {tag} does not exist with this spelling"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn mutate(&self, tag: &str, version: Option<i64>) -> FfiResult<()> {
+        match version {
+            Some(version) => self
+                .namespace
+                .create_table_tag(CreateTableTagRequest {
+                    id: Some(self.table_id.clone()),
+                    tag: tag.to_owned(),
+                    version,
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| namespace_error("create_table_tag", err)),
+            None => self
+                .namespace
+                .delete_table_tag(DeleteTableTagRequest {
+                    id: Some(self.table_id.clone()),
+                    tag: tag.to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| namespace_error("delete_table_tag", err)),
         }
     }
 

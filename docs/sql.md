@@ -1335,8 +1335,8 @@ version are registered. Namespace permission errors propagate to the query.
 Dataset paths, directory attachments and unmanaged REST tables read physical
 tags directly.
 
-On a writable directory attachment, use `ALTER TABLE` to tag a committed
-version or drop a tag. Both statements require autocommit.
+Use `ALTER TABLE` on a writable directory or managed REST attachment to tag a
+committed version or drop a tag. Both statements require autocommit.
 
 ```sql
 ALTER TABLE ns.main.my_table CREATE TAG 'Release-2' AT VERSION 7;
@@ -1350,10 +1350,21 @@ to Lance's naming rules. Dropping a tag takes its exact name and leaves the
 version in place, subject to ordinary cleanup. Neither statement advances the
 table version. When another client or attachment uses the same storage,
 coordinate table replacement and operations that delete or re-create the same
-tag (including case variants on case-insensitive filesystems). REST attachments
-do not support these two write statements.
+tag (including case variants on case-insensitive filesystems).
 
-Run `CREATE TAG` and any cleanup that could remove its target version at
-different times, even when both connections use the same attachment. This
+On a managed REST table, both statements use the namespace table listing to
+identify the table. `CREATE TAG` checks the registered main-branch version
+and creates a namespace tag. Other clients using the namespace can resolve it.
+`DROP TAG` requires permission to list tags and delete the exact name.
+It removes the namespace tag. If storage contains a separate tag with the same
+name, that tag can become visible again under the read rules above.
+Tag DDL on unmanaged REST tables is unsupported.
+
+Lance 15 cleanup can delete a version referenced only by a namespace tag,
+even when the tag was present before cleanup began. Keep that version outside
+the deletion window for both manual and automatic cleanup.
+
+For directory tags, run `CREATE TAG` and any cleanup that could remove its target
+version at different times, even when both connections use the same attachment. This
 includes automatic cleanup after ordinary writes. Cleanup reads the tag list
 once and can delete a version whose tag was created after that read.
