@@ -1042,13 +1042,15 @@ SHOW INDEXES ON 'path/to/dataset.lance';
 
 ```sql
 CALL lance_prewarm_index('s3://bucket/docs.lance', 'vec_idx');
+CALL lance_prewarm_index('ns.main.docs', 'vec_idx');
 ```
 
-Pass two strings, the dataset path or URI and the case-sensitive index name.
-For an attached table, use its underlying dataset path. The call targets only
-the current committed snapshot, resolved at execution. It returns one row
-with `success BOOLEAN` set to `true` when Lance finishes prewarming. A missing
-index raises a catalog error.
+Pass a dataset path, URI or attached Lance table name and the case-sensitive
+index name. The call opens the current committed snapshot at execution. For a
+managed REST table it uses the registered snapshot and namespace credentials.
+It returns one row with `success BOOLEAN` set to `true` when Lance finishes
+prewarming. A missing index raises a catalog error.
+If a relative path also names a table, prefix it with `./` to select the path.
 
 Lance applies the default prewarm for the index type. For example, full-text
 prewarming caches posting lists. A phrase query may still fetch positions.

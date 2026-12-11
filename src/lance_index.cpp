@@ -1256,7 +1256,7 @@ LanceIndexDdlInitGlobal(ClientContext &, TableFunctionInitInput &) {
 }
 
 struct LancePrewarmIndexData final : public TableFunctionData {
-  string dataset_path;
+  LanceDatasetReference target;
   string index_name;
 
   unique_ptr<FunctionData> Copy() const override {
@@ -1265,12 +1265,12 @@ struct LancePrewarmIndexData final : public TableFunctionData {
 
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LancePrewarmIndexData>();
-    return dataset_path == other.dataset_path && index_name == other.index_name;
+    return target == other.target && index_name == other.index_name;
   }
 };
 
 static unique_ptr<FunctionData>
-LancePrewarmIndexBind(ClientContext &, TableFunctionBindInput &input,
+LancePrewarmIndexBind(ClientContext &context, TableFunctionBindInput &input,
                       vector<LogicalType> &return_types,
                       vector<Identifier> &names) {
   for (auto &arg : input.inputs) {
@@ -1278,11 +1278,14 @@ LancePrewarmIndexBind(ClientContext &, TableFunctionBindInput &input,
         StringValue::Get(arg).find('\0') != string::npos) {
       throw InvalidInputException(
           "lance_prewarm_index requires a non-empty "
-          "dataset path and index name without NUL bytes");
+          "dataset path or table name and an index name without NUL bytes");
     }
   }
   auto result = make_uniq<LancePrewarmIndexData>();
-  result->dataset_path = input.inputs[0].GetValue<string>();
+  result->target = ResolveLanceDataset(context, input.inputs[0],
+                                       LanceResolvePolicy::FALLBACK_TO_PATH,
+                                       "lance_prewarm_index")
+                       .Reference();
   result->index_name = input.inputs[1].GetValue<string>();
   names = {"success"};
   return_types = {LogicalType::BOOLEAN};
@@ -1297,10 +1300,12 @@ static void LancePrewarmIndex(ClientContext &context, TableFunctionInput &data,
   }
   state.finished = true;
   auto &bind = data.bind_data->Cast<LancePrewarmIndexData>();
-  auto dataset = LanceGetOrOpenDatasetEntry(context, bind.dataset_path);
+  string display_uri;
+  auto dataset = bind.target.Resolve(context).GetOrOpenCached(
+      context, display_uri, nullptr);
   if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + bind.dataset_path +
-                      LanceFormatErrorSuffix());
+    throw IOException("Failed to open Lance dataset: " +
+                      bind.target.identifier + LanceFormatErrorSuffix());
   }
   LanceInterruptScope interrupt_scope(context);
   if (lance_dataset_prewarm_index(dataset->Handle(), bind.index_name.c_str()) !=

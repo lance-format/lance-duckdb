@@ -31,7 +31,7 @@ def main():
         shutil.copytree(source, dataset)
         source_sql = str(source).replace("'", "''")
         dataset_sql = str(dataset).replace("'", "''")
-        # Version 3 contains the vector and text indices. Version 4 exists only in storage.
+        # Version 3 contains the text index. Version 4 exists only in storage.
         sql(
             f"COPY (SELECT * REPLACE (99 AS id) FROM '{source_sql}' WHERE id=1) "
             f"TO '{dataset_sql}' (FORMAT lance, mode 'overwrite')"
@@ -80,6 +80,12 @@ def main():
             thread.start()
             try:
                 sql(f"ATTACH 'default' AS ns (TYPE lance, ENDPOINT 'http://127.0.0.1:{server.server_port}')")
+                sql("PREPARE warm AS SELECT * FROM lance_prewarm_index('ns.main.items', 'text_idx')")
+                assert sql("EXECUTE warm", 1) == [1]
+                deny_version = True
+                expect_error(sql, "EXECUTE warm", "registered version denied")
+                deny_version = False
+                assert not queries, queries
                 knn = "lance_vector_search('ns.main.items', 'vec', [0,0,0,0], use_index=false"
                 fts = "lance_fts('ns.main.items', 'text', 'puppy'"
                 for search, metric in ((knn, "_distance=9"), (fts, "_score>0")):
