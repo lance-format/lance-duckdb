@@ -1297,7 +1297,7 @@ its `policy_interval`. Change that policy in Lance. SQL rejects `SET` and
 
 ## Versions and tags
 
-Every committed write creates a new dataset version. `lance_versions` and `lance_tags` are read-only and accept a dataset path string literal or an attached Lance table name.
+Every committed write creates a new dataset version. `lance_versions`, `lance_tags` and `lance_branches` are read-only and accept a dataset path string literal or an attached Lance table name.
 
 ```sql
 -- List versions and the tags that point at them.
@@ -1305,11 +1305,17 @@ SELECT version, "timestamp", tags FROM lance_versions('path/to/dataset.lance');
 
 -- List tags.
 SELECT tag, version, branch, created_at, updated_at FROM lance_tags('ns.main.my_table');
+
+-- List branches and their custom metadata.
+SELECT branch, parent_branch, parent_version, created_at, manifest_size, metadata
+FROM lance_branches('path/to/dataset.lance');
 ```
 
 - `lance_versions` returns `version` (`BIGINT`), `timestamp` (`TIMESTAMP WITH TIME ZONE`) and `tags` (`VARCHAR[]`).
 - Select the virtual column `timestamp_ns` by name to read the commit time reported by Lance at nanosecond precision (`TIMESTAMPTZ_NS`). You can use it in `AT (TIMESTAMP => ...)`. It is `NULL` when DuckDB cannot represent the instant as a finite nanosecond timestamp. Use `AT (VERSION => ...)` to identify a specific version when commit times coincide or run out of order.
 - `lance_tags` returns `tag`, `version`, `branch` (`NULL` for the main branch), `created_at` and `updated_at`.
+- `lance_branches` returns `branch`, `parent_branch` (`NULL` when the parent is the main branch), `parent_version` (`BIGINT`), `created_at` (`TIMESTAMP WITH TIME ZONE`), `manifest_size` (`BIGINT`) and `metadata` (`MAP(VARCHAR, VARCHAR)`). Branches are ordered by name and metadata keys are ordered within each map; the main branch itself is not listed. `lance_tags.branch` uses the same spelling and joins on this column. A branch is identified by its lineage rather than a head version, so read its current data with `AT (VERSION => 'branch:dev')` on an attached table. `parent_version` is the version on the parent branch from which this branch was created, not the branch's latest version.
+- `lance_branches` lists branch refs from the dataset's storage, exactly as `lance_tags` does. A REST-catalog-only branch is not visible through this function.
 - Tags are shared by every branch of a dataset. `lance_versions` lists only the tags on the opened branch.
 
 For a REST attachment, `lance_tags`, the `tags` column of `lance_versions`,

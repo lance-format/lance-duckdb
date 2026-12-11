@@ -73,10 +73,13 @@ LanceInterruptScope::~LanceInterruptScope() {
 vector<string> LanceConsumeStringList(LanceStringList &list) {
   std::unique_ptr<LanceStringList, decltype(&lance_free_string_list)> owner(
       &list, lance_free_string_list);
+  if (list.count > 0 && (!list.items || !list.lengths)) {
+    throw IOException("Malformed Lance string list");
+  }
   vector<string> result;
   result.reserve(list.count);
   for (idx_t i = 0; i < list.count; i++) {
-    result.emplace_back(list.items[i]);
+    result.emplace_back(list.items[i], list.lengths[i]);
   }
   return result;
 }
