@@ -1,0 +1,19 @@
+{
+  "parentBranch": null,
+  "identifier": {
+    "version_mapping": [
+      [
+        2,
+        "47f0da3a2ba341b0aab13f1803cc4127"
+      ]
+    ]
+  },
+  "parentVersion": 2,
+  "createAt": 1796959562,
+  "manifestSize": 375,
+  "metadata": {
+    "stage": "dev",
+    "note": "line1\tline2\nnext",
+    "owner": "etl"
+  }
+}

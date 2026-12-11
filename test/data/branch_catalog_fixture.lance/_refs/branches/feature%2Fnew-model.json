@@ -1,0 +1,21 @@
+{
+  "parentBranch": "dev",
+  "identifier": {
+    "version_mapping": [
+      [
+        2,
+        "47f0da3a2ba341b0aab13f1803cc4127"
+      ],
+      [
+        2,
+        "d14c0112b8144075a5a88d08fe6743d6"
+      ]
+    ]
+  },
+  "parentVersion": 2,
+  "createAt": 1796959562,
+  "manifestSize": 512,
+  "metadata": {
+    "stage": "replaced"
+  }
+}

@@ -1,0 +1,136 @@
+# name: test/sql/branch_catalog.test
+# description: enumerate directory-attached Lance branches and their metadata
+# group: [sql]
+
+require lance
+
+# Fixture: test/data/branch_catalog_fixture.lance, regenerate with
+# test/scripts/gen_branch_catalog_fixture.py (requires pylance + pyarrow).
+# Main has versions 1..2; dev carries three metadata keys and the nested
+# feature/new-model branch is created from dev and carries one.
+
+query T
+SELECT column_name FROM (DESCRIBE SELECT * FROM lance_branches('test/data/branch_catalog_fixture.lance'));
+----
+branch
+parent_branch
+parent_version
+created_at
+manifest_size
+metadata
+
+query T
+SELECT column_type FROM (DESCRIBE SELECT * FROM lance_branches('test/data/branch_catalog_fixture.lance'))
+WHERE column_name = 'metadata';
+----
+MAP(VARCHAR, VARCHAR)
+
+# Branches are emitted in name order; nested names are preserved in full.
+query T
+SELECT branch FROM lance_branches('test/data/branch_catalog_fixture.lance');
+----
+dev
+feature/new-model
+
+# The parent branch is NULL for main and 'dev' for a child of dev.
+query TTIIT
+SELECT branch, parent_branch, parent_version, manifest_size > 0,
+       created_at IS NOT NULL
+FROM lance_branches('test/data/branch_catalog_fixture.lance') ORDER BY branch;
+----
+dev	NULL	2	true	true
+feature/new-model	dev	2	true	true
+
+# `create_at` is Unix seconds; a missing micros conversion would show 1970.
+query I
+SELECT count(*) FROM lance_branches('test/data/branch_catalog_fixture.lance') b,
+     lance_versions('test/data/branch_catalog_fixture.lance') v
+WHERE v.version = 2 AND b.created_at > TIMESTAMPTZ '2020-01-01 00:00:00+00';
+----
+2
+
+# Metadata is a real MAP: lookup, deterministic key order and values holding
+# tabs and newlines survive the C++/Rust boundary.
+query TTT
+SELECT metadata['owner'], metadata['stage'], metadata['missing']
+FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'dev';
+----
+etl	dev	NULL
+
+# Keys are emitted in a deterministic order, not the fixture's insertion order.
+query T
+SELECT map_keys(metadata) FROM lance_branches('test/data/branch_catalog_fixture.lance')
+WHERE branch = 'dev';
+----
+[note, owner, stage]
+
+# A tab and a newline in a metadata value survive the C++/Rust boundary.
+query I
+SELECT metadata['note'] = 'line1' || chr(9) || 'line2' || chr(10) || 'next'
+FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'dev';
+----
+1
+
+query T
+SELECT metadata['stage'] FROM lance_branches('test/data/branch_catalog_fixture.lance')
+WHERE branch = 'feature/new-model';
+----
+replaced
+
+# A branch with no metadata yields an empty map rather than NULL.
+query TT
+SELECT branch, metadata FROM lance_branches('test/data/branch_tag_fixture.lance');
+----
+dev	{}
+
+# An attached table resolves to the same catalog as the raw path.
+statement ok
+ATTACH 'test/data' AS branch_ns (TYPE LANCE);
+
+query TTTT
+SELECT branch, metadata['owner'], metadata['stage'], parent_version
+FROM lance_branches('branch_ns.main.branch_catalog_fixture') ORDER BY branch;
+----
+dev	etl	dev	2
+feature/new-model	NULL	replaced	2
+
+# `lance_tags.branch` joins directly on the new column.
+query TT
+SELECT t.tag, b.parent_branch FROM lance_tags('test/data/branch_tag_fixture.lance') t
+JOIN lance_branches('test/data/branch_tag_fixture.lance') b USING (branch)
+ORDER BY t.tag;
+----
+dev_tag	NULL
+
+# Contrastive control: a dataset without branch refs yields no rows, while the
+# fixture still yields its two branches through the same function.
+query I
+SELECT count(*) FROM lance_branches('test/data/test_data.lance');
+----
+0
+
+query I
+SELECT count(*) FROM lance_branches('test/data/branch_catalog_fixture.lance');
+----
+2
+
+# Listing branches does not change versions, tags or main data.
+query I
+SELECT count(*) FROM lance_versions('test/data/branch_catalog_fixture.lance');
+----
+2
+
+query I
+SELECT count(*) FROM lance_tags('test/data/branch_catalog_fixture.lance');
+----
+0
+
+query I
+SELECT sum(id) FROM 'test/data/branch_catalog_fixture.lance';
+----
+2
+
+statement error
+SELECT * FROM lance_branches('test/data/g32_missing.lance');
+----
+g32_missing

@@ -8,7 +8,10 @@ use object_store::{GetResult, ObjectStoreExt};
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 
-use super::util::{cstr_to_str, dataset_handle, to_c_string, FfiError, FfiResult};
+use super::util::{
+    cstr_to_str, dataset_handle, export_string_list, to_c_string, FfiError, FfiResult,
+    LanceStringList,
+};
 
 fn version_error(message: String) -> FfiError {
     FfiError::new(ErrorCode::DatasetVersions, message)
@@ -331,6 +334,54 @@ fn dataset_list_tags_inner(dataset: *mut c_void) -> FfiResult<String> {
             micros(contents.created_at),
             micros(contents.updated_at)
         ));
+    }
+    Ok(out)
+}
+
+/// List the dataset's branches as a positional string stream.
+///
+/// Each branch emits six fields followed by `metadata_count` key/value pairs:
+/// `name, parent_branch, parent_version, created_micros, manifest_size,
+/// metadata_count, key, value, ...`. An empty `parent_branch` means the main
+/// branch. Fields are separate strings so nested branch names and metadata
+/// containing tabs or newlines never need escaping.
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_list_branches(
+    dataset: *mut c_void,
+    out: *mut LanceStringList,
+) -> i32 {
+    unsafe { export_string_list(dataset_list_branches_inner(dataset), out) }
+}
+
+fn dataset_list_branches_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    let ds = (*handle.dataset).clone();
+    let mut branches = match runtime::block_on(async { ds.branches().list().await }) {
+        Ok(Ok(branches)) => branches.into_iter().collect::<Vec<_>>(),
+        Ok(Err(err)) => return Err(version_error(format!("dataset branches: {err}"))),
+        Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+    };
+    branches.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (name, contents) in branches {
+        // BTreeMap gives a stable order for both the row stream and MAP values.
+        let metadata: BTreeMap<_, _> = contents.metadata.iter().collect();
+        out.push(name);
+        out.push(
+            branch_of(contents.parent_branch.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        out.push(contents.parent_version.to_string());
+        // `create_at` is a Unix timestamp in seconds; the SQL surface uses micros.
+        out.push(contents.create_at.saturating_mul(1_000_000).to_string());
+        out.push(contents.manifest_size.to_string());
+        out.push(metadata.len().to_string());
+        for (key, value) in metadata {
+            out.push(key.to_string());
+            out.push(value.to_string());
+        }
     }
     Ok(out)
 }

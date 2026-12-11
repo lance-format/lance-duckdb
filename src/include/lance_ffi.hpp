@@ -285,6 +285,11 @@ const char *lance_dataset_list_versions(void *dataset, bool include_timestamp,
                                         bool include_timestamp_ns,
                                         uint64_t recent_count);
 const char *lance_dataset_list_tags(void *dataset);
+// Branches are returned as a positional string stream: six fields per branch
+// (name, parent_branch, parent_version, created_micros, manifest_size,
+// metadata_count) followed by that many key/value pairs.
+int32_t lance_dataset_list_branches(void *dataset,
+                                    LanceStringList *out_branches);
 // A null version deletes the tag. Otherwise create it at the supplied version.
 int32_t lance_dataset_mutate_tag(void *dataset, const char *tag,
                                  const int64_t *version);

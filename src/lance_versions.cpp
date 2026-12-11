@@ -104,12 +104,56 @@ Value VersionColumnValue(column_t column, const vector<string> &fields) {
   }
 }
 
+// Each branch occupies six stream fields plus a counted key/value tail. Keeping
+// fields separate avoids escaping metadata values and nested branch names.
+constexpr idx_t BRANCH_FIELDS_PER_ROW = 6;
+
+vector<vector<Value>> LanceBranchRows(void *dataset) {
+  LanceStringList branches = {};
+  if (lance_dataset_list_branches(dataset, &branches) != 0) {
+    throw IOException(string("Failed to read Lance branches") +
+                      LanceFormatErrorSuffix());
+  }
+  auto fields = LanceConsumeStringList(branches);
+  vector<vector<Value>> rows;
+  idx_t pos = 0;
+  while (pos < fields.size()) {
+    if (pos + BRANCH_FIELDS_PER_ROW > fields.size()) {
+      throw IOException("Malformed Lance branches row");
+    }
+    auto metadata_count = std::stoull(fields[pos + 5]);
+    if (metadata_count > (fields.size() - pos - BRANCH_FIELDS_PER_ROW) / 2) {
+      throw IOException("Malformed Lance branches metadata");
+    }
+    vector<Value> keys, values;
+    keys.reserve(metadata_count);
+    values.reserve(metadata_count);
+    for (idx_t i = 0; i < metadata_count; i++) {
+      keys.emplace_back(fields[pos + BRANCH_FIELDS_PER_ROW + 2 * i]);
+      values.emplace_back(fields[pos + BRANCH_FIELDS_PER_ROW + 2 * i + 1]);
+    }
+    rows.push_back({Value(fields[pos]),
+                    fields[pos + 1].empty() ? Value(LogicalType::VARCHAR)
+                                            : Value(fields[pos + 1]),
+                    Value::BIGINT(std::stoll(fields[pos + 2])),
+                    MicrosToTimestampTz(fields[pos + 3]),
+                    Value::BIGINT(std::stoll(fields[pos + 4])),
+                    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR,
+                               std::move(keys), std::move(values))});
+    pos += BRANCH_FIELDS_PER_ROW + 2 * metadata_count;
+  }
+  return rows;
+}
+
+enum class LanceVersionListKind : uint8_t { VERSIONS, TAGS, BRANCHES };
+
 struct LanceVersionsBindData final : public FunctionData {
-  LanceVersionsBindData(LanceDatasetReference dataset_ref_p, bool tags_p)
-      : dataset_ref(std::move(dataset_ref_p)), tags(tags_p) {}
+  LanceVersionsBindData(LanceDatasetReference dataset_ref_p,
+                        LanceVersionListKind kind_p)
+      : dataset_ref(std::move(dataset_ref_p)), kind(kind_p) {}
 
   LanceDatasetReference dataset_ref;
-  bool tags;
+  LanceVersionListKind kind;
   idx_t recent_count = 0;
 
   unique_ptr<FunctionData> Copy() const override {
@@ -118,7 +162,7 @@ struct LanceVersionsBindData final : public FunctionData {
 
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceVersionsBindData>();
-    return dataset_ref == other.dataset_ref && tags == other.tags &&
+    return dataset_ref == other.dataset_ref && kind == other.kind &&
            recent_count == other.recent_count;
   }
 };
@@ -128,41 +172,63 @@ struct LanceVersionsGlobalState final : public GlobalTableFunctionState {
   idx_t offset = 0;
 };
 
-unique_ptr<FunctionData> LanceVersionsBind(ClientContext &context,
-                                           TableFunctionBindInput &input,
-                                           vector<LogicalType> &return_types,
-                                           vector<Identifier> &names, bool tags,
-                                           const char *fn_name) {
+unique_ptr<FunctionData>
+LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
+                  vector<LogicalType> &return_types, vector<Identifier> &names,
+                  LanceVersionListKind kind, const char *fn_name) {
   auto dataset_ref =
       ResolveLanceDataset(context, input.inputs[0],
                           LanceResolvePolicy::FALLBACK_TO_PATH, fn_name)
           .Reference();
-  if (tags) {
+  switch (kind) {
+  case LanceVersionListKind::TAGS:
     return_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
                     LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ,
                     LogicalType::TIMESTAMP_TZ};
     names = {"tag", "version", "branch", "created_at", "updated_at"};
-  } else {
+    break;
+  case LanceVersionListKind::BRANCHES:
+    return_types = {
+        LogicalType::VARCHAR,
+        LogicalType::VARCHAR,
+        LogicalType::BIGINT,
+        LogicalType::TIMESTAMP_TZ,
+        LogicalType::BIGINT,
+        LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)};
+    names = {"branch",     "parent_branch", "parent_version",
+             "created_at", "manifest_size", "metadata"};
+    break;
+  case LanceVersionListKind::VERSIONS:
     return_types = {LogicalType::BIGINT, LogicalType::TIMESTAMP_TZ,
                     LogicalType::LIST(LogicalType::VARCHAR)};
     names = {"version", "timestamp", "tags"};
+    break;
   }
-  return make_uniq<LanceVersionsBindData>(std::move(dataset_ref), tags);
+  return make_uniq<LanceVersionsBindData>(std::move(dataset_ref), kind);
 }
 
 unique_ptr<FunctionData> LanceListVersionsBind(ClientContext &context,
                                                TableFunctionBindInput &input,
                                                vector<LogicalType> &types,
                                                vector<Identifier> &names) {
-  return LanceVersionsBind(context, input, types, names, false,
-                           "lance_versions");
+  return LanceVersionsBind(context, input, types, names,
+                           LanceVersionListKind::VERSIONS, "lance_versions");
 }
 
 unique_ptr<FunctionData> LanceListTagsBind(ClientContext &context,
                                            TableFunctionBindInput &input,
                                            vector<LogicalType> &types,
                                            vector<Identifier> &names) {
-  return LanceVersionsBind(context, input, types, names, true, "lance_tags");
+  return LanceVersionsBind(context, input, types, names,
+                           LanceVersionListKind::TAGS, "lance_tags");
+}
+
+unique_ptr<FunctionData> LanceListBranchesBind(ClientContext &context,
+                                               TableFunctionBindInput &input,
+                                               vector<LogicalType> &types,
+                                               vector<Identifier> &names) {
+  return LanceVersionsBind(context, input, types, names,
+                           LanceVersionListKind::BRANCHES, "lance_branches");
 }
 
 unique_ptr<GlobalTableFunctionState>
@@ -179,7 +245,9 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto state = make_uniq<LanceVersionsGlobalState>();
   try {
     LanceInterruptScope interrupt_scope(context);
-    if (bind_data.tags) {
+    if (bind_data.kind == LanceVersionListKind::BRANCHES) {
+      state->rows = LanceBranchRows(dataset);
+    } else if (bind_data.kind == LanceVersionListKind::TAGS) {
       for (auto &f :
            ParseVersionRows(lance_dataset_list_tags(dataset), 5, "tags")) {
         state->rows.push_back(
@@ -279,6 +347,9 @@ void RegisterLanceVersions(ExtensionLoader &loader) {
   loader.RegisterFunction(TableFunction("lance_tags", {LogicalType::VARCHAR},
                                         LanceVersionsFunc, LanceListTagsBind,
                                         LanceVersionsInitGlobal));
+  loader.RegisterFunction(
+      TableFunction("lance_branches", {LogicalType::VARCHAR}, LanceVersionsFunc,
+                    LanceListBranchesBind, LanceVersionsInitGlobal));
 }
 
 } // namespace duckdb
