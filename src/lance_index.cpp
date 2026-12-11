@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
+#include "duckdb/common/enums/on_create_conflict.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/index/index_type.hpp"
@@ -1000,23 +1001,23 @@ struct LanceIndexDdlBindData final : public FunctionData {
   explicit LanceIndexDdlBindData(string dataset_uri_p, string index_name_p,
                                  vector<string> columns_p, string index_type_p,
                                  string params_json_p, bool replace_p,
-                                 bool train_p)
+                                 bool train_p, bool if_clause_p)
       : dataset_uri(std::move(dataset_uri_p)),
         index_name(std::move(index_name_p)), columns(std::move(columns_p)),
         index_type(std::move(index_type_p)),
         params_json(std::move(params_json_p)), replace(replace_p),
-        train(train_p) {}
+        train(train_p), if_clause(if_clause_p) {}
 
   LanceIndexDdlBindData(string catalog_p, string schema_p, string table_p,
                         string index_name_p, vector<string> columns_p,
                         string index_type_p, string params_json_p,
-                        bool replace_p, bool train_p)
+                        bool replace_p, bool train_p, bool if_clause_p)
       : target_is_table(true), catalog(std::move(catalog_p)),
         schema(std::move(schema_p)), table(std::move(table_p)),
         index_name(std::move(index_name_p)), columns(std::move(columns_p)),
         index_type(std::move(index_type_p)),
         params_json(std::move(params_json_p)), replace(replace_p),
-        train(train_p) {}
+        train(train_p), if_clause(if_clause_p) {}
 
   bool target_is_table = false;
   string dataset_uri;
@@ -1029,16 +1030,18 @@ struct LanceIndexDdlBindData final : public FunctionData {
   string params_json;
   bool replace = false;
   bool train = true;
+  // IF NOT EXISTS on CREATE INDEX, IF EXISTS on DROP INDEX.
+  bool if_clause = false;
 
   unique_ptr<FunctionData> Copy() const override {
     if (target_is_table) {
-      return make_uniq<LanceIndexDdlBindData>(catalog, schema, table,
-                                              index_name, columns, index_type,
-                                              params_json, replace, train);
+      return make_uniq<LanceIndexDdlBindData>(
+          catalog, schema, table, index_name, columns, index_type, params_json,
+          replace, train, if_clause);
     }
     return make_uniq<LanceIndexDdlBindData>(dataset_uri, index_name, columns,
                                             index_type, params_json, replace,
-                                            train);
+                                            train, if_clause);
   }
 
   bool Equals(const FunctionData &other_p) const override {
@@ -1051,12 +1054,12 @@ struct LanceIndexDdlBindData final : public FunctionData {
              table == other.table && index_name == other.index_name &&
              columns == other.columns && index_type == other.index_type &&
              params_json == other.params_json && replace == other.replace &&
-             train == other.train;
+             train == other.train && if_clause == other.if_clause;
     }
     return dataset_uri == other.dataset_uri && index_name == other.index_name &&
            columns == other.columns && index_type == other.index_type &&
            params_json == other.params_json && replace == other.replace &&
-           train == other.train;
+           train == other.train && if_clause == other.if_clause;
   }
 };
 
@@ -1068,8 +1071,8 @@ static unique_ptr<FunctionData>
 LanceCreateIndexBind(ClientContext &, TableFunctionBindInput &input,
                      vector<LogicalType> &return_types,
                      vector<Identifier> &names) {
-  if (input.inputs.size() != 7) {
-    throw BinderException("__lance_create_index requires 7 inputs");
+  if (input.inputs.size() != 8) {
+    throw BinderException("__lance_create_index requires 8 inputs");
   }
   for (idx_t i = 0; i < input.inputs.size(); i++) {
     if (input.inputs[i].IsNull()) {
@@ -1086,6 +1089,8 @@ LanceCreateIndexBind(ClientContext &, TableFunctionBindInput &input,
       input.inputs[5].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
   auto train =
       input.inputs[6].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  auto if_clause =
+      input.inputs[7].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 
   if (dataset_uri.empty()) {
     throw BinderException("__lance_create_index dataset uri cannot be empty");
@@ -1104,15 +1109,15 @@ LanceCreateIndexBind(ClientContext &, TableFunctionBindInput &input,
   return make_uniq<LanceIndexDdlBindData>(
       std::move(dataset_uri), std::move(index_name), std::move(columns),
       NormalizeIndexType(std::move(index_type)), std::move(params_json),
-      replace, train);
+      replace, train, if_clause);
 }
 
 static unique_ptr<FunctionData>
 LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
                           vector<LogicalType> &return_types,
                           vector<Identifier> &names) {
-  if (input.inputs.size() != 9) {
-    throw BinderException("__lance_create_index_table requires 9 inputs");
+  if (input.inputs.size() != 10) {
+    throw BinderException("__lance_create_index_table requires 10 inputs");
   }
   for (idx_t i = 0; i < input.inputs.size(); i++) {
     if (input.inputs[i].IsNull()) {
@@ -1131,6 +1136,8 @@ LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
       input.inputs[7].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
   auto train =
       input.inputs[8].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  auto if_clause =
+      input.inputs[9].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 
   if (catalog.empty() || schema.empty() || table.empty()) {
     throw BinderException(
@@ -1163,15 +1170,15 @@ LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
       std::move(catalog), std::move(schema), std::move(table),
       std::move(index_name), std::move(columns),
       NormalizeIndexType(std::move(index_type)), std::move(params_json),
-      replace, train);
+      replace, train, if_clause);
 }
 
 static unique_ptr<FunctionData>
 LanceDropIndexBind(ClientContext &, TableFunctionBindInput &input,
                    vector<LogicalType> &return_types,
                    vector<Identifier> &names) {
-  if (input.inputs.size() != 2) {
-    throw BinderException("__lance_drop_index requires 2 inputs");
+  if (input.inputs.size() != 3) {
+    throw BinderException("__lance_drop_index requires 3 inputs");
   }
   for (idx_t i = 0; i < input.inputs.size(); i++) {
     if (input.inputs[i].IsNull()) {
@@ -1180,6 +1187,8 @@ LanceDropIndexBind(ClientContext &, TableFunctionBindInput &input,
   }
   auto dataset_uri = input.inputs[0].GetValue<string>();
   auto index_name = input.inputs[1].GetValue<string>();
+  auto if_clause =
+      input.inputs[2].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
   if (dataset_uri.empty()) {
     throw BinderException("__lance_drop_index dataset uri cannot be empty");
   }
@@ -1191,15 +1200,15 @@ LanceDropIndexBind(ClientContext &, TableFunctionBindInput &input,
   names = {"Count"};
   return make_uniq<LanceIndexDdlBindData>(
       std::move(dataset_uri), std::move(index_name), vector<string>{}, "", "{}",
-      false, true);
+      false, true, if_clause);
 }
 
 static unique_ptr<FunctionData>
 LanceDropIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
                         vector<LogicalType> &return_types,
                         vector<Identifier> &names) {
-  if (input.inputs.size() != 4) {
-    throw BinderException("__lance_drop_index_table requires 4 inputs");
+  if (input.inputs.size() != 5) {
+    throw BinderException("__lance_drop_index_table requires 5 inputs");
   }
   for (idx_t i = 0; i < input.inputs.size(); i++) {
     if (input.inputs[i].IsNull()) {
@@ -1211,6 +1220,8 @@ LanceDropIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
   auto schema = input.inputs[1].GetValue<string>();
   auto table = input.inputs[2].GetValue<string>();
   auto index_name = input.inputs[3].GetValue<string>();
+  auto if_clause =
+      input.inputs[4].DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
   if (catalog.empty() || schema.empty() || table.empty()) {
     throw BinderException(
         "__lance_drop_index_table catalog/schema/table cannot be empty");
@@ -1235,7 +1246,8 @@ LanceDropIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
   names = {"Count"};
   return make_uniq<LanceIndexDdlBindData>(
       std::move(catalog), std::move(schema), std::move(table),
-      std::move(index_name), vector<string>{}, "", "{}", false, true);
+      std::move(index_name), vector<string>{}, "", "{}", false, true,
+      if_clause);
 }
 
 static unique_ptr<GlobalTableFunctionState>
@@ -1349,13 +1361,20 @@ static void ExecuteIndexMutation(ClientContext &context,
   auto dataset =
       make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(uri));
   void *pending = nullptr;
+  int32_t status;
   {
     LanceInterruptScope interrupt_scope(context);
-    if (mutate(handle, stage ? &pending : nullptr) != 0) {
+    status = mutate(handle, stage ? &pending : nullptr);
+    if (status < 0) {
       context.BlockingInterruptCheck();
       throw IOException("Failed to %s Lance index%s", operation,
                         LanceFormatErrorSuffix());
     }
+  }
+  // An IF [NOT] EXISTS no-op writes nothing: no dataset version, no pending
+  // transaction, no cache invalidation. The fence ticket is released here.
+  if (status > 0) {
+    return;
   }
   if (stage) {
     RegisterLancePinnedTransaction(context, *table, std::move(dataset), pending,
@@ -1372,14 +1391,15 @@ static void CreateLanceIndex(ClientContext &context,
                              optional_ptr<LanceTableEntry> table,
                              const string &path, const string &name,
                              const string &column, const string &type,
-                             const string &params, bool replace, bool train) {
+                             const string &params, bool replace, bool train,
+                             bool if_clause) {
   const char *field = column.c_str();
   ExecuteIndexMutation(
       context, table, path, "create", [&](void *dataset, void **pending) {
         return lance_dataset_create_index(
             dataset, name.empty() ? nullptr : name.c_str(), &field, 1,
             type.c_str(), params.empty() ? nullptr : params.c_str(), replace,
-            train, pending);
+            train, if_clause, pending);
       });
 }
 
@@ -1395,7 +1415,8 @@ static void LanceCreateIndexFunc(ClientContext &context,
   auto column = table ? ResolveTableIndexColumnPath(*table, bind.columns.at(0))
                       : bind.columns.at(0);
   CreateLanceIndex(context, table, bind.dataset_uri, bind.index_name, column,
-                   bind.index_type, bind.params_json, bind.replace, bind.train);
+                   bind.index_type, bind.params_json, bind.replace, bind.train,
+                   bind.if_clause);
 }
 
 static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
@@ -1409,7 +1430,8 @@ static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
   ExecuteIndexMutation(context, GetIndexTarget(context, bind), bind.dataset_uri,
                        "drop", [&](void *dataset, void **pending) {
                          return lance_dataset_drop_index(
-                             dataset, bind.index_name.c_str(), pending);
+                             dataset, bind.index_name.c_str(), bind.if_clause,
+                             pending);
                        });
 }
 
@@ -1418,7 +1440,7 @@ static TableFunction LanceCreateIndexTableFunction() {
       "__lance_create_index",
       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
        LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
-       LogicalType::BOOLEAN},
+       LogicalType::BOOLEAN, LogicalType::BOOLEAN},
       LanceCreateIndexFunc, LanceCreateIndexBind, LanceIndexDdlInitGlobal);
   return function;
 }
@@ -1428,24 +1450,26 @@ static TableFunction LanceCreateIndexTableTableFunction() {
       "__lance_create_index_table",
       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
        LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
+       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
+       LogicalType::BOOLEAN},
       LanceCreateIndexFunc, LanceCreateIndexTableBind, LanceIndexDdlInitGlobal);
   return function;
 }
 
 static TableFunction LanceDropIndexTableFunction() {
   TableFunction function(
-      "__lance_drop_index", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+      "__lance_drop_index",
+      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
       LanceDropIndexFunc, LanceDropIndexBind, LanceIndexDdlInitGlobal);
   return function;
 }
 
 static TableFunction LanceDropIndexTableTableFunction() {
-  TableFunction function("__lance_drop_index_table",
-                         {LogicalType::VARCHAR, LogicalType::VARCHAR,
-                          LogicalType::VARCHAR, LogicalType::VARCHAR},
-                         LanceDropIndexFunc, LanceDropIndexTableBind,
-                         LanceIndexDdlInitGlobal);
+  TableFunction function(
+      "__lance_drop_index_table",
+      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+       LogicalType::VARCHAR, LogicalType::BOOLEAN},
+      LanceDropIndexFunc, LanceDropIndexTableBind, LanceIndexDdlInitGlobal);
   return function;
 }
 
@@ -1460,20 +1484,20 @@ public:
                            vector<LogicalType> types, LanceTableEntry &table_p,
                            string index_name_p, string column_p,
                            string index_type_p, string params_json_p,
-                           bool replace_p, bool train_p,
+                           bool replace_p, bool train_p, bool if_clause_p,
                            idx_t estimated_cardinality)
       : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION,
                          std::move(types), estimated_cardinality),
         table(table_p), index_name(std::move(index_name_p)),
         column(std::move(column_p)), index_type(std::move(index_type_p)),
         params_json(std::move(params_json_p)), replace(replace_p),
-        train(train_p) {}
+        train(train_p), if_clause(if_clause_p) {}
 
   SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                    OperatorSourceInput &input) const override {
     (void)input;
     CreateLanceIndex(context.client, &table, string(), index_name, column,
-                     index_type, params_json, replace, train);
+                     index_type, params_json, replace, train, if_clause);
     return SourceResultType::FINISHED;
   }
 
@@ -1487,6 +1511,7 @@ private:
   string params_json;
   bool replace;
   bool train;
+  bool if_clause;
 };
 
 static string GetSingleColumnNameOrThrow(const CreateIndexInfo &info,
@@ -1531,11 +1556,14 @@ static PhysicalOperator &LanceBtreeCreatePlan(PlanIndexInput &input) {
   string params_json;
   BuildLanceParamsJsonFromDuckdbWithOptions(op.info->options, replace, train,
                                             params_json);
+  // DuckDB's own IF NOT EXISTS early-out only sees INDEX_ENTRYs in its catalog,
+  // and Lance indexes are not registered there, so the clause must reach Rust.
+  auto if_clause = op.info->on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT;
 
   return planner.Make<PhysicalLanceCreateIndex>(
       op.types, *lance_table, op.info->GetIndexName().GetIdentifierName(),
       std::move(column), std::move(index_type), std::move(params_json), replace,
-      train, op.estimated_cardinality);
+      train, if_clause, op.estimated_cardinality);
 }
 
 // --- Parser extension ---
@@ -1557,6 +1585,8 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
   string params_json;
   bool replace = false;
   bool train = true;
+  // IF NOT EXISTS on CREATE INDEX, IF EXISTS on DROP INDEX.
+  bool if_clause = false;
 
   unique_ptr<ParserExtensionParseData> Copy() const override {
     auto out = make_uniq<LanceIndexParseData>(kind);
@@ -1569,16 +1599,19 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
     out->params_json = params_json;
     out->replace = replace;
     out->train = train;
+    out->if_clause = if_clause;
     return std::move(out);
   }
 
   string ToString() const override {
     switch (kind) {
     case LanceIndexStmtKind::Create:
-      return "CREATE INDEX " + index_name + " ON " + target_sql + " (" +
+      return "CREATE INDEX " + string(if_clause ? "IF NOT EXISTS " : "") +
+             index_name + " ON " + target_sql + " (" +
              StringUtil::Join(columns, ", ") + ") USING " + index_type;
     case LanceIndexStmtKind::Drop:
-      return "DROP INDEX " + index_name + " ON " + target_sql;
+      return "DROP INDEX " + string(if_clause ? "IF EXISTS " : "") +
+             index_name + " ON " + target_sql;
     case LanceIndexStmtKind::Show:
       return "SHOW INDEXES ON " + target_sql;
     default:
@@ -1622,6 +1655,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       return ParserExtensionParseResult();
     }
     rest = TrimCopy(rest.substr(strlen("index")));
+    bool if_clause = ConsumeKeyword(rest, "if not exists");
 
     string index_name;
     idx_t consumed = 0;
@@ -1706,6 +1740,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
     out->params_json = params_json;
     out->replace = replace;
     out->train = train;
+    out->if_clause = if_clause;
     return ParserExtensionParseResult(std::move(out));
   }
 
@@ -1717,6 +1752,8 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       return ParserExtensionParseResult();
     }
     rest = TrimCopy(rest.substr(strlen("index")));
+    bool if_clause = ConsumeKeyword(rest, "if exists");
+
     string index_name;
     idx_t consumed = 0;
     if (!TryParseIdentifier(rest, index_name, consumed)) {
@@ -1759,6 +1796,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
     out->target_sql = target_sql;
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
+    out->if_clause = if_clause;
     return ParserExtensionParseResult(std::move(out));
   }
 
@@ -1863,6 +1901,7 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
           Value(parse_data->params_json),
           Value::BOOLEAN(parse_data->replace),
           Value::BOOLEAN(parse_data->train),
+          Value::BOOLEAN(parse_data->if_clause),
       };
     } else {
       if (!qname) {
@@ -1881,6 +1920,7 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
           Value(parse_data->params_json),
           Value::BOOLEAN(parse_data->replace),
           Value::BOOLEAN(parse_data->train),
+          Value::BOOLEAN(parse_data->if_clause),
       };
     }
     result.return_type = StatementReturnType::NOTHING;
@@ -1893,7 +1933,8 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       }
       result.function = LanceDropIndexTableFunction();
       result.parameters = {Value(parse_data->dataset_uri),
-                           Value(parse_data->index_name)};
+                           Value(parse_data->index_name),
+                           Value::BOOLEAN(parse_data->if_clause)};
     } else {
       if (!qname) {
         throw InternalException("DROP INDEX is missing a target");
@@ -1902,7 +1943,8 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       result.parameters = {Value(qname->Catalog().GetIdentifierName()),
                            Value(qname->Schema().GetIdentifierName()),
                            Value(qname->Name().GetIdentifierName()),
-                           Value(parse_data->index_name)};
+                           Value(parse_data->index_name),
+                           Value::BOOLEAN(parse_data->if_clause)};
     }
     result.return_type = StatementReturnType::NOTHING;
     break;

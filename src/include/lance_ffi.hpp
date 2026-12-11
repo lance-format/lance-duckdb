@@ -564,13 +564,17 @@ void *lance_create_hybrid_stream_ir(void *dataset, LanceHybridQuery query,
                                     LanceStringList *executed_plans);
 
 // Index DDL / metadata
+// `if_clause` is non-zero for CREATE INDEX IF NOT EXISTS / DROP INDEX IF
+// EXISTS. Index mutations return 0 when applied, 1 for a no-op and -1 on error.
+// A no-op leaves *out_transaction untouched and writes no dataset version.
 int32_t lance_dataset_create_index(void *dataset, const char *index_name,
                                    const char **columns, size_t columns_len,
                                    const char *index_type,
                                    const char *params_json, uint8_t replace,
-                                   uint8_t train, void **out_transaction);
+                                   uint8_t train, uint8_t if_clause,
+                                   void **out_transaction);
 int32_t lance_dataset_drop_index(void *dataset, const char *index_name,
-                                 void **out_transaction);
+                                 uint8_t if_clause, void **out_transaction);
 int32_t lance_dataset_prewarm_index(void *dataset, const char *index_name);
 int32_t lance_dataset_optimize_index(void *dataset, const char *index_name,
                                      uint8_t retrain);

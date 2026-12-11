@@ -460,3 +460,139 @@ SELECT count(*)
 FROM lance_fts('{TEST_DIR}/index_ddl_text.lance', 'text', 'document', k = 10);
 ----
 2
+
+# IF [NOT] EXISTS is a no-op, not a new dataset version. The existence check
+# reads the manifest, so it also sees an index this build cannot describe.
+statement ok
+COPY (SELECT * FROM 'test/data/bigann_tiny/base.lance')
+TO '{TEST_DIR}/index_ddl_if_exists.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+CREATE INDEX if_label_idx ON '{TEST_DIR}/index_ddl_if_exists.lance' (label)
+USING BTREE;
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+2
+
+statement ok
+CREATE INDEX IF NOT EXISTS if_label_idx ON '{TEST_DIR}/index_ddl_if_exists.lance' (label)
+USING BTREE;
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+2
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_if_exists.lance';
+----
+if_label_idx	<REGEX>:.*	label	2048	<REGEX>:.*
+
+# IF NOT EXISTS wins over replace=true: an existing index is never replaced.
+statement ok
+CREATE INDEX IF NOT EXISTS if_label_idx ON '{TEST_DIR}/index_ddl_if_exists.lance' (label)
+USING BTREE WITH (replace=true);
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+2
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_if_exists.lance';
+----
+if_label_idx	<REGEX>:.*	label	2048	<REGEX>:.*
+
+statement error
+CREATE INDEX if_label_idx ON '{TEST_DIR}/index_ddl_if_exists.lance' (label)
+USING BTREE;
+----
+<REGEX>:.*already exists.*
+
+statement ok
+CREATE INDEX IF NOT EXISTS if_vec_idx ON '{TEST_DIR}/index_ddl_if_exists.lance' (vec)
+USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+3
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_if_exists.lance';
+----
+if_label_idx	<REGEX>:.*	label	2048	<REGEX>:.*
+if_vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
+
+statement ok
+DROP INDEX IF EXISTS missing_idx ON '{TEST_DIR}/index_ddl_if_exists.lance';
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+3
+
+statement error
+DROP INDEX missing_idx ON '{TEST_DIR}/index_ddl_if_exists.lance';
+----
+<REGEX>:.*[Nn]ot [Ff]ound.*
+
+statement ok
+DROP INDEX IF EXISTS if_label_idx ON '{TEST_DIR}/index_ddl_if_exists.lance';
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/index_ddl_if_exists.lance');
+----
+4
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_if_exists.lance';
+----
+if_vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
+
+# Attached-namespace targets use the same clauses through the extension parser.
+statement ok
+ATTACH '{TEST_DIR}' AS ifns (TYPE LANCE);
+
+statement ok
+CREATE INDEX ns_if_idx ON ifns.main.index_ddl_if_exists (label) USING BTREE;
+
+query I
+SELECT max(version) FROM lance_versions('ifns.main.index_ddl_if_exists');
+----
+5
+
+statement ok
+CREATE INDEX IF NOT EXISTS ns_if_idx ON ifns.main.index_ddl_if_exists (label)
+USING BTREE;
+
+query I
+SELECT max(version) FROM lance_versions('ifns.main.index_ddl_if_exists');
+----
+5
+
+statement ok
+DROP INDEX IF EXISTS missing_idx ON ifns.main.index_ddl_if_exists;
+
+query I
+SELECT max(version) FROM lance_versions('ifns.main.index_ddl_if_exists');
+----
+5
+
+statement ok
+DROP INDEX IF EXISTS ns_if_idx ON ifns.main.index_ddl_if_exists;
+
+query I
+SELECT max(version) FROM lance_versions('ifns.main.index_ddl_if_exists');
+----
+6
+
+query TTTIT
+SHOW INDEXES ON ifns.main.index_ddl_if_exists;
+----
+if_vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
+
+statement ok
+DETACH ifns;
