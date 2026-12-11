@@ -448,6 +448,59 @@ fn estimate_rows_indexed(
     }
 }
 
+/// Outcome of an index DDL mutation at the FFI boundary. `NoOp` is produced
+/// only when an IF [NOT] EXISTS clause matches the name; storage and metadata
+/// failures are still reported as errors, never as a no-op.
+enum IndexMutation {
+    Applied(Option<Transaction>),
+    NoOp,
+}
+
+/// Apply an IF [NOT] EXISTS clause to a typed precondition. `condition` is
+/// true when the name already exists (CREATE) or is missing (DROP). Without
+/// the clause that condition becomes a distinct typed error; with it, a no-op.
+/// All other failures stay errors at the call site.
+fn apply_if_clause(
+    if_clause: u8,
+    condition: bool,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> FfiResult<Option<IndexMutation>> {
+    if !condition {
+        return Ok(None);
+    }
+    if if_clause != 0 {
+        return Ok(Some(IndexMutation::NoOp));
+    }
+    Err(FfiError::new(code, message))
+}
+
+/// Index mutations return 0 when applied, 1 for a no-op and -1 on error.
+fn export_index_mutation(
+    result: FfiResult<IndexMutation>,
+    out_transaction: *mut *mut c_void,
+) -> i32 {
+    match result {
+        Ok(IndexMutation::Applied(transaction)) => {
+            if let Some(transaction) = transaction {
+                unsafe {
+                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
+                }
+            }
+            clear_last_error();
+            0
+        }
+        Ok(IndexMutation::NoOp) => {
+            clear_last_error();
+            1
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_create_index(
     dataset: *mut c_void,
@@ -458,33 +511,24 @@ pub unsafe extern "C" fn lance_dataset_create_index(
     params_json: *const c_char,
     replace: u8,
     train: u8,
+    if_clause: u8,
     out_transaction: *mut *mut c_void,
 ) -> i32 {
-    match dataset_create_index_inner(
-        dataset,
-        index_name,
-        columns,
-        columns_len,
-        index_type,
-        params_json,
-        replace,
-        train,
-        !out_transaction.is_null(),
-    ) {
-        Ok(transaction) => {
-            if let Some(transaction) = transaction {
-                unsafe {
-                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
-                }
-            }
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    export_index_mutation(
+        dataset_create_index_inner(
+            dataset,
+            index_name,
+            columns,
+            columns_len,
+            index_type,
+            params_json,
+            replace,
+            train,
+            if_clause,
+            !out_transaction.is_null(),
+        ),
+        out_transaction,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,8 +541,9 @@ fn dataset_create_index_inner(
     params_json: *const c_char,
     replace: u8,
     train: u8,
+    if_clause: u8,
     stage: bool,
-) -> FfiResult<Option<Transaction>> {
+) -> FfiResult<IndexMutation> {
     let handle = unsafe { dataset_handle(dataset)? };
 
     if columns_len == 0 {
@@ -556,24 +601,57 @@ fn dataset_create_index_inner(
 
     let (lance_index_type, params) = build_index_params(&index_type_norm, params_json.as_deref())?;
 
+    let if_not_exists = if_clause != 0;
+    if if_not_exists && index_name.is_none() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "IF NOT EXISTS requires an index name",
+        ));
+    }
+
     let mut ds: Dataset = handle.dataset.as_ref().clone();
     let replace = replace != 0;
     let train = train != 0;
+    // IF NOT EXISTS must never replace an existing index, including one a
+    // concurrent writer creates between the check below and the builder.
+    let effective_replace = replace && !if_not_exists;
 
-    run_with_large_stack(move || {
+    // Check the name on the same dataset handle as the builder, before any
+    // replacement happens. This is the only IF NOT EXISTS predicate, so a
+    // failure to read the manifest stays an error.
+    if let Some(name) = index_name.as_deref() {
+        let existing = runtime::block_on(named_index_segments(&ds, name))
+            .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
+            .map_err(|err| {
+                FfiError::new(
+                    ErrorCode::DatasetCreateIndex,
+                    format!("dataset create_index: {err}"),
+                )
+            })?;
+        if let Some(outcome) = apply_if_clause(
+            if_clause,
+            !existing.is_empty() && !effective_replace,
+            ErrorCode::IndexAlreadyExists,
+            format!("Lance index already exists: name={name}"),
+        )? {
+            return Ok(outcome);
+        }
+    }
+
+    let transaction = run_with_large_stack(move || {
         match runtime::block_on(async {
             let cols: [&str; 1] = [canonical_columns[0].as_str()];
             let mut builder = ds.create_index_builder(&cols, lance_index_type, params.as_ref());
             if let Some(name) = index_name {
                 builder = builder.name(name);
             }
-            let mut builder = builder.replace(replace).train(train);
+            let mut builder = builder.replace(effective_replace).train(train);
             if !stage {
                 builder.await?;
                 return Ok(None);
             }
             let index = builder.execute_uncommitted().await?;
-            let removed_indices = if replace {
+            let removed_indices = if effective_replace {
                 named_index_segments(&ds, &index.name).await?
             } else {
                 Vec::new()
@@ -594,30 +672,21 @@ fn dataset_create_index_inner(
             )),
             Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
         }
-    })?
+    })??;
+    Ok(IndexMutation::Applied(transaction))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_drop_index(
     dataset: *mut c_void,
     index_name: *const c_char,
+    if_clause: u8,
     out_transaction: *mut *mut c_void,
 ) -> i32 {
-    match dataset_drop_index_inner(dataset, index_name, !out_transaction.is_null()) {
-        Ok(transaction) => {
-            if let Some(transaction) = transaction {
-                unsafe {
-                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
-                }
-            }
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    export_index_mutation(
+        dataset_drop_index_inner(dataset, index_name, if_clause, !out_transaction.is_null()),
+        out_transaction,
+    )
 }
 
 async fn named_index_segments(ds: &Dataset, name: &str) -> lance_core::Result<Vec<IndexMetadata>> {
@@ -632,8 +701,9 @@ async fn named_index_segments(ds: &Dataset, name: &str) -> lance_core::Result<Ve
 fn dataset_drop_index_inner(
     dataset: *mut c_void,
     index_name: *const c_char,
+    if_clause: u8,
     stage: bool,
-) -> FfiResult<Option<Transaction>> {
+) -> FfiResult<IndexMutation> {
     let handle = unsafe { dataset_handle(dataset)? };
     let index_name = unsafe { cstr_to_str(index_name, "index_name")? };
     if index_name.is_empty() {
@@ -644,31 +714,53 @@ fn dataset_drop_index_inner(
     }
 
     let mut ds: Dataset = handle.dataset.as_ref().clone();
-    match runtime::block_on(async {
-        if !stage {
-            ds.drop_index(index_name).await?;
-            return Ok(None);
+    let if_exists = if_clause != 0;
+    // A staged drop already needs the manifest segments. With IF EXISTS the
+    // same read is the only predicate that may turn a missing name into a
+    // no-op; a read failure stays an error.
+    if if_exists || stage {
+        let removed_indices = runtime::block_on(named_index_segments(&ds, index_name))
+            .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
+            .map_err(|err| {
+                FfiError::new(
+                    ErrorCode::DatasetDropIndex,
+                    format!("dataset drop_index: {err}"),
+                )
+            })?;
+        if let Some(outcome) = apply_if_clause(
+            if_clause,
+            removed_indices.is_empty(),
+            ErrorCode::IndexNotFound,
+            format!("Lance index not found: name={index_name}"),
+        )? {
+            return Ok(outcome);
         }
-        let removed_indices = named_index_segments(&ds, index_name).await?;
-        if removed_indices.is_empty() {
-            return Err(lance_core::Error::index_not_found(format!(
-                "name={index_name}"
-            )));
+        if stage {
+            return Ok(IndexMutation::Applied(Some(Transaction::new(
+                ds.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![],
+                    removed_indices,
+                },
+                None,
+            ))));
         }
-        Ok(Some(Transaction::new(
-            ds.version_id(),
-            Operation::CreateIndex {
-                new_indices: vec![],
-                removed_indices,
-            },
-            None,
-        )))
-    }) {
-        Ok(Ok(transaction)) => Ok(transaction),
-        Ok(Err(err)) => Err(FfiError::new(
-            ErrorCode::DatasetDropIndex,
-            format!("dataset drop_index: {err}"),
-        )),
+    }
+
+    match runtime::block_on(ds.drop_index(index_name)) {
+        Ok(Ok(())) => Ok(IndexMutation::Applied(None)),
+        Ok(Err(err)) => {
+            let not_found = matches!(err, lance_core::Error::IndexNotFound { .. });
+            if if_exists && not_found {
+                return Ok(IndexMutation::NoOp);
+            }
+            let code = if not_found {
+                ErrorCode::IndexNotFound
+            } else {
+                ErrorCode::DatasetDropIndex
+            };
+            Err(FfiError::new(code, format!("dataset drop_index: {err}")))
+        }
         Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     }
 }
@@ -1229,6 +1321,36 @@ mod tests {
     use super::*;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 
+    #[test]
+    fn if_clause_turns_only_typed_preconditions_into_no_ops() {
+        assert!(apply_if_clause(1, false, ErrorCode::IndexAlreadyExists, "")
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            apply_if_clause(1, true, ErrorCode::IndexAlreadyExists, "").unwrap(),
+            Some(IndexMutation::NoOp)
+        ));
+        match apply_if_clause(0, true, ErrorCode::IndexAlreadyExists, "duplicate") {
+            Err(err) => {
+                assert!(matches!(err.code, ErrorCode::IndexAlreadyExists));
+                assert_eq!(err.message, "duplicate");
+            }
+            _ => panic!("a duplicate name must stay a typed error"),
+        }
+
+        assert!(apply_if_clause(1, false, ErrorCode::IndexNotFound, "")
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            apply_if_clause(1, true, ErrorCode::IndexNotFound, "").unwrap(),
+            Some(IndexMutation::NoOp)
+        ));
+        match apply_if_clause(0, true, ErrorCode::IndexNotFound, "missing") {
+            Err(err) => assert!(matches!(err.code, ErrorCode::IndexNotFound)),
+            _ => panic!("a missing name must stay a typed error"),
+        }
+    }
+
     #[tokio::test]
     async fn pending_drop_hides_an_undescribable_index_and_keeps_legacy_groups() {
         use arrow::array::{Int32Array, RecordBatchIterator};
@@ -1276,6 +1398,14 @@ mod tests {
         );
         let ds = CommitBuilder::new(Arc::new(ds)).execute(txn).await.unwrap();
         assert!(ds.describe_indices(None).await.is_err());
+        // The IF [NOT] EXISTS predicate reads the manifest, so it also sees an
+        // index that cannot be described by this build.
+        let named = named_index_segments(&ds, "keep").await.unwrap();
+        assert!(matches!(named.as_slice(), [index] if index.uuid == keep.uuid));
+        assert!(named_index_segments(&ds, "missing")
+            .await
+            .unwrap()
+            .is_empty());
         let visible = surviving_indices(&ds, &[drop]).await.unwrap();
         assert!(
             matches!(visible.as_slice(), [ListedIndex::Legacy(group)] if group.len() == 1 && group[0].uuid == keep.uuid)

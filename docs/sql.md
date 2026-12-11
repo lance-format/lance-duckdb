@@ -996,6 +996,16 @@ CREATE INDEX text_idx ON 'path/to/dataset.lance' (text)
 USING INVERTED;
 ```
 
+`CREATE INDEX IF NOT EXISTS` skips creation when the dataset already owns an
+index with that name. It writes no dataset version and does not replace the
+existing index, even with `WITH (replace=true)`. Without the clause, a duplicate
+name is an error.
+
+```sql
+CREATE INDEX IF NOT EXISTS vec_idx ON 'path/to/dataset.lance' (vec)
+USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+```
+
 Notes:
 - `CREATE INDEX` currently supports a single column.
 - Option names in `WITH (...)` are case-insensitive, and each option may be given once.
@@ -1047,6 +1057,16 @@ Prewarming preserves the dataset version.
 ```sql
 DROP INDEX vec_idx ON 'path/to/dataset.lance';
 ```
+
+`DROP INDEX IF EXISTS` skips a missing name without writing a dataset version;
+other failures are still errors. Without the clause, a missing name is an error.
+
+```sql
+DROP INDEX IF EXISTS vec_idx ON 'path/to/dataset.lance';
+```
+
+Both clauses accept a dataset path or an attached Lance table name and work the
+same inside an explicit transaction: a no-op stages no pending write.
 
 ### `ALTER INDEX ... OPTIMIZE`
 

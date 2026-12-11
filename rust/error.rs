@@ -84,6 +84,7 @@ pub enum ErrorCode {
     DatasetVersions = 66,
     IndexNotFound = 67,
     DatasetPrewarmIndex = 68,
+    IndexAlreadyExists = 69,
 }
 
 pub(crate) fn datafusion_error_code(

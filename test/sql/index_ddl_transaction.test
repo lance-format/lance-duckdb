@@ -235,3 +235,45 @@ query I observer
 SELECT max(version) FROM lance_versions('idx.main.t');
 ----
 6
+
+# A staged IF [NOT] EXISTS no-op registers no pending write: COMMIT publishes
+# no version and a following statement can still write in the transaction.
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX IF NOT EXISTS other_idx ON idx.main.t (id) USING BTREE;
+
+statement ok writer
+CREATE INDEX IF NOT EXISTS other_idx ON idx.main.t (id) USING BTREE WITH (replace=true);
+
+statement ok writer
+DROP INDEX IF EXISTS missing_idx ON idx.main.t;
+
+query TTTIT writer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+rebased	BTree	id	1	<REGEX>:.*
+
+statement ok writer
+INSERT INTO idx.other VALUES (10);
+
+statement ok writer
+COMMIT;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.t');
+----
+6
+
+query TTTIT observer
+SHOW INDEXES ON idx.main.t;
+----
+other_idx	BTree	value	1	<REGEX>:.*
+rebased	BTree	id	1	<REGEX>:.*
+
+query I observer
+SELECT count(*) FROM idx.other;
+----
+2
