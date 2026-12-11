@@ -580,8 +580,9 @@ Time travel is read-only: DuckDB does not accept `AT` on the target of
 followed by the exact tag name to read its snapshot on the branch it names.
 For example, `'tag:2'` selects the tag named `2` and `'2'` selects version 2.
 A statement resolves each tag once per table. A subsequent execution observes
-tag updates or deletion. On REST namespaces, historical reads open the dataset
-directly.
+tag updates or deletion. On managed REST tables, the namespace resolves the
+tag's branch and version. DuckDB opens the manifest registered for that
+snapshot, so reading the data requires access to its storage.
 
 Use `branch:<name>` to read the latest snapshot of a named branch. References to
 the same branch head on the same table share one snapshot within a statement.
@@ -1319,13 +1320,20 @@ FROM lance_branches('path/to/dataset.lance');
 - Select the virtual column `timestamp_ns` by name to read the commit time reported by Lance at nanosecond precision (`TIMESTAMPTZ_NS`). You can use it in `AT (TIMESTAMP => ...)`. It is `NULL` when DuckDB cannot represent the instant as a finite nanosecond timestamp. Use `AT (VERSION => ...)` to identify a specific version when commit times coincide or run out of order.
 - `lance_tags` returns `tag`, `version`, `branch` (`NULL` for the main branch), `created_at` and `updated_at`.
 - `lance_branches` returns `branch`, `parent_branch` (`NULL` when the parent is the main branch), `parent_version` (`BIGINT`), `created_at` (`TIMESTAMP WITH TIME ZONE`), `manifest_size` (`BIGINT`) and `metadata` (`MAP(VARCHAR, VARCHAR)`). Branches are ordered by name and metadata keys are ordered within each map; the main branch itself is not listed. `lance_tags.branch` uses the same spelling and joins on this column. A branch is identified by its lineage rather than a head version, so read its current data with `AT (VERSION => 'branch:dev')` on an attached table. `parent_version` is the version on the parent branch from which this branch was created, not the branch's latest version.
-- `lance_branches` lists branch refs from the dataset's storage, exactly as `lance_tags` does. A REST-catalog-only branch is not visible through this function.
+- `lance_branches` lists branch refs from the dataset's storage. A REST-catalog-only branch is not visible through this function.
 - Tags are shared by every branch of a dataset. `lance_versions` lists only the tags on the opened branch.
 
-For a REST attachment, `lance_tags`, the `tags` column of `lance_versions`,
-and `AT (VERSION => 'tag:release')` read tags from the underlying Lance dataset and
-require access to its storage. A tag stored only in the REST catalog is
-unavailable through these SQL interfaces.
+On managed REST tables, `lance_tags`, the `tags` column of `lance_versions`,
+and `AT (VERSION => 'tag:release')` use the namespace's tag names and
+targets. A catalog tag takes precedence over a physical tag with the same
+name. Its creation and update times are `NULL` because the service does
+not supply them. A historical tag read uses the tag lookup and listing
+endpoints to verify the target and the exact spelling. Physical tags are also
+visible when their refs can be read,
+the namespace confirms the name is absent, and the target branch and
+version are registered. Namespace permission errors propagate to the query.
+Dataset paths, directory attachments and unmanaged REST tables read physical
+tags directly.
 
 On a writable directory attachment, use `ALTER TABLE` to tag a committed
 version or drop a tag. Both statements require autocommit.

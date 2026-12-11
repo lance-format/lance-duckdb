@@ -11,6 +11,7 @@ mod knn;
 mod memory_pool;
 mod merge;
 mod namespace;
+mod namespace_tags;
 pub(crate) mod projection;
 mod query_table;
 mod query_vector;

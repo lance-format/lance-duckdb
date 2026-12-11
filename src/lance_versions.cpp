@@ -19,41 +19,6 @@ namespace duckdb {
 
 namespace {
 
-// Split on tabs and keep empty fields: the tags column is empty for untagged
-// versions.
-vector<vector<string>> ParseVersionRows(const char *ptr, idx_t expected_cols,
-                                        const char *what) {
-  if (!ptr) {
-    throw IOException(string("Failed to read Lance ") + what +
-                      LanceFormatErrorSuffix());
-  }
-  string joined = ptr;
-  lance_free_string(ptr);
-
-  vector<vector<string>> rows;
-  for (auto &line : StringUtil::Split(joined, '\n')) {
-    if (line.empty()) {
-      continue;
-    }
-    vector<string> fields;
-    idx_t start = 0;
-    while (true) {
-      auto tab = line.find('\t', start);
-      if (tab == string::npos) {
-        fields.push_back(line.substr(start));
-        break;
-      }
-      fields.push_back(line.substr(start, tab - start));
-      start = tab + 1;
-    }
-    if (fields.size() != expected_cols) {
-      throw IOException(string("Malformed Lance ") + what + " row");
-    }
-    rows.push_back(std::move(fields));
-  }
-  return rows;
-}
-
 Value MicrosToTimestampTz(const string &micros) {
   if (micros.empty()) {
     return Value(LogicalType::TIMESTAMP_TZ);
@@ -74,14 +39,15 @@ virtual_column_map_t LanceVersionsVirtualColumns(ClientContext &,
            TableColumn("timestamp_ns", LogicalType::TIMESTAMP_TZ_NS)}};
 }
 
-Value VersionColumnValue(column_t column, const vector<string> &fields) {
+Value VersionColumnValue(column_t column, const vector<string> &fields,
+                         idx_t pos, idx_t tag_count) {
   switch (column) {
   case VERSION_ID:
-    return Value::BIGINT(std::stoll(fields[VERSION_ID]));
+    return Value::BIGINT(std::stoll(fields[pos]));
   case VERSION_TIMESTAMP:
-    return MicrosToTimestampTz(fields[VERSION_TIMESTAMP]);
+    return MicrosToTimestampTz(fields[pos + 1]);
   case VERSION_TIMESTAMP_NS: {
-    const auto &nanos = fields[3];
+    const auto &nanos = fields[pos + 2];
     if (!nanos.empty()) {
       timestamp_tz_ns_t ts(std::stoll(nanos));
       if (ts.IsFinite()) {
@@ -92,16 +58,32 @@ Value VersionColumnValue(column_t column, const vector<string> &fields) {
   }
   case VERSION_TAGS: {
     vector<Value> tags;
-    if (!fields[VERSION_TAGS].empty()) {
-      for (auto &tag : StringUtil::Split(fields[VERSION_TAGS], ',')) {
-        tags.emplace_back(tag);
-      }
+    tags.reserve(tag_count);
+    for (idx_t i = 0; i < tag_count; i++) {
+      tags.emplace_back(fields[pos + 4 + i]);
     }
     return Value::LIST(LogicalType::VARCHAR, std::move(tags));
   }
   default:
     throw InternalException("Unexpected lance_versions column ID");
   }
+}
+
+vector<vector<Value>> LanceTagRows(LanceStringList &tags) {
+  auto fields = LanceConsumeStringList(tags);
+  if (fields.size() % 5 != 0) {
+    throw IOException("Malformed Lance tags row");
+  }
+  vector<vector<Value>> rows;
+  for (idx_t pos = 0; pos < fields.size(); pos += 5) {
+    rows.push_back({Value(fields[pos]),
+                    Value::BIGINT(std::stoll(fields[pos + 1])),
+                    fields[pos + 2].empty() ? Value(LogicalType::VARCHAR)
+                                            : Value(fields[pos + 2]),
+                    MicrosToTimestampTz(fields[pos + 3]),
+                    MicrosToTimestampTz(fields[pos + 4])});
+  }
+  return rows;
 }
 
 // Each branch occupies six stream fields plus a counted key/value tail. Keeping
@@ -176,10 +158,13 @@ unique_ptr<FunctionData>
 LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
                   vector<LogicalType> &return_types, vector<Identifier> &names,
                   LanceVersionListKind kind, const char *fn_name) {
-  auto dataset_ref =
-      ResolveLanceDataset(context, input.inputs[0],
-                          LanceResolvePolicy::FALLBACK_TO_PATH, fn_name)
-          .Reference();
+  auto target =
+      kind == LanceVersionListKind::TAGS
+          ? ResolveLanceTagTarget(context, input.inputs[0],
+                                  LanceResolvePolicy::FALLBACK_TO_PATH)
+          : ResolveLanceDataset(context, input.inputs[0],
+                                LanceResolvePolicy::FALLBACK_TO_PATH, fn_name);
+  auto dataset_ref = target.Reference();
   switch (kind) {
   case LanceVersionListKind::TAGS:
     return_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
@@ -234,51 +219,67 @@ unique_ptr<FunctionData> LanceListBranchesBind(ClientContext &context,
 unique_ptr<GlobalTableFunctionState>
 LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceVersionsBindData>();
+  LanceInterruptScope interrupt_scope(context);
+  auto &ref = bind_data.dataset_ref;
+  auto target = bind_data.kind == LanceVersionListKind::TAGS && ref.is_table
+                    ? ResolveLanceTagTarget(context, Value(ref.identifier),
+                                            LanceResolvePolicy::STRICT)
+                    : ref.Resolve(context);
+  auto state = make_uniq<LanceVersionsGlobalState>();
+  LanceStringList tags = {};
+  if (bind_data.kind == LanceVersionListKind::TAGS && target.table &&
+      target.table->IsNamespaceBacked() &&
+      target.table->NamespaceConfig().IsRest() &&
+      TryLanceListManagedTableTags(context, target.table->NamespaceConfig(),
+                                   tags)) {
+    state->rows = LanceTagRows(tags);
+    return std::move(state);
+  }
   string display_uri;
-  auto target = bind_data.dataset_ref.Resolve(context);
-  void *dataset = target.Open(context, display_uri);
+  std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
+      target.Open(context, display_uri), lance_close_dataset);
   if (!dataset) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
   }
-
-  auto state = make_uniq<LanceVersionsGlobalState>();
-  try {
-    LanceInterruptScope interrupt_scope(context);
-    if (bind_data.kind == LanceVersionListKind::BRANCHES) {
-      state->rows = LanceBranchRows(dataset);
-    } else if (bind_data.kind == LanceVersionListKind::TAGS) {
-      for (auto &f :
-           ParseVersionRows(lance_dataset_list_tags(dataset), 5, "tags")) {
-        state->rows.push_back(
-            {Value(f[0]), Value::BIGINT(std::stoll(f[1])),
-             f[2].empty() ? Value(LogicalType::VARCHAR) : Value(f[2]),
-             MicrosToTimestampTz(f[3]), MicrosToTimestampTz(f[4])});
-      }
-    } else {
-      const auto &columns = input.column_ids;
-      auto requested = [&](VersionColumn column) {
-        return std::find(columns.begin(), columns.end(), column) !=
-               columns.end();
-      };
-      auto rows = ParseVersionRows(
-          lance_dataset_list_versions(
-              dataset, requested(VERSION_TIMESTAMP), requested(VERSION_TAGS),
-              requested(VERSION_TIMESTAMP_NS), bind_data.recent_count),
-          4, "versions");
-      for (auto &fields : rows) {
-        vector<Value> projected;
-        for (auto column : columns) {
-          projected.push_back(VersionColumnValue(column, fields));
-        }
-        state->rows.push_back(std::move(projected));
-      }
+  if (bind_data.kind == LanceVersionListKind::BRANCHES) {
+    state->rows = LanceBranchRows(dataset.get());
+  } else if (bind_data.kind == LanceVersionListKind::TAGS) {
+    if (lance_dataset_list_tags(dataset.get(), &tags) != 0) {
+      throw IOException("Failed to read Lance tags" + LanceFormatErrorSuffix());
     }
-  } catch (...) {
-    lance_close_dataset(dataset);
-    throw;
+    state->rows = LanceTagRows(tags);
+  } else {
+    const auto &columns = input.column_ids;
+    auto requested = [&](VersionColumn column) {
+      return std::find(columns.begin(), columns.end(), column) != columns.end();
+    };
+    LanceStringList versions = {};
+    if (lance_dataset_list_versions(dataset.get(), requested(VERSION_TIMESTAMP),
+                                    requested(VERSION_TAGS),
+                                    requested(VERSION_TIMESTAMP_NS),
+                                    bind_data.recent_count, &versions) != 0) {
+      throw IOException("Failed to read Lance versions" +
+                        LanceFormatErrorSuffix());
+    }
+    auto fields = LanceConsumeStringList(versions);
+    idx_t pos = 0;
+    while (pos < fields.size()) {
+      if (fields.size() - pos < 4) {
+        throw IOException("Malformed Lance versions row");
+      }
+      auto tag_count = std::stoull(fields[pos + 3]);
+      if (tag_count > fields.size() - pos - 4) {
+        throw IOException("Malformed Lance version tag count");
+      }
+      vector<Value> projected;
+      for (auto column : columns) {
+        projected.push_back(VersionColumnValue(column, fields, pos, tag_count));
+      }
+      state->rows.push_back(std::move(projected));
+      pos += 4 + tag_count;
+    }
   }
-  lance_close_dataset(dataset);
   return std::move(state);
 }
 

@@ -103,12 +103,11 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
                                     vector<string> &out_tables,
                                     string &out_error);
 
-void *
-LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
-                            const string &table_id, const string &bearer_token,
-                            const string &api_key, const string &delimiter,
-                            const string &headers_tsv, string &out_table_uri,
-                            optional_idx version = {});
+void *LanceOpenDatasetInNamespace(
+    ClientContext &context, const string &endpoint, const string &table_id,
+    const string &bearer_token, const string &api_key, const string &delimiter,
+    const string &headers_tsv, string &out_table_uri, optional_idx version = {},
+    const char *tag = nullptr);
 
 bool TryLanceNamespaceDescribeTable(
     ClientContext &context, const string &endpoint, const string &table_id,
@@ -124,6 +123,9 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &headers_tsv, string &out_error);
 
 struct LanceNamespaceTableConfig;
+bool TryLanceListManagedTableTags(ClientContext &context,
+                                  const LanceNamespaceTableConfig &config,
+                                  LanceStringList &tags);
 class LanceTableEntry;
 
 void FillLanceNamespaceQueryConfig(

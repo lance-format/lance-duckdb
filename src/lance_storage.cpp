@@ -45,6 +45,7 @@
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
 #include "lance_merge.hpp"
+#include "lance_resolver.hpp"
 #include "lance_session_state.hpp"
 #include "lance_storage.hpp"
 #include "lance_table_entry.hpp"
@@ -544,7 +545,8 @@ public:
         bearer_token.empty() ? nullptr : bearer_token.c_str(),
         api_key.empty() ? nullptr : api_key.c_str(),
         delimiter.empty() ? nullptr : delimiter.c_str(),
-        headers_tsv.empty() ? nullptr : headers_tsv.c_str(), &schema_ptr);
+        headers_tsv.empty() ? nullptr : headers_tsv.c_str(),
+        read_schema ? &schema_ptr : nullptr);
     std::unique_ptr<const char, decltype(&lance_free_string)> schema_owner(
         schema_ptr, lance_free_string);
     if (rc != 0) {
@@ -555,6 +557,9 @@ public:
       }
       throw IOException(
           "Failed to describe Lance namespace table: " + table_id + error);
+    }
+    if (!read_schema) {
+      return MakeNamespaceEntry(entry_name, table_id, LanceTableSchema());
     }
     if (schema_ptr) {
       return MakeNamespaceEntry(entry_name, table_id,
@@ -582,7 +587,8 @@ public:
 
   unique_ptr<CatalogEntry> CreateVersionEntry(ClientContext &context,
                                               const Identifier &name,
-                                              idx_t version,
+                                              optional_idx version,
+                                              const string *reference,
                                               string &managed_uri) {
     const auto &entry_name = name.GetIdentifierName();
     auto table_id = AppendRestNamespaceId(namespace_id, entry_name, delimiter);
@@ -597,14 +603,21 @@ public:
       throw IOException("Could not identify the Lance REST table" +
                         LanceFormatErrorSuffix());
     }
-    auto key = LanceRestVersionKey(context, identity.get(), version);
+    const string selector =
+        reference ? *reference : to_string(version.GetIndex());
+    if (selector.find('\0') != string::npos) {
+      throw BinderException(
+          "Lance snapshot references cannot contain a NUL byte");
+    }
+    auto key = LanceRestVersionKey(context, identity.get(), selector);
     auto pin = LanceGetPinnedSnapshot(context, key);
     if (!pin) {
       string uri;
       std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-          LanceOpenDatasetInNamespace(context, endpoint, table_id, bearer_token,
-                                      api_key, delimiter, headers_tsv, uri,
-                                      version),
+          LanceOpenDatasetInNamespace(
+              context, endpoint, table_id, bearer_token, api_key, delimiter,
+              headers_tsv, uri, version,
+              reference ? reference->c_str() + 4 : nullptr),
           lance_close_dataset);
       if (!dataset) {
         if (!uri.empty()) {
@@ -615,8 +628,8 @@ public:
           return nullptr;
         }
         throw IOException(
-            "Failed to open version %llu of Lance namespace table %s%s",
-            version, table_id, LanceFormatErrorSuffix());
+            "Failed to open version %s of Lance namespace table %s%s", selector,
+            table_id, LanceFormatErrorSuffix());
       }
       pin = make_shared_ptr<LanceDatasetCacheEntry>(dataset.get(),
                                                     std::move(uri));
@@ -902,6 +915,21 @@ private:
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
 };
+
+// Catalog resolution is synchronous, but other pipelines can initialize their
+// scans concurrently on this connection.
+static thread_local const ClientContext *metadata_lookup_context = nullptr;
+
+LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
+                                           const Value &input,
+                                           LanceResolvePolicy policy) {
+  struct Restore {
+    const ClientContext *previous;
+    ~Restore() { metadata_lookup_context = previous; }
+  } restore{metadata_lookup_context};
+  metadata_lookup_context = &context;
+  return ResolveLanceDataset(context, input, policy, "lance_tags");
+}
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
   auto locator = ResolveSnapshotPath(path, false);
@@ -1536,15 +1564,32 @@ private:
       } else if (known != historical_names.end()) {
         backend_name = known->second;
       }
-      if (at_clause && LanceTableEntry::IsNumericAtVersion(*at_clause)) {
-        optional_idx version;
-        try {
-          version = LanceTableEntry::ParseNumericAtVersion(*at_clause);
-        } catch (const Exception &) {
-          // Let normal catalog lookup diagnose a missing table before the
-          // regular AT binder reports an invalid selector.
+      if (metadata_lookup_context == transaction.context.get() && !at_clause) {
+        auto entry = table_default_generator->CreateDefaultEntry(
+            *transaction.context, backend_name, nullptr);
+        if (!entry &&
+            backend_name.GetIdentifierName() != name.GetIdentifierName()) {
+          entry = table_default_generator->CreateDefaultEntry(
+              *transaction.context, name, nullptr);
         }
-        if (version.IsValid()) {
+        return entry ? PinLanceCatalogEntry(
+                           *transaction.context,
+                           shared_ptr<CatalogEntry>(std::move(entry)))
+                     : nullptr;
+      }
+      if (at_clause) {
+        optional_idx version;
+        auto reference = LanceTableEntry::NamedAtReference(*at_clause);
+        if (LanceTableEntry::IsNumericAtVersion(*at_clause)) {
+          try {
+            version = LanceTableEntry::ParseNumericAtVersion(*at_clause);
+          } catch (const Exception &) {
+            // Let normal lookup diagnose a missing table before the AT binder
+            // reports an invalid selector.
+          }
+        }
+        if (version.IsValid() ||
+            (reference && StringUtil::StartsWith(*reference, "tag:"))) {
           auto &context = *transaction.context;
           auto state =
               context.registered_state->GetOrCreate<LanceCatalogQueryState>(
@@ -1558,7 +1603,7 @@ private:
               *table_default_generator);
           auto view =
               generator.CreateVersionEntry(*transaction.context, backend_name,
-                                           version.GetIndex(), managed_uri);
+                                           version, reference, managed_uri);
           if (!view && managed_uri.empty() && bound == statement_names.end()) {
             // The exact cached spelling disappeared. A different case-sensitive
             // REST ID can now occupy this case-insensitive DuckDB name.
@@ -1567,9 +1612,9 @@ private:
             historical_names.erase(name);
             if (backend_name.GetIdentifierName() != name.GetIdentifierName()) {
               backend_name = name;
-              view = generator.CreateVersionEntry(
-                  *transaction.context, backend_name, version.GetIndex(),
-                  managed_uri);
+              view = generator.CreateVersionEntry(*transaction.context,
+                                                  backend_name, version,
+                                                  reference, managed_uri);
             }
           }
           if (view) {
