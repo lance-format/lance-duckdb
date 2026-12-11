@@ -24,11 +24,10 @@ namespace duckdb {
 
 struct LanceInsertGlobalState : public GlobalSinkState {
   explicit LanceInsertGlobalState(ClientContext &context,
-                                  const LanceTableEntry &table_p,
                                   vector<string> column_names_p,
                                   vector<LogicalType> column_types_p,
                                   bool return_chunk)
-      : table(&table_p), column_names(std::move(column_names_p)),
+      : column_names(std::move(column_names_p)),
         column_types(std::move(column_types_p)) {
     if (return_chunk) {
       returning = make_uniq<ColumnDataCollection>(context, column_types);
@@ -39,8 +38,7 @@ struct LanceInsertGlobalState : public GlobalSinkState {
 
   mutex lock;
 
-  const LanceTableEntry *table = nullptr;
-  string display_uri;
+  shared_ptr<LanceDatasetCacheEntry> dataset;
   string open_path;
   vector<string> option_keys;
   vector<string> option_values;
@@ -90,7 +88,7 @@ public:
     if (!context.transaction.IsAutoCommit()) {
       LanceRejectWriteAfterPendingWrite(context, table, LanceWriteKind::APPEND);
     }
-    return make_uniq<LanceInsertGlobalState>(context, table, column_names,
+    return make_uniq<LanceInsertGlobalState>(context, column_names,
                                              column_types, return_chunk);
   }
 
@@ -142,17 +140,26 @@ public:
                                     chunk_types, gstate.column_names, props);
       LanceNormalizeArrowListFieldNames(&gstate.schema_root.arrow_schema);
 
-      if (!gstate.table) {
-        throw InternalException("Lance INSERT missing table reference");
+      if (table.IsNamespaceBacked() && table.NamespaceConfig().IsRest()) {
+        // Stage and commit on the same namespace-opened dataset so the
+        // commit retains its namespace authority and storage credentials.
+        gstate.dataset = LanceGetOrOpenDatasetEntryForTable(
+            context.client, table, gstate.open_path);
+        if (!gstate.dataset) {
+          throw IOException("Failed to open Lance dataset for INSERT: " +
+                            table.name + LanceFormatErrorSuffix());
+        }
+      } else {
+        string display_uri;
+        ResolveLanceStorageOptionsForTable(context.client, table,
+                                           gstate.open_path, gstate.option_keys,
+                                           gstate.option_values, display_uri);
       }
-      ResolveLanceStorageOptionsForTable(
-          context.client, *gstate.table, gstate.open_path, gstate.option_keys,
-          gstate.option_values, gstate.display_uri);
 
       gstate.write_ticket = LanceAcquireWriteTicket(
           context.client,
-          LanceBuildDatasetCacheKeyForTable(context.client, *gstate.table),
-          true, LanceFencePhysicalUriForTable(context.client, *gstate.table));
+          LanceBuildDatasetCacheKeyForTable(context.client, table), true,
+          LanceFencePhysicalUriForTable(context.client, table));
 
       vector<const char *> key_ptrs;
       vector<const char *> value_ptrs;
@@ -161,6 +168,7 @@ public:
       auto blob_flags = LanceBlobFlagsForTypes(chunk_types);
 
       gstate.writer = lance_open_uncommitted_writer_with_storage_options(
+          gstate.dataset ? gstate.dataset->Handle() : nullptr,
           gstate.open_path.c_str(), "append",
           key_ptrs.empty() ? nullptr : key_ptrs.data(),
           value_ptrs.empty() ? nullptr : value_ptrs.data(),
@@ -225,15 +233,19 @@ public:
       }
     }
 
-    // Window between the first file write and pending-state registration: the
-    // ticket lives in gstate, not in the transaction, so cleanup must be kept
-    // out until RegisterLancePendingAppend has taken ownership.
+    // Keep cleanup fenced until the pending transaction takes the write ticket.
     LanceFenceTestWriterWindow(context, gstate.open_path);
 
-    RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
-                               std::move(gstate.option_keys),
-                               std::move(gstate.option_values), txn,
-                               std::move(gstate.write_ticket));
+    if (gstate.dataset) {
+      RegisterLancePinnedTransaction(context, table, std::move(gstate.dataset),
+                                     txn, LanceWriteKind::APPEND,
+                                     std::move(gstate.write_ticket));
+    } else {
+      RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
+                                 std::move(gstate.option_keys),
+                                 std::move(gstate.option_values), txn,
+                                 std::move(gstate.write_ticket));
+    }
     return SinkFinalizeType::READY;
   }
 

@@ -182,7 +182,7 @@ LanceWriteInitGlobal(ClientContext &context,
   auto blob_flags = LanceBlobFlagsForTypes(bind_data.types);
   auto *session = LanceGetSessionHandle(context);
   state->writer = lance_open_uncommitted_writer_with_storage_options(
-      open_path.c_str(), bind_data.mode.c_str(),
+      nullptr, open_path.c_str(), bind_data.mode.c_str(),
       key_ptrs.empty() ? nullptr : key_ptrs.data(),
       value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size(),
       bind_data.max_rows_per_file, bind_data.max_rows_per_group,

@@ -370,8 +370,9 @@ void *lance_open_writer_with_storage_options(
     int8_t enable_stable_row_ids, void *session, const ArrowSchema *schema,
     const uint8_t *blob_columns, size_t blob_columns_len,
     uint64_t ingest_batch_budget);
+// A non-null dataset supplies the writer's destination, store and session.
 void *lance_open_uncommitted_writer_with_storage_options(
-    const char *path, const char *mode, const char **option_keys,
+    void *dataset, const char *path, const char *mode, const char **option_keys,
     const char **option_values, size_t options_len, uint64_t max_rows_per_file,
     uint64_t max_rows_per_group, uint64_t max_bytes_per_file,
     const char *data_storage_version, int8_t enable_stable_row_ids,

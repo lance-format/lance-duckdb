@@ -1,4 +1,4 @@
-"""Exercise SQL CREATE against a REST namespace with an independent version registry."""
+"""Exercise SQL writes against a REST namespace with an independent version registry."""
 
 import argparse
 import json
@@ -10,7 +10,7 @@ import threading
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
         records = {}
         calls = Counter()
 
-        def respond(path, body):
+        def respond(path, query, body):
             if path == "/v1/namespace/db/table/list":
                 return 200, {"tables": list(records)}
             match = re.fullmatch(r"/v1/table/db\$([^/]+)/(.+)", path)
@@ -63,7 +63,9 @@ def main():
                     shutil.copytree(winner, dest, dirs_exist_ok=True)
                     path = next((dest / "_versions").glob("*.manifest"))
                     records[name][1] = {"version": 1, "manifest_path": str(path).lstrip("/")}
-                return 200, {"versions": list(records[name].values())}
+                versions = sorted(records[name], reverse=query.get("descending") == ["true"])
+                limit = int(query["limit"][0]) if "limit" in query else None
+                return 200, {"versions": [records[name][version] for version in versions[:limit]]}
             if op == "version/describe":
                 version = body["version"]
                 if name == "wrong_record" and 2 in records[name]:
@@ -116,7 +118,8 @@ def main():
             def request(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if self.headers.get("x-api-key") == "table-creator":
-                    status, response = respond(unquote(urlsplit(self.path).path), json.loads(raw or "{}"))
+                    url = urlsplit(self.path)
+                    status, response = respond(unquote(url.path), parse_qs(url.query), json.loads(raw or "{}"))
                 else:
                     status, response = 403, {"code": 15, "error": "Missing credential"}
                 encoded = json.dumps(response).encode()
@@ -169,6 +172,8 @@ def main():
                 assert not records["failed"] and calls["failed", "version/create"] == 0
                 sql(attach + "CREATE TABLE ns.unmanaged AS SELECT 9 AS id")
                 sql(attach + "SELECT id FROM ns.unmanaged AT (VERSION => 1)", "9")
+                sql(direct + "INSERT INTO ns.unmanaged VALUES (10)")
+                sql(direct + "SELECT count(*), sum(id) FROM ns.unmanaged", "2|19")
                 assert not records["unmanaged"] and calls["unmanaged", "version/create"] == 0
                 for name in records:
                     assert calls[name, "declare"] == 1 and calls[name, "drop"] == 0, (name, calls)
@@ -176,6 +181,13 @@ def main():
                     assert list(records[name]) == [1], (name, records[name])
                 for name in ("empty_table", "populated", "lost_ack", "own_conflict", "unregistered", "orphan_conflict"):
                     assert calls[name, "version/create"] == 1, (name, calls)
+
+                sql(direct + "INSERT INTO ns.empty_table SELECT 7::BIGINT WHERE false")
+                assert list(records["empty_table"]) == [1], "Empty INSERT published a version"
+                sql(direct + "INSERT INTO ns.empty_table VALUES (7)")
+                sql(direct + "SELECT count(*), min(id) FROM ns.empty_table", "1|7")
+                sql(direct + "SELECT id FROM ns.empty_table AT (VERSION => 2)", "7")
+                assert sorted(records["empty_table"]) == [1, 2], records["empty_table"]
             finally:
                 server.shutdown()
                 thread.join()
