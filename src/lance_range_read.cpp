@@ -247,7 +247,7 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
       "lance_read_blob_ranges", at.get(), LanceVersionScope::ALL_NAMESPACES);
   if (target.table) {
     string display_uri;
-    result->dataset = target.GetOrOpenCached(context, display_uri, nullptr);
+    result->dataset = target.GetOrOpenForRead(context, display_uri, nullptr);
   } else {
     std::unique_ptr<void, decltype(&lance_close_dataset)> handle(
         LanceOpenDatasetAtVersion(context, target.path, version),

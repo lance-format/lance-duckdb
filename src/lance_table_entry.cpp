@@ -996,6 +996,7 @@ bool LanceTableEntry::MatchesLiveSchemaState(
       CoercedColumnNames() != live.coerced_columns ||
       physical_column_names != live.physical_names ||
       json_column_names != live.json_columns ||
+      blob_column_flags != live.blob_columns ||
       writable_blob_v2_columns != live.writable_blob_v2_columns ||
       NotNullIndexesFromConstraints(constraints) !=
           NotNullIndexesFromConstraints(live.constraints)) {

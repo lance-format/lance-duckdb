@@ -354,7 +354,7 @@ static bool ResolveSearchColumnIds(const vector<column_t> &column_ids,
 }
 
 static idx_t PopulateNamespaceSearchSchema(const LanceTableEntry &table,
-                                           const string &metric_name,
+                                           const vector<string> &metrics,
                                            vector<string> &result_names,
                                            vector<LogicalType> &result_types,
                                            vector<Identifier> &names,
@@ -362,16 +362,21 @@ static idx_t PopulateNamespaceSearchSchema(const LanceTableEntry &table,
   vector<string> field_names = table.PhysicalColumnNames();
   vector<string> visible_names;
   vector<LogicalType> field_types;
-  field_names.reserve(table.GetColumns().PhysicalColumnCount() + 2);
-  visible_names.reserve(table.GetColumns().PhysicalColumnCount() + 2);
-  field_types.reserve(table.GetColumns().PhysicalColumnCount() + 2);
+  field_names.reserve(table.GetColumns().PhysicalColumnCount() +
+                      metrics.size() + 1);
+  visible_names.reserve(table.GetColumns().PhysicalColumnCount() +
+                        metrics.size() + 1);
+  field_types.reserve(table.GetColumns().PhysicalColumnCount() +
+                      metrics.size() + 1);
   for (auto &col : table.GetColumns().Physical()) {
     visible_names.push_back(col.Name().GetIdentifierName());
     field_types.push_back(col.Type());
   }
-  field_names.push_back(metric_name);
-  visible_names.push_back(metric_name);
-  field_types.push_back(LogicalType::FLOAT);
+  for (const auto &metric : metrics) {
+    field_names.push_back(metric);
+    visible_names.push_back(metric);
+    field_types.push_back(LogicalType::FLOAT);
+  }
   field_names.push_back(LANCE_ROW_ID_COLUMN_NAME);
   visible_names.push_back(LANCE_ROW_ID_COLUMN_NAME);
   field_types.push_back(LogicalType::UBIGINT);
@@ -390,7 +395,8 @@ static idx_t PopulateNamespaceSearchSchema(const LanceTableEntry &table,
 // Returns the pinned dataset, if any.
 static shared_ptr<LanceDatasetCacheEntry>
 GetSearchPinnedDataset(ClientContext &context,
-                       const LanceDatasetReference &target) {
+                       const LanceDatasetReference &target,
+                       const LanceNamespaceTableConfig &cfg) {
   // Statements without a write pin skip resolving the table again.
   if (!target.is_table || !LanceHasDatasetPinnedForWrite(context)) {
     return nullptr;
@@ -399,7 +405,43 @@ GetSearchPinnedDataset(ClientContext &context,
   if (!resolved.table) {
     return nullptr;
   }
-  return LanceGetDatasetPinnedForWrite(context, *resolved.table);
+  auto pin = LanceGetDatasetPinnedForWrite(context, *resolved.table);
+  return pin && cfg.read_binding && cfg.read_binding->managed
+             ? LanceOpenManagedRead(context, cfg, pin)
+             : pin;
+}
+
+// Binding is complete before the first pipeline starts. Every native search of
+// this table therefore makes the same choice, independent of operator order.
+static shared_ptr<LanceDatasetCacheEntry>
+GetNativeSearchDataset(ClientContext &context,
+                       const LanceDatasetReference &target,
+                       const LanceNamespaceTableConfig &cfg) {
+  if (!cfg.read_binding || !cfg.read_binding->managed) {
+    return nullptr;
+  }
+  if (auto pin = GetSearchPinnedDataset(context, target, cfg)) {
+    return pin;
+  }
+  auto &binding = *cfg.read_binding;
+  {
+    lock_guard<mutex> guard(binding.native_lock);
+    if (!binding.may_delegate) {
+      if (!binding.current_search) {
+        string uri;
+        binding.current_search = LanceGetOrOpenDatasetEntryInNamespace(
+            context, binding.endpoint, binding.table_id, binding.bearer_token,
+            binding.api_key, binding.delimiter, binding.headers_tsv, uri,
+            &binding.current_search_cache_hit);
+        if (!binding.current_search) {
+          throw IOException("Failed to open native Lance search: " +
+                            binding.table_id + LanceFormatErrorSuffix());
+        }
+      }
+      return binding.current_search;
+    }
+  }
+  return LanceOpenManagedRead(context, cfg);
 }
 
 // Builds the Arrow schema that decodes a pinned dataset's search batches. The
@@ -718,6 +760,37 @@ static bool UseNamespaceSearch(ClientContext &context,
           LanceNamespaceQueryTableEnabled(context));
 }
 
+// An attached table already exposes the columns needed to bind the SQL result.
+// A managed native search selects its handle at init, after every scan had a
+// chance to bind a delegated read of the same table.
+template <class BIND_DATA>
+static bool
+TryBindCatalogSearch(ClientContext &context, const LanceResolvedDataset &target,
+                     optional_ptr<BoundAtClause> at, bool delegate,
+                     const vector<string> &metrics, BIND_DATA &data,
+                     vector<Identifier> &names, vector<LogicalType> &types) {
+  if (at || !target.table || !target.table->IsNamespaceBacked()) {
+    return false;
+  }
+  auto &table = *target.table;
+  if (!delegate && (!table.NamespaceConfig().IsRest() ||
+                    !LanceNamespaceQueryTableEnabled(context))) {
+    return false;
+  }
+  auto cfg = LanceBindNamespaceRead(context, table, delegate);
+  if (!delegate && !cfg.read_binding->managed) {
+    return false;
+  }
+  data.namespace_config = std::move(cfg);
+  data.namespace_backed = delegate;
+  data.target = target.Reference();
+  data.file_path = table.DatasetUri();
+  data.rowid_index = PopulateNamespaceSearchSchema(table, metrics, data.names,
+                                                   data.types, names, types);
+  data.json_columns = table.JsonColumnNames();
+  return true;
+}
+
 static shared_ptr<LanceDatasetCacheEntry>
 OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
                   optional_ptr<BoundAtClause> at, string &display_uri,
@@ -857,15 +930,9 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
     }
     result->vector_column = RequireNamespaceSearchColumn(
         *table, result->vector_column, "lance_vector_search", "vector_column");
-    if (UseNamespaceSearch(context, *table, version.get())) {
-      result->namespace_backed = true;
-      result->namespace_config = table->NamespaceConfig();
-      result->target = target.Reference();
-      result->file_path = table->DatasetUri();
-      result->rowid_index =
-          PopulateNamespaceSearchSchema(*table, "_distance", result->names,
-                                        result->types, names, return_types);
-      result->json_columns = table->JsonColumnNames();
+    if (TryBindCatalogSearch(context, target, version.get(),
+                             UseNamespaceSearch(context, *table, version.get()),
+                             {"_distance"}, *result, names, return_types)) {
       return std::move(result);
     }
   }
@@ -931,7 +998,11 @@ LanceKnnInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   global.with_row_id = ResolveSearchColumnIds(
       input.column_ids, bind_data.rowid_index, global.column_ids);
   if (bind_data.namespace_backed) {
-    global.pinned_dataset = GetSearchPinnedDataset(context, bind_data.target);
+    global.pinned_dataset = GetSearchPinnedDataset(context, bind_data.target,
+                                                   bind_data.namespace_config);
+  } else {
+    global.pinned_dataset = GetNativeSearchDataset(context, bind_data.target,
+                                                   bind_data.namespace_config);
   }
   if (global.pinned_dataset) {
     PopulatePinnedSearchSchema(
@@ -1033,14 +1104,11 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
     vector<const char *> option_key_ptrs;
     vector<const char *> option_value_ptrs;
     vector<const char *> column_ptrs;
-    string bearer_token;
-    string api_key;
     LanceNamespaceQueryConfig config;
     FillLanceNamespaceQueryConfig(
-        context.client, bind_data.namespace_config, bind_data.k,
-        bind_data.prefilter, bind_data.namespace_filter, global.native_columns,
-        option_key_ptrs, option_value_ptrs, column_ptrs, bearer_token, api_key,
-        config);
+        bind_data.namespace_config, bind_data.k, bind_data.prefilter,
+        bind_data.namespace_filter, global.native_columns, option_key_ptrs,
+        option_value_ptrs, column_ptrs, config);
     LanceNamespaceVectorSearchOptions options;
     options.vector_column = bind_data.vector_column.c_str();
     options.query_values = bind_data.query.float32_data();
@@ -1200,6 +1268,49 @@ static void LanceKnnFunc(ClientContext &context, TableFunctionInput &data,
   }
 }
 
+// EXPLAIN can inspect a dataset already opened to obtain the catalog schema.
+// Formatting a metadata-only binding does not need to acquire storage access.
+template <class BIND_DATA>
+static void *SearchExplainDataset(InsertionOrderPreservingMap<string> &result,
+                                  const BIND_DATA &data) {
+  auto &binding = data.namespace_config.read_binding;
+  if (data.namespace_backed || !binding || data.dataset) {
+    return data.dataset;
+  }
+  lock_guard<mutex> guard(binding->native_lock);
+  if (binding->native_dataset) {
+    result["Lance Bind Plan Snapshot"] =
+        "registered version " + to_string(binding->version);
+    return binding->native_dataset->Handle();
+  }
+  return nullptr;
+}
+
+template <class BIND_DATA>
+static void
+AddSearchSnapshotMetrics(InsertionOrderPreservingMap<string> &result,
+                         const BIND_DATA &data, bool executing) {
+  auto &binding = data.namespace_config.read_binding;
+  if (data.namespace_backed || !binding || !binding->managed) {
+    result["Lance Dataset Cache Hit"] =
+        data.dataset_cache_hit ? "true" : "false";
+    return;
+  }
+  if (!executing) {
+    result["Lance Native Snapshot"] = "selected at execution";
+    return;
+  }
+  lock_guard<mutex> guard(binding->native_lock);
+  if (binding->current_search) {
+    result["Lance Native Snapshot"] = "current dataset";
+    result["Lance Dataset Cache Hit"] =
+        binding->current_search_cache_hit ? "true" : "false";
+  } else {
+    result["Lance Native Snapshot"] =
+        "registered version " + to_string(binding->version);
+  }
+}
+
 static InsertionOrderPreservingMap<string>
 LanceKnnToString(TableFunctionToStringInput &input) {
   InsertionOrderPreservingMap<string> result;
@@ -1221,8 +1332,7 @@ LanceKnnToString(TableFunctionToStringInput &input) {
   result["Lance Use Index"] = bind_data.use_index ? "true" : "false";
   result["Lance Explain Verbose"] =
       bind_data.explain_verbose ? "true" : "false";
-  result["Lance Dataset Cache Hit"] =
-      bind_data.dataset_cache_hit ? "true" : "false";
+  AddSearchSnapshotMetrics(result, bind_data, false);
   if (!bind_data.namespace_filter.empty()) {
     result["Lance Namespace Filter"] = bind_data.namespace_filter;
   }
@@ -1236,16 +1346,15 @@ LanceKnnToString(TableFunctionToStringInput &input) {
   }
   result["Lance Filter IR Bytes (Bind)"] = to_string(filter_ir_msg.size());
 
-  // A namespace query has no local dataset handle, so there is no plan to
-  // explain, but the pushdown metrics above are still meaningful.
-  if (!bind_data.dataset) {
+  auto *dataset = SearchExplainDataset(result, bind_data);
+  if (!dataset) {
     return result;
   }
 
   string plan;
   string error;
   if (TryLanceExplainKnn(
-          bind_data.dataset, bind_data.vector_column, bind_data.query, nullptr,
+          dataset, bind_data.vector_column, bind_data.query, nullptr,
           bind_data.k, bind_data.nprobes, bind_data.refine_factor, bind_data.ef,
           bind_data.distance_type,
           filter_ir_msg.empty() ? nullptr : &filter_ir_msg,
@@ -1283,8 +1392,7 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
   result["Lance Use Index"] = bind_data.use_index ? "true" : "false";
   result["Lance Explain Verbose"] =
       bind_data.explain_verbose ? "true" : "false";
-  result["Lance Dataset Cache Hit"] =
-      bind_data.dataset_cache_hit ? "true" : "false";
+  AddSearchSnapshotMetrics(result, bind_data, true);
   if (!bind_data.namespace_filter.empty()) {
     result["Lance Namespace Filter"] = bind_data.namespace_filter;
   }
@@ -1547,13 +1655,11 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       vector<const char *> option_key_ptrs;
       vector<const char *> option_value_ptrs;
       vector<const char *> column_ptrs;
-      string bearer_token;
-      string api_key;
       LanceNamespaceQueryConfig config;
       FillLanceNamespaceQueryConfig(
-          context, bind_data.namespace_config, bind_data.k, bind_data.prefilter,
+          bind_data.namespace_config, bind_data.k, bind_data.prefilter,
           bind_data.namespace_filter, global.native_columns, option_key_ptrs,
-          option_value_ptrs, column_ptrs, bearer_token, api_key, config);
+          option_value_ptrs, column_ptrs, config);
       LanceNamespaceFtsSearchOptions options;
       options.text_column = bind_data.TextColumnArg();
       options.query = bind_data.query.c_str();
@@ -1695,14 +1801,9 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
       result->text_column = RequireNamespaceSearchColumn(
           *table, result->text_column, "lance_fts", "text_column");
     }
-    if (UseNamespaceSearch(context, *table, version.get())) {
-      result->namespace_backed = true;
-      result->namespace_config = table->NamespaceConfig();
-      result->target = target.Reference();
-      result->file_path = table->DatasetUri();
-      result->rowid_index = PopulateNamespaceSearchSchema(
-          *table, "_score", result->names, result->types, names, return_types);
-      result->json_columns = table->JsonColumnNames();
+    if (TryBindCatalogSearch(context, target, version.get(),
+                             UseNamespaceSearch(context, *table, version.get()),
+                             {"_score"}, *result, names, return_types)) {
       return std::move(result);
     }
   }
@@ -1799,11 +1900,6 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
         "lance_hybrid_search UINT8 query vectors require a dataset path, "
         "URI or attached table with a supported explicit version");
   }
-  result->dataset_entry =
-      OpenSearchDataset(context, target, version.get(), result->file_path,
-                        result->dataset_cache_hit);
-  result->dataset =
-      result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   result->structured_query = structured_query;
   if (!structured_query) {
     result->text_column = input.inputs[3].GetValue<string>();
@@ -1899,6 +1995,16 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
     }
   }
 
+  if (TryBindCatalogSearch(context, target, version.get(), false,
+                           {"_distance", "_score", "_hybrid_score"}, *result,
+                           names, return_types)) {
+    return std::move(result);
+  }
+  result->dataset_entry =
+      OpenSearchDataset(context, target, version.get(), result->file_path,
+                        result->dataset_cache_hit);
+  result->dataset =
+      result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   if (!result->dataset) {
     throw IOException("Failed to open Lance dataset: " + result->file_path +
                       LanceFormatErrorSuffix());
@@ -1967,20 +2073,26 @@ LanceSearchInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 
   global.with_row_id = ResolveSearchColumnIds(
       input.column_ids, bind_data.rowid_index, global.column_ids);
-  // Only lance_fts queries namespace-backed tables through the namespace;
-  // lance_hybrid_search opens them at bind through the statement's dataset
-  // cache, as a native table scan does.
   if (bind_data.namespace_backed) {
-    global.pinned_dataset = GetSearchPinnedDataset(context, bind_data.target);
+    global.pinned_dataset = GetSearchPinnedDataset(context, bind_data.target,
+                                                   bind_data.namespace_config);
+  } else {
+    global.pinned_dataset = GetNativeSearchDataset(context, bind_data.target,
+                                                   bind_data.namespace_config);
   }
   if (global.pinned_dataset) {
     PopulatePinnedSearchSchema(
         context,
-        lance_get_fts_schema(global.pinned_dataset->Handle(),
-                             bind_data.TextColumnArg(), bind_data.query.c_str(),
-                             bind_data.k, bind_data.prefilter ? 1 : 0),
-        "lance_fts", bind_data.target.identifier, bind_data.names,
-        bind_data.types, global.column_ids, global.pinned_schema_root,
+        bind_data.mode == LanceSearchMode::Hybrid
+            ? lance_get_hybrid_schema(global.pinned_dataset->Handle())
+            : lance_get_fts_schema(global.pinned_dataset->Handle(),
+                                   bind_data.TextColumnArg(),
+                                   bind_data.query.c_str(), bind_data.k,
+                                   bind_data.prefilter ? 1 : 0),
+        bind_data.mode == LanceSearchMode::Hybrid ? "lance_hybrid_search"
+                                                  : "lance_fts",
+        bind_data.file_path, bind_data.names, bind_data.types,
+        global.column_ids, global.pinned_schema_root,
         global.pinned_arrow_table);
   }
   global.projection_ids = input.projection_ids;
@@ -2145,7 +2257,8 @@ static void LanceSearchFunc(ClientContext &context, TableFunctionInput &data,
 }
 
 static InsertionOrderPreservingMap<string>
-LanceSearchBindToString(const LanceSearchBindData &bind_data) {
+LanceSearchBindToString(const LanceSearchBindData &bind_data,
+                        bool executing = false) {
   InsertionOrderPreservingMap<string> result;
   result["Lance Path"] = bind_data.file_path;
   result["Lance Search Backend"] =
@@ -2154,8 +2267,7 @@ LanceSearchBindToString(const LanceSearchBindData &bind_data) {
       bind_data.mode == LanceSearchMode::Fts ? "fts" : "hybrid";
   result["Lance K"] = to_string(bind_data.k);
   result["Lance Prefilter"] = bind_data.prefilter ? "true" : "false";
-  result["Lance Dataset Cache Hit"] =
-      bind_data.dataset_cache_hit ? "true" : "false";
+  AddSearchSnapshotMetrics(result, bind_data, executing);
   if (!bind_data.namespace_filter.empty()) {
     result["Lance Namespace Filter"] = bind_data.namespace_filter;
   }
@@ -2224,8 +2336,8 @@ static InsertionOrderPreservingMap<string>
 LanceSearchToString(TableFunctionToStringInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceSearchBindData>();
   auto result = LanceSearchBindToString(bind_data);
-  // A namespace query has no local dataset plan.
-  if (!bind_data.dataset) {
+  auto *dataset = SearchExplainDataset(result, bind_data);
+  if (!dataset) {
     return result;
   }
 
@@ -2235,7 +2347,7 @@ LanceSearchToString(TableFunctionToStringInput &input) {
   if (bind_data.mode == LanceSearchMode::Hybrid) {
     LanceStringList plans{};
     auto ir = reinterpret_cast<const uint8_t *>(filter_ir_msg.data());
-    if (lance_explain_hybrid_scan_ir(bind_data.dataset, bind_data.HybridQuery(),
+    if (lance_explain_hybrid_scan_ir(dataset, bind_data.HybridQuery(),
                                      filter_ir_msg.empty() ? nullptr : ir,
                                      filter_ir_msg.size(), &plans) == 0) {
       auto pair = LanceConsumeStringList(plans);
@@ -2248,8 +2360,7 @@ LanceSearchToString(TableFunctionToStringInput &input) {
   }
   string plan;
   string error;
-  if (TryLanceExplainFts(bind_data.dataset, bind_data, {}, filter_ir_msg, plan,
-                         error)) {
+  if (TryLanceExplainFts(dataset, bind_data, {}, filter_ir_msg, plan, error)) {
     result["Lance Plan (Bind)"] = plan;
   } else {
     result["Lance Plan Error (Bind)"] = error;
@@ -2259,7 +2370,7 @@ LanceSearchToString(TableFunctionToStringInput &input) {
 
 static void LanceSearchGetMetrics(TableFunctionGetMetricsInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceSearchBindData>();
-  auto result = LanceSearchBindToString(bind_data);
+  auto result = LanceSearchBindToString(bind_data, true);
   auto &global_state = input.global_state->Cast<LanceSearchGlobalState>();
 
   if (global_state.pinned_dataset) {

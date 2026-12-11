@@ -1605,6 +1605,11 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     auto &table = bind_data.table_entry.get_mutable()->Cast<LanceTableEntry>();
     string display_uri;
     scan_state.native_dataset_entry = write_dataset;
+    auto &cfg = *bind_data.namespace_query_config;
+    if (cfg.read_binding->managed) {
+      scan_state.native_dataset_entry =
+          LanceOpenManagedRead(context, cfg, write_dataset);
+    }
     if (!scan_state.native_dataset_entry) {
       scan_state.native_dataset_entry = LanceGetOrOpenDatasetEntryForTable(
           context, table, display_uri, &scan_state.native_dataset_cache_hit);
@@ -1618,7 +1623,6 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       throw IOException("Failed to open Lance dataset: " + display_uri +
                         LanceFormatErrorSuffix());
     }
-    table.VerifySchemaFreshness(context);
 
     auto *schema_handle = lance_get_schema(scan_state.native_dataset);
     if (!schema_handle) {
@@ -1634,11 +1638,13 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
           LanceFormatErrorSuffix());
     }
     lance_free_schema(schema_handle);
-    LanceCoerceArrowSchemaForDuckDB(
-        &scan_state.native_schema_root.arrow_schema);
-    ArrowTableFunction::PopulateArrowTableSchema(
-        context, scan_state.native_arrow_table,
-        scan_state.native_schema_root.arrow_schema);
+    auto live = LanceTableSchema::FromArrow(
+        context, scan_state.native_schema_root.arrow_schema,
+        scan_state.native_arrow_table);
+    if (!table.MatchesLiveSchemaState(live)) {
+      throw CatalogException(
+          "Lance table schema changed while binding the native scan");
+    }
 
     auto *scan_schema_handle =
         lance_get_schema_for_scan(scan_state.native_dataset);
@@ -2273,13 +2279,11 @@ static bool LanceScanOpenStream(ClientContext &context,
     vector<const char *> option_key_ptrs;
     vector<const char *> option_value_ptrs;
     vector<const char *> namespace_column_ptrs;
-    string bearer_token;
-    string api_key;
     LanceNamespaceQueryConfig config{};
-    FillLanceNamespaceQueryConfig(
-        context, *bind_data.namespace_query_config, 0, true, "",
-        global_state.scan_column_names, option_key_ptrs, option_value_ptrs,
-        namespace_column_ptrs, bearer_token, api_key, config);
+    FillLanceNamespaceQueryConfig(*bind_data.namespace_query_config, 0, true,
+                                  "", global_state.scan_column_names,
+                                  option_key_ptrs, option_value_ptrs,
+                                  namespace_column_ptrs, config);
 
     auto limit_i64 =
         global_state.pushed_limit.IsValid()
@@ -4565,13 +4569,13 @@ LanceTableEntry::GetScanFunction(ClientContext &context,
 
   if (IsNamespaceBacked() && NamespaceConfig().IsRest() && !IsHistorical() &&
       LanceNamespaceQueryTableEnabled(context)) {
-    result->namespace_query_config =
-        make_uniq<LanceNamespaceTableConfig>(NamespaceConfig());
+    result->namespace_query_config = make_uniq<LanceNamespaceTableConfig>(
+        LanceBindNamespaceRead(context, *this));
     PopulateNamespaceQueryScanSchema(*this, *result);
     bind_data = std::move(result);
     auto function = LanceTableScanFunction();
     function.sampling_pushdown = false;
-    // query_table cannot pin both requests to one dataset version or take ids.
+    // query_table cannot fetch a second projection by a list of row ids.
     function.late_materialization = false;
     return function;
   }

@@ -4,6 +4,8 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 
+#include <mutex>
+
 struct ArrowSchema;
 
 namespace duckdb {
@@ -55,6 +57,29 @@ struct LanceTableSchema {
 
 enum class LanceNamespaceKind { Directory, Rest };
 
+struct LanceRestReadBinding {
+  std::once_flag describe_once;
+  std::once_flag version_once;
+  bool exists = false;
+  string schema_json;
+  string version_schema_json;
+  string uri;
+  string endpoint;
+  string table_id;
+  string delimiter;
+  string headers_tsv;
+  string bearer_token;
+  string api_key;
+  int64_t version = 0;
+  bool managed = false;
+  // Global scan initialization may open storage after projection is known.
+  mutex native_lock;
+  bool may_delegate = false;
+  shared_ptr<LanceDatasetCacheEntry> current_search;
+  bool current_search_cache_hit = false;
+  shared_ptr<LanceDatasetCacheEntry> native_dataset;
+};
+
 struct LanceNamespaceTableConfig {
   LanceNamespaceKind kind = LanceNamespaceKind::Rest;
 
@@ -69,10 +94,20 @@ struct LanceNamespaceTableConfig {
   string api_key_override;
   string headers_tsv;
   string display_uri;
+  // Set only on a statement-bound copy. Catalog entries retain attach options.
+  shared_ptr<LanceRestReadBinding> read_binding;
 
   bool IsDirectory() const { return kind == LanceNamespaceKind::Directory; }
   bool IsRest() const { return kind == LanceNamespaceKind::Rest; }
 };
+
+class LanceTableEntry;
+LanceNamespaceTableConfig LanceBindNamespaceRead(ClientContext &context,
+                                                 const LanceTableEntry &table,
+                                                 bool may_delegate = true);
+shared_ptr<LanceDatasetCacheEntry> LanceOpenManagedRead(
+    ClientContext &context, const LanceNamespaceTableConfig &config,
+    const shared_ptr<LanceDatasetCacheEntry> &write_pin = nullptr);
 
 // LanceTableEntry represents a Lance dataset as a DuckDB base table entry.
 // It supports scanning via a Lance-backed table scan function and appending via
@@ -223,9 +258,9 @@ public:
     blob_column_flags = std::move(columns);
   }
 
-private:
   bool MatchesLiveSchemaState(const LanceTableSchema &live) const;
 
+private:
   // Uses the revalidated dataset handle; infrastructure errors propagate.
   LanceTableSchema FetchLiveSchema(ClientContext &context,
                                    string &out_display_uri,

@@ -78,6 +78,7 @@ void *lance_open_dataset_with_storage_options_and_session(
 void *lance_open_dataset_with_storage_options_and_version(
     const char *path, const char **option_keys, const char **option_values,
     size_t options_len, void *session, uint8_t has_version, uint64_t version);
+bool lance_dataset_matches_managed_snapshot(void *candidate, void *snapshot);
 int32_t lance_dataset_version(void *dataset, uint64_t *out_version);
 // 0: found, 1: every version is newer than the timestamp, -1: error.
 int32_t lance_dataset_version_at_timestamp(void *dataset,
@@ -136,10 +137,11 @@ lance_namespace_drop_namespace(const char *endpoint, const char *namespace_id,
                                bool if_exists, bool cascade);
 int32_t lance_json_arrow_schema_to_c(const char *json_schema,
                                      ArrowSchema *out_schema);
+struct LanceNamespaceTableTarget;
 int32_t lance_namespace_describe_table_with_schema(
-    const char *endpoint, const char *table_id, const char *bearer_token,
-    const char *api_key, const char *delimiter, const char *headers_tsv,
-    const char **out_schema_json);
+    const LanceNamespaceTableTarget *target, bool select_head, bool with_schema,
+    const char **out_schema_json, const char **out_uri, bool *out_managed,
+    int64_t *out_version);
 int32_t lance_namespace_describe_table(
     const char *endpoint, const char *table_id, const char *bearer_token,
     const char *api_key, const char *delimiter, const char *headers_tsv,
@@ -163,6 +165,7 @@ void *lance_open_namespace_version(const char *endpoint, const char *table_id,
                                    const char *api_key, const char *delimiter,
                                    const char *headers_tsv, void *session,
                                    int64_t version, const char *tag,
+                                   const char *managed_uri,
                                    const char **out_table_uri);
 int32_t lance_namespace_list_tags(const char *endpoint, const char *table_id,
                                   const char *bearer_token, const char *api_key,
@@ -360,7 +363,7 @@ void *lance_create_dataset_take_stream_unfiltered(void *dataset,
                                                   const char **columns,
                                                   size_t columns_len);
 
-struct LanceNamespaceCreateTarget {
+struct LanceNamespaceTableTarget {
   const char *endpoint;
   const char *table_id;
   const char *bearer_token;
@@ -370,7 +373,7 @@ struct LanceNamespaceCreateTarget {
 };
 
 void *lance_open_writer_with_storage_options(
-    const LanceNamespaceCreateTarget *namespace_target, const char *path,
+    const LanceNamespaceTableTarget *namespace_target, const char *path,
     const char *mode, const char **option_keys, const char **option_values,
     size_t options_len, uint64_t max_rows_per_file, uint64_t max_rows_per_group,
     uint64_t max_bytes_per_file, const char *data_storage_version,
@@ -506,6 +509,7 @@ const char *lance_explain_fts_scan_ir(
 
 typedef struct LanceNamespaceQueryConfig {
   uint8_t namespace_kind;
+  int64_t version;
   const char *root;
   const char **option_keys;
   const char **option_values;

@@ -1057,7 +1057,7 @@ pub unsafe extern "C" fn lance_namespace_describe_table(
 }
 
 #[repr(C)]
-pub struct LanceNamespaceCreateTarget {
+pub struct LanceNamespaceTableTarget {
     endpoint: *const c_char,
     table_id: *const c_char,
     bearer_token: *const c_char,
@@ -1108,10 +1108,10 @@ pub(super) struct DeclaredTable {
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 }
 
-impl LanceNamespaceCreateTarget {
-    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
-        // The writer's FFI call owns the input strings until declaration returns.
-        let connection = unsafe {
+impl LanceNamespaceTableTarget {
+    unsafe fn connection(&self) -> FfiResult<NamespaceConnection> {
+        // SAFETY: the caller keeps the target's C strings live throughout the call.
+        unsafe {
             parse_namespace_connection(
                 self.endpoint,
                 self.table_id,
@@ -1119,8 +1119,13 @@ impl LanceNamespaceCreateTarget {
                 self.api_key,
                 self.delimiter,
                 self.headers_tsv,
-            )?
-        };
+            )
+        }
+    }
+
+    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
+        // SAFETY: the writer keeps its target live until declaration returns.
+        let connection = unsafe { self.connection()? };
         let namespace: Arc<dyn LanceNamespace> = Arc::new(build_namespace(&connection));
         let table_id = connection.namespace_parts;
         let response = runtime::block_on(namespace.declare_table(DeclareTableRequest {
@@ -1254,91 +1259,111 @@ pub unsafe extern "C" fn lance_namespace_drop_table(
     }
 }
 
-/// Catalog lookup requests the schema only when the caller needs to bind columns.
-fn describe_table_with_schema_inner(
-    endpoint: *const c_char,
-    table_id: *const c_char,
-    bearer_token: *const c_char,
-    api_key: *const c_char,
-    delimiter: *const c_char,
-    headers_tsv: *const c_char,
-    include_schema: bool,
-) -> FfiResult<Option<String>> {
-    // SAFETY: the calling FFI operation keeps every C string live.
-    let connection = unsafe {
-        parse_namespace_connection(
-            endpoint,
-            table_id,
-            bearer_token,
-            api_key,
-            delimiter,
-            headers_tsv,
-        )
-    }?;
-    let namespace = build_namespace(&connection);
-    runtime::block_on(async move {
-        let resp = namespace
-            .describe_table(DescribeTableRequest {
-                id: Some(connection.namespace_parts),
-                with_table_uri: Some(true),
-                load_detailed_metadata: Some(include_schema),
-                ..Default::default()
-            })
-            .await
-            .map_err(namespace_describe_error)?;
-
-        let Some(schema) = resp.schema.filter(|_| include_schema) else {
-            return Ok(None);
-        };
-
-        serde_json::to_string(&schema).map(Some).map_err(|err| {
-            FfiError::new(
-                ErrorCode::SchemaExport,
-                format!("failed to serialize schema: {err}"),
-            )
-        })
-    })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
-}
-
+/// Use the schema and version from one detailed description. When a managed
+/// service omits its current version, select the latest final registration
+/// and describe the schema at that version.
+///
+/// # Safety
+/// The target contains live C strings and the outputs must be disjoint and writable.
+/// The caller releases returned strings with `lance_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn lance_namespace_describe_table_with_schema(
-    endpoint: *const c_char,
-    table_id: *const c_char,
-    bearer_token: *const c_char,
-    api_key: *const c_char,
-    delimiter: *const c_char,
-    headers_tsv: *const c_char,
-    out_schema_json: *mut *const c_char,
+    target: &LanceNamespaceTableTarget,
+    select_head: bool,
+    with_schema: bool,
+    out_schema: &mut *const c_char,
+    out_uri: &mut *const c_char,
+    out_managed: &mut bool,
+    out_version: &mut i64,
 ) -> i32 {
-    if !out_schema_json.is_null() {
-        unsafe {
-            std::ptr::write_unaligned(out_schema_json, ptr::null());
-        }
-    }
-
-    match describe_table_with_schema_inner(
-        endpoint,
-        table_id,
-        bearer_token,
-        api_key,
-        delimiter,
-        headers_tsv,
-        !out_schema_json.is_null(),
-    ) {
-        Ok(Some(schema_json)) => {
-            clear_last_error();
-            if !out_schema_json.is_null() {
-                let c = CString::new(schema_json)
-                    .unwrap_or_else(|_| to_c_string("invalid schema json"));
-                unsafe {
-                    std::ptr::write_unaligned(out_schema_json, c.into_raw() as *const c_char);
+    *out_schema = ptr::null();
+    *out_uri = ptr::null();
+    let result = (|| {
+        // SAFETY: the target owns its live C strings for this call.
+        let connection = unsafe { target.connection()? };
+        runtime::block_on(async {
+            let namespace = build_namespace(&connection);
+            let id = Some(connection.namespace_parts.clone());
+            let invalid = |message| FfiError::new(ErrorCode::NamespaceDescribeTable, message);
+            let version = if select_head {
+                let response = namespace
+                    .list_table_versions(ListTableVersionsRequest {
+                        id: id.clone(),
+                        descending: Some(true),
+                        limit: Some(1),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(namespace_describe_error)?;
+                let [head] = response.versions.as_slice() else {
+                    return Err(invalid("expected one registered head version"));
+                };
+                let manifest = RegisteredManifest::parse(head, head.version)
+                    .map_err(|err| FfiError::new(ErrorCode::NamespaceDescribeTable, err))?;
+                if head.version <= 0 || manifest.path.extension() != Some("manifest") {
+                    return Err(invalid(
+                        "expected a positive version with a final registered manifest",
+                    ));
+                }
+                if !with_schema {
+                    return Ok((true, head.version, None, None));
+                }
+                Some(head.version)
+            } else {
+                None
+            };
+            let response = namespace
+                .describe_table(DescribeTableRequest {
+                    id,
+                    version,
+                    with_table_uri: Some(true),
+                    load_detailed_metadata: Some(with_schema),
+                    ..Default::default()
+                })
+                .await
+                .map_err(namespace_describe_error)?;
+            let managed = response.managed_versioning == Some(true);
+            if let Some(selected) = version {
+                if !managed || response.version.is_some_and(|actual| actual != selected) {
+                    return Err(invalid(
+                        "namespace returned a different managed table version",
+                    ));
                 }
             }
-            0
-        }
-        Ok(None) => {
+            if managed && response.version.is_some_and(|v| v <= 0) {
+                return Err(invalid("expected a positive managed table version"));
+            }
+            let schema = response
+                .schema
+                .filter(|_| with_schema)
+                .map(|schema| serde_json::to_string(&schema))
+                .transpose()
+                .map_err(|err| FfiError::new(ErrorCode::SchemaExport, err.to_string()))?;
+            let uri = response
+                .table_uri
+                .filter(|uri| !uri.is_empty())
+                .or(response.location)
+                .map(|uri| normalize_s3_uri(&uri));
+            Ok((
+                managed,
+                version.or(response.version).unwrap_or(0),
+                schema,
+                uri,
+            ))
+        })
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+    })();
+    match result {
+        Ok((managed, version, schema, uri)) => {
             clear_last_error();
+            *out_managed = managed;
+            *out_version = version;
+            if let Some(schema) = schema {
+                *out_schema = to_c_string(schema).into_raw();
+            }
+            if let Some(uri) = uri {
+                *out_uri = to_c_string(uri).into_raw();
+            }
             0
         }
         Err(err) => {
@@ -1402,13 +1427,20 @@ pub unsafe extern "C" fn lance_namespace_request_identity(
     }
 }
 
+#[derive(PartialEq)]
+enum RegisteredRead {
+    Numeric,
+    Tag,
+    Statement,
+}
+
 async fn open_registered_version(
     namespace: Arc<dyn LanceNamespace>,
     table_id: Vec<String>,
     uri: String,
     version: i64,
     branch: Option<String>,
-    allow_storage_fallback: bool,
+    read: RegisteredRead,
     session_ptr: *mut c_void,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
     let record = namespace
@@ -1430,12 +1462,16 @@ async fn open_registered_version(
     if !registered.is_final() {
         // Older registries expose Lance staging names. Native recovery can
         // issue a COPY. Preserve their existing numeric storage-only read.
-        if allow_storage_fallback {
+        if read == RegisteredRead::Numeric {
             return Ok((None, uri));
         }
         return Err(FfiError::new(
             ErrorCode::DatasetOpen,
-            "tag registration points to a pending manifest",
+            if read == RegisteredRead::Tag {
+                "tag registration points to a pending manifest"
+            } else {
+                "managed snapshot has no final registered manifest"
+            },
         ));
     }
     let (builder, binding) = describe_namespace_dataset(
@@ -1449,8 +1485,8 @@ async fn open_registered_version(
     )
     .await?;
     // SAFETY: the calling FFI operation keeps the optional session live.
-    let snapshot_session = unsafe { session_ptr.cast::<super::types::SessionHandle>().as_ref() }
-        .map(super::snapshot_cache::snapshot_session);
+    let parent = unsafe { session_ptr.cast::<super::types::SessionHandle>().as_ref() };
+    let snapshot_session = parent.map(super::snapshot_cache::snapshot_session);
     let builder = match branch.as_deref() {
         Some(branch) => builder.with_branch(branch, Some(version as u64)),
         None => builder.with_version(version as u64),
@@ -1603,9 +1639,22 @@ async fn open_namespace_version(
     session_ptr: *mut c_void,
     version: i64,
     tag: Option<&str>,
+    managed_uri: Option<String>,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
     let namespace = Arc::new(build_namespace(&connection));
     let table_id = connection.namespace_parts;
+    if let Some(uri) = managed_uri {
+        return open_registered_version(
+            namespace,
+            table_id,
+            uri,
+            version,
+            None,
+            RegisteredRead::Statement,
+            session_ptr,
+        )
+        .await;
+    }
     if version == 0 && tag.is_none() {
         let handle = load_dataset_from_namespace(namespace, table_id, session, session_ptr).await?;
         let uri = handle.dataset.uri().to_owned();
@@ -1679,7 +1728,11 @@ async fn open_discovered_snapshot(
             uri,
             version,
             branch,
-            tag.is_none(),
+            if tag.is_some() {
+                RegisteredRead::Tag
+            } else {
+                RegisteredRead::Numeric
+            },
             session_ptr,
         )
         .await;
@@ -1748,6 +1801,7 @@ pub unsafe extern "C" fn lance_open_namespace_version(
     session: *mut c_void,
     version: i64,
     tag: *const c_char,
+    managed_uri: *const c_char,
     out_uri: *mut *const c_char,
 ) -> *mut c_void {
     if (version != 0 || !tag.is_null()) && out_uri.is_null() {
@@ -1788,8 +1842,15 @@ pub unsafe extern "C" fn lance_open_namespace_version(
                 "expected either a tag or a numeric version",
             ));
         }
+        // SAFETY: the optional URI is a live C string for this call.
+        let managed_uri = unsafe { optional_cstr_to_string(managed_uri, "managed table URI")? };
         runtime::block_on(open_namespace_version(
-            connection, handle, session, version, tag,
+            connection,
+            handle,
+            session,
+            version,
+            tag,
+            managed_uri,
         ))
         .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
     })();
@@ -1833,6 +1894,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace(
             ptr::null_mut(),
             0,
             ptr::null(),
+            ptr::null(),
             out_uri,
         )
     }
@@ -1860,6 +1922,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
             headers,
             session,
             0,
+            ptr::null(),
             ptr::null(),
             out_uri,
         )
@@ -2093,6 +2156,28 @@ pub unsafe extern "C" fn lance_json_arrow_schema_to_c(
                 format!("failed to convert JSON arrow schema: {err}"),
             )
         })?;
+        // A namespace describes physical Blob fields. Match the native scan's
+        // binary view while preserving all other Arrow fields verbatim.
+        let fields = arrow_schema
+            .fields
+            .iter()
+            .map(|field| {
+                let subtree = arrow::datatypes::Schema::new(vec![field.clone()]);
+                if !subtree.flattened_fields().into_iter().any(|f| {
+                    super::blob::is_blob_v2_field(f)
+                        || f.metadata().contains_key(lance_arrow::BLOB_META_KEY)
+                }) {
+                    return Ok(field.clone());
+                }
+                let field = lance_core::datatypes::Field::try_from(field.as_ref())
+                    .map_err(|err| FfiError::new(ErrorCode::SchemaExport, err.to_string()))?;
+                Ok(Arc::new(arrow::datatypes::Field::from(
+                    &super::projection::materialized_field(&field),
+                )))
+            })
+            .collect::<FfiResult<Vec<_>>>()?;
+        let arrow_schema =
+            arrow::datatypes::Schema::new_with_metadata(fields, arrow_schema.metadata);
         let ffi_schema = schema_to_ffi_arrow_schema(&arrow_schema)?;
         unsafe {
             std::ptr::write_unaligned(out_schema, ffi_schema);

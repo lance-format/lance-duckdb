@@ -176,6 +176,21 @@ void *LanceResolvedDataset::Open(ClientContext &context,
   return LanceOpenDataset(context, path);
 }
 
+shared_ptr<LanceDatasetCacheEntry> LanceResolvedDataset::GetOrOpenForRead(
+    ClientContext &context, string &display_uri, bool *cache_hit) const {
+  if (table && !table->IsHistorical() && table->IsNamespaceBacked() &&
+      table->NamespaceConfig().IsRest() &&
+      LanceNamespaceQueryTableEnabled(context)) {
+    auto cfg = LanceBindNamespaceRead(context, *table);
+    if (cfg.read_binding->managed) {
+      auto dataset = LanceOpenManagedRead(context, cfg);
+      display_uri = dataset->DisplayUri();
+      return dataset;
+    }
+  }
+  return GetOrOpenCached(context, display_uri, cache_hit);
+}
+
 shared_ptr<LanceDatasetCacheEntry> LanceResolvedDataset::GetOrOpenCached(
     ClientContext &context, string &display_uri, bool *cache_hit) const {
   if (table) {

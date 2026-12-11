@@ -38,6 +38,7 @@ const NAMESPACE_KIND_REST: u8 = 1;
 #[repr(C)]
 pub struct LanceNamespaceQueryConfig {
     namespace_kind: u8,
+    version: i64,
     root: *const c_char,
     option_keys: *const *const c_char,
     option_values: *const *const c_char,
@@ -91,6 +92,7 @@ enum NamespaceBackend {
 
 struct ParsedNamespaceQueryConfig {
     backend: NamespaceBackend,
+    version: Option<i64>,
     table_id: String,
     columns: Vec<String>,
     filter: Option<String>,
@@ -220,6 +222,7 @@ unsafe fn parse_config(
 
     Ok(ParsedNamespaceQueryConfig {
         backend,
+        version: (config.version > 0).then_some(config.version),
         table_id,
         columns,
         filter,
@@ -240,6 +243,7 @@ fn apply_base_request(config: &ParsedNamespaceQueryConfig, request: &mut QueryTa
         }
         NamespaceBackend::Directory { .. } => vec![config.table_id.clone()],
     });
+    request.version = config.version;
     request.prefilter = Some(config.prefilter);
     if !config.columns.is_empty() {
         let mut columns = QueryTableRequestColumns::new();
@@ -970,6 +974,7 @@ mod tests {
 
     fn rest_config(columns: &[&str]) -> ParsedNamespaceQueryConfig {
         ParsedNamespaceQueryConfig {
+            version: None,
             backend: NamespaceBackend::Rest {
                 endpoint: "http://localhost:8000".to_string(),
                 bearer_token: None,

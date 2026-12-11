@@ -76,15 +76,17 @@ pub(crate) fn build_hybrid_schema(schema: &ArrowSchema) -> Arc<ArrowSchema> {
 /// Non-blob fields (including ordinary binary and nested non-blob structure)
 /// are preserved unchanged.
 pub(crate) fn materialized_schema(schema: &Schema) -> Schema {
-    let fields = schema
-        .fields
-        .iter()
-        .map(|field| BlobHandling::AllBinary.unload_if_needed(field.clone()))
-        .collect();
+    let fields = schema.fields.iter().map(materialized_field).collect();
     Schema {
         fields,
         metadata: schema.metadata.clone(),
     }
+}
+
+pub(crate) fn materialized_field(
+    field: &lance_core::datatypes::Field,
+) -> lance_core::datatypes::Field {
+    BlobHandling::AllBinary.unload_if_needed(field.clone())
 }
 
 fn field_contains_blob_v2(field: &lance_core::datatypes::Field) -> bool {

@@ -107,7 +107,7 @@ void *LanceOpenDatasetInNamespace(
     ClientContext &context, const string &endpoint, const string &table_id,
     const string &bearer_token, const string &api_key, const string &delimiter,
     const string &headers_tsv, string &out_table_uri, optional_idx version = {},
-    const char *tag = nullptr);
+    const char *tag = nullptr, const char *managed_uri = nullptr);
 
 bool TryLanceNamespaceDescribeTable(
     ClientContext &context, const string &endpoint, const string &table_id,
@@ -128,13 +128,14 @@ bool TryLanceListManagedTableTags(ClientContext &context,
                                   LanceStringList &tags);
 class LanceTableEntry;
 
-void FillLanceNamespaceQueryConfig(
-    ClientContext &context, const LanceNamespaceTableConfig &cfg, uint64_t k,
-    bool prefilter, const string &filter, const vector<string> &columns,
-    vector<const char *> &option_key_ptrs,
-    vector<const char *> &option_value_ptrs, vector<const char *> &column_ptrs,
-    string &bearer_token, string &api_key,
-    ::LanceNamespaceQueryConfig &out_config);
+void FillLanceNamespaceQueryConfig(const LanceNamespaceTableConfig &cfg,
+                                   uint64_t k, bool prefilter,
+                                   const string &filter,
+                                   const vector<string> &columns,
+                                   vector<const char *> &option_key_ptrs,
+                                   vector<const char *> &option_value_ptrs,
+                                   vector<const char *> &column_ptrs,
+                                   ::LanceNamespaceQueryConfig &out_config);
 
 string LanceDirectoryNamespaceDatasetUri(const LanceNamespaceTableConfig &cfg);
 

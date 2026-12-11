@@ -70,6 +70,7 @@ void RequireLanceTableDDLAutocommit(ClientContext &context) {
 
 // Mirrored by ErrorCode::NamespaceTableNotFound in rust/error.rs.
 static constexpr int32_t LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND = 57;
+static constexpr int32_t LANCE_FFI_NAMESPACE_PERMISSION_DENIED = 70;
 
 struct LanceDirectoryNamespaceConfig {
   string root;
@@ -517,6 +518,10 @@ static LanceTableSchema LanceTableSchemaFromJson(ClientContext &context,
   return LanceTableSchema::FromArrow(context, root.arrow_schema, arrow_table);
 }
 
+static shared_ptr<LanceRestReadBinding>
+DescribeRestTable(ClientContext &context, const LanceNamespaceTableConfig &cfg,
+                  bool with_schema = true);
+
 class LanceRestNamespaceDefaultGenerator : public LanceTableGenerator {
 public:
   LanceRestNamespaceDefaultGenerator(
@@ -535,41 +540,33 @@ public:
                      LanceTableSchema::Reader read_schema) override {
     const auto &entry_name = entry_name_p.GetIdentifierName();
     auto table_id = AppendRestNamespaceId(namespace_id, entry_name, delimiter);
-    string bearer_token;
-    string api_key;
-    ResolveAuth(context, bearer_token, api_key);
-
-    const char *schema_ptr = nullptr;
-    auto rc = lance_namespace_describe_table_with_schema(
-        endpoint.c_str(), table_id.c_str(),
-        bearer_token.empty() ? nullptr : bearer_token.c_str(),
-        api_key.empty() ? nullptr : api_key.c_str(),
-        delimiter.empty() ? nullptr : delimiter.c_str(),
-        headers_tsv.empty() ? nullptr : headers_tsv.c_str(),
-        read_schema ? &schema_ptr : nullptr);
-    std::unique_ptr<const char, decltype(&lance_free_string)> schema_owner(
-        schema_ptr, lance_free_string);
-    if (rc != 0) {
-      auto code = lance_last_error_code();
-      auto error = LanceFormatErrorSuffix();
-      if (code == LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND) {
-        return nullptr;
-      }
-      throw IOException(
-          "Failed to describe Lance namespace table: " + table_id + error);
+    auto cfg = TableConfig(table_id);
+    auto binding = DescribeRestTable(context, cfg, read_schema != nullptr);
+    if (!binding) {
+      return nullptr;
     }
     if (!read_schema) {
       return MakeNamespaceEntry(entry_name, table_id, LanceTableSchema());
     }
-    if (schema_ptr) {
-      return MakeNamespaceEntry(entry_name, table_id,
-                                LanceTableSchemaFromJson(context, schema_ptr));
+    if (!binding->schema_json.empty()) {
+      return MakeNamespaceEntry(
+          entry_name, table_id,
+          LanceTableSchemaFromJson(context, binding->schema_json));
+    }
+    if (binding->managed && LanceNamespaceQueryTableEnabled(context)) {
+      cfg.read_binding = binding;
+      auto dataset = LanceOpenManagedRead(context, cfg);
+      auto live = read_schema(context, dataset->Handle());
+      live.LoadTableComment(dataset->Handle());
+      return MakeNamespaceEntry(entry_name, table_id, std::move(live));
     }
 
     string table_uri;
     std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-        LanceOpenDatasetInNamespace(context, endpoint, table_id, bearer_token,
-                                    api_key, delimiter, headers_tsv, table_uri),
+        LanceOpenDatasetInNamespace(context, binding->endpoint,
+                                    binding->table_id, binding->bearer_token,
+                                    binding->api_key, binding->delimiter,
+                                    binding->headers_tsv, table_uri),
         lance_close_dataset);
     if (!dataset) {
       auto code = lance_last_error_code();
@@ -665,6 +662,18 @@ private:
                               api_key);
   }
 
+  LanceNamespaceTableConfig TableConfig(const string &table_id) const {
+    LanceNamespaceTableConfig cfg;
+    cfg.kind = LanceNamespaceKind::Rest;
+    cfg.endpoint = endpoint;
+    cfg.table_id = table_id;
+    cfg.delimiter = delimiter;
+    cfg.bearer_token_override = bearer_token_override;
+    cfg.api_key_override = api_key_override;
+    cfg.headers_tsv = headers_tsv;
+    return cfg;
+  }
+
   unique_ptr<CatalogEntry>
   MakeNamespaceEntry(const string &entry_name, const string &table_id,
                      LanceTableSchema live,
@@ -675,16 +684,8 @@ private:
     info.columns = std::move(live.columns);
     info.constraints = std::move(live.constraints);
     info.comment = live.comment;
-    LanceNamespaceTableConfig cfg;
-    cfg.kind = LanceNamespaceKind::Rest;
-    cfg.endpoint = endpoint;
-    cfg.table_id = table_id;
-    cfg.delimiter = delimiter;
-    cfg.bearer_token_override = bearer_token_override;
-    cfg.api_key_override = api_key_override;
-    cfg.headers_tsv = headers_tsv;
     auto entry = make_uniq<LanceTableEntry>(
-        catalog, schema, info, std::move(cfg), std::move(snapshot));
+        catalog, schema, info, TableConfig(table_id), std::move(snapshot));
     entry->SetCoercedColumnNames(std::move(live.coerced_columns));
     entry->SetPhysicalColumnNames(std::move(live.physical_names));
     entry->SetJsonColumnNames(std::move(live.json_columns));
@@ -898,6 +899,21 @@ public:
     return rest_names[&schema];
   }
 
+  shared_ptr<LanceRestReadBinding> RestDescription(ClientContext &context,
+                                                   const string &key) {
+    lock_guard<mutex> guard(rest_lock);
+    auto query_id = context.transaction.GetActiveQuery();
+    if (rest_query_id != query_id) {
+      rest_descriptions.clear();
+      rest_query_id = query_id;
+    }
+    auto &slot = rest_descriptions[key];
+    if (!slot) {
+      slot = make_shared_ptr<LanceRestReadBinding>();
+    }
+    return slot;
+  }
+
   void Pin(const shared_ptr<CatalogEntry> &entry) {
     entries.emplace(entry.get(), entry);
   }
@@ -906,9 +922,14 @@ public:
     directory_names.clear();
     directory_roots.clear();
     rest_names.clear();
+    lock_guard<mutex> guard(rest_lock);
+    rest_descriptions.clear();
   }
 
 private:
+  mutex rest_lock;
+  idx_t rest_query_id = DConstants::INVALID_INDEX;
+  unordered_map<string, shared_ptr<LanceRestReadBinding>> rest_descriptions;
   unordered_map<string, string> directory_roots;
   unordered_map<CatalogEntry *, shared_ptr<CatalogEntry>> entries;
   idx_t snapshot_query_id = DConstants::INVALID_INDEX;
@@ -929,6 +950,177 @@ LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
   } restore{metadata_lookup_context};
   metadata_lookup_context = &context;
   return ResolveLanceDataset(context, input, policy, "lance_tags");
+}
+
+static bool ReadRestDescription(LanceRestReadBinding &binding, bool select_head,
+                                bool with_schema) {
+  LanceNamespaceTableTarget target{
+      binding.endpoint.c_str(),     binding.table_id.c_str(),
+      binding.bearer_token.c_str(), binding.api_key.c_str(),
+      binding.delimiter.c_str(),    binding.headers_tsv.c_str()};
+  const char *schema_ptr = nullptr;
+  const char *uri_ptr = nullptr;
+  bool managed = false;
+  int64_t version = 0;
+  auto rc = lance_namespace_describe_table_with_schema(
+      &target, select_head, with_schema, &schema_ptr, &uri_ptr, &managed,
+      &version);
+  std::unique_ptr<const char, decltype(&lance_free_string)> schema(
+      schema_ptr, lance_free_string),
+      uri(uri_ptr, lance_free_string);
+  if (rc != 0) {
+    auto code = lance_last_error_code();
+    auto error = LanceFormatErrorSuffix();
+    if (code == LANCE_FFI_NAMESPACE_PERMISSION_DENIED) {
+      throw PermissionException("Failed to describe Lance namespace table: " +
+                                binding.table_id + error);
+    }
+    if (code == LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND && !select_head) {
+      return false;
+    }
+    throw IOException("Failed to describe Lance namespace table: " +
+                      binding.table_id + error);
+  }
+  if (select_head &&
+      ((!binding.schema_json.empty() && !schema) ||
+       (uri && !binding.uri.empty() && binding.uri != uri.get()))) {
+    throw IOException(
+        "Namespace table changed while binding its registered version");
+  }
+  if (select_head) {
+    binding.version_schema_json = schema ? schema.get() : "";
+  } else {
+    binding.uri = uri ? uri.get() : "";
+    binding.schema_json = schema ? schema.get() : "";
+    binding.managed = managed;
+  }
+  binding.version = managed ? version : 0;
+  return true;
+}
+
+static shared_ptr<LanceRestReadBinding>
+DescribeRestTable(ClientContext &context, const LanceNamespaceTableConfig &cfg,
+                  bool with_schema) {
+  string bearer_token, api_key;
+  unordered_map<string, Value> overrides;
+  if (!cfg.bearer_token_override.empty()) {
+    overrides["bearer_token"] = Value(cfg.bearer_token_override);
+  }
+  if (!cfg.api_key_override.empty()) {
+    overrides["api_key"] = Value(cfg.api_key_override);
+  }
+  ResolveLanceNamespaceAuth(context, cfg.endpoint, overrides, bearer_token,
+                            api_key);
+  std::unique_ptr<const char, decltype(&lance_free_string)> identity(
+      lance_namespace_request_identity(
+          cfg.endpoint.c_str(), cfg.table_id.c_str(), bearer_token.c_str(),
+          api_key.c_str(), cfg.delimiter.c_str(), cfg.headers_tsv.c_str()),
+      lance_free_string);
+  if (!identity) {
+    throw IOException("Could not identify the Lance REST table" +
+                      LanceFormatErrorSuffix());
+  }
+  auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  auto binding = state->RestDescription(context, string(identity.get()) +
+                                                     (with_schema ? "s" : "t"));
+  std::call_once(binding->describe_once, [&] {
+    binding->endpoint = cfg.endpoint;
+    binding->table_id = cfg.table_id;
+    binding->delimiter = cfg.delimiter;
+    binding->headers_tsv = cfg.headers_tsv;
+    binding->bearer_token = std::move(bearer_token);
+    binding->api_key = std::move(api_key);
+    binding->exists = ReadRestDescription(*binding, false, with_schema);
+  });
+  return binding->exists ? binding : nullptr;
+}
+
+static void BindManagedVersion(const LanceNamespaceTableConfig &cfg) {
+  auto &binding = *cfg.read_binding;
+  std::call_once(binding.version_once, [&] {
+    if (!binding.version) {
+      ReadRestDescription(binding, true, !binding.schema_json.empty());
+    }
+  });
+}
+
+LanceNamespaceTableConfig LanceBindNamespaceRead(ClientContext &context,
+                                                 const LanceTableEntry &table,
+                                                 bool may_delegate) {
+  auto cfg = table.NamespaceConfig();
+  if (cfg.IsRest()) {
+    cfg.read_binding = DescribeRestTable(context, cfg);
+    if (!cfg.read_binding) {
+      throw CatalogException("Lance namespace table no longer exists: " +
+                             cfg.table_id);
+    }
+    auto &binding = *cfg.read_binding;
+    if (binding.managed) {
+      if (!may_delegate) {
+        return cfg;
+      }
+      {
+        lock_guard<mutex> guard(binding.native_lock);
+        if (binding.current_search) {
+          throw TransactionException(
+              "Lance native search started before a delegated read was bound");
+        }
+        binding.may_delegate = true;
+      }
+      BindManagedVersion(cfg);
+      const auto &schema = binding.version_schema_json.empty()
+                               ? binding.schema_json
+                               : binding.version_schema_json;
+      auto live =
+          schema.empty()
+              ? LanceTableSchema::FromDataset(
+                    context, LanceOpenManagedRead(context, cfg)->Handle())
+              : LanceTableSchemaFromJson(context, schema);
+      if (!table.MatchesLiveSchemaState(live)) {
+        throw CatalogException(
+            "Lance table schema changed while binding its registered version");
+      }
+    }
+  }
+  return cfg;
+}
+
+shared_ptr<LanceDatasetCacheEntry>
+LanceOpenManagedRead(ClientContext &context,
+                     const LanceNamespaceTableConfig &cfg,
+                     const shared_ptr<LanceDatasetCacheEntry> &write_pin) {
+  auto &binding = *cfg.read_binding;
+  lock_guard<mutex> guard(binding.native_lock);
+  BindManagedVersion(cfg);
+  if (!binding.native_dataset) {
+    if (binding.uri.empty()) {
+      throw IOException("Missing managed table URI for native Lance read");
+    }
+    string uri;
+    std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
+        LanceOpenDatasetInNamespace(
+            context, binding.endpoint, binding.table_id, binding.bearer_token,
+            binding.api_key, binding.delimiter, binding.headers_tsv, uri,
+            NumericCast<idx_t>(binding.version), nullptr, binding.uri.c_str()),
+        lance_close_dataset);
+    if (!dataset) {
+      if (!uri.empty()) {
+        throw IOException("Managed snapshot has no final registered manifest");
+      }
+      throw IOException("Failed to open registered Lance snapshot: " +
+                        cfg.table_id + LanceFormatErrorSuffix());
+    }
+    binding.native_dataset =
+        make_shared_ptr<LanceDatasetCacheEntry>(dataset.get(), std::move(uri));
+    dataset.release();
+  }
+  if (write_pin && !lance_dataset_matches_managed_snapshot(
+                       write_pin->Handle(), binding.native_dataset->Handle())) {
+    throw TransactionException("Lance write target changed while binding the "
+                               "managed read; retry the statement");
+  }
+  return binding.native_dataset;
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -1279,7 +1471,7 @@ public:
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
     string dataset_path;
     string bearer_token, api_key, table_id_for_ops;
-    LanceNamespaceCreateTarget create_target{};
+    LanceNamespaceTableTarget create_target{};
     vector<string> option_keys;
     vector<string> option_values;
     // For REST namespaces the ticket is taken before any DROP/declaration and
@@ -1668,7 +1860,37 @@ private:
     {
       auto &table = found->second->Cast<LanceTableEntry>();
       try {
-        if (table.IsSchemaStale(*transaction.context, read_schema)) {
+        auto &context = *transaction.context;
+        if (rest_ns && !at_clause && LanceNamespaceQueryTableEnabled(context)) {
+          auto cfg = table.NamespaceConfig();
+          auto binding = DescribeRestTable(context, cfg);
+          if (!binding) {
+            return nullptr;
+          }
+          // A query-only service can supply all binding metadata without
+          // granting storage access. DML checks its target separately.
+          if (!binding->schema_json.empty() &&
+              (binding->managed || binding->uri.empty())) {
+            if (!table.MatchesLiveSchemaState(
+                    LanceTableSchemaFromJson(context, binding->schema_json))) {
+              found->second = shared_ptr<CatalogEntry>(
+                  table_default_generator->CreateDefaultEntry(
+                      context, backend_name, read_schema));
+            }
+          } else if (binding->managed) {
+            cfg.read_binding = binding;
+            auto dataset = LanceOpenManagedRead(context, cfg);
+            if (!table.MatchesLiveSchemaState(
+                    read_schema(context, dataset->Handle()))) {
+              found->second = shared_ptr<CatalogEntry>(
+                  table_default_generator->CreateDefaultEntry(
+                      context, backend_name, read_schema));
+            }
+          } else if (table.IsSchemaStale(context, read_schema)) {
+            found->second =
+                shared_ptr<CatalogEntry>(table.Rebuild(context, read_schema));
+          }
+        } else if (table.IsSchemaStale(*transaction.context, read_schema)) {
           found->second = shared_ptr<CatalogEntry>(
               table.Rebuild(*transaction.context, read_schema));
         }
@@ -2286,7 +2508,7 @@ public:
             }
           }
 
-          LanceNamespaceCreateTarget create_target{
+          LanceNamespaceTableTarget create_target{
               state->endpoint.c_str(),  state->table_id.c_str(),
               bearer_token.c_str(),     api_key.c_str(),
               state->delimiter.c_str(), state->headers_tsv.c_str()};
