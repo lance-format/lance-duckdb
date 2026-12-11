@@ -23,6 +23,13 @@
 
 namespace duckdb {
 
+bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
+  Value enabled;
+  return !context.TryGetCurrentSetting("lance_namespace_query_table",
+                                       enabled) ||
+         enabled.GetValue<bool>();
+}
+
 string LanceConsumeLastError() {
   auto code = lance_last_error_code();
   string message;

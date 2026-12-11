@@ -9,6 +9,7 @@ namespace duckdb {
 
 class LogicalTopN;
 void LancePushdownVersionHistoryTopN(LogicalTopN &top);
+bool LanceNamespaceQueryTableEnabled(ClientContext &context);
 
 string LanceConsumeLastError();
 string LanceFormatErrorSuffix();

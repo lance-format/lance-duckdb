@@ -287,6 +287,7 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
+    filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
     verbose: u8,
@@ -304,6 +305,7 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
         columns_len,
         filter_ir,
         filter_ir_len,
+        filter_sql,
         prefilter,
         use_index,
         verbose,
@@ -333,6 +335,7 @@ fn explain_knn_scan_ir_inner(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
+    filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
     verbose: u8,
@@ -351,35 +354,10 @@ fn explain_knn_scan_ir_inner(
     let distance_type = unsafe { optional_distance_type(distance_type)? };
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    // A null `columns` pointer means "no runtime projection yet" (bind-time
-    // EXPLAIN), whereas a non-null pointer with `columns_len == 0` represents
-    // an empty base-column projection such as `SELECT count(*)`.
-    let projection: Vec<String> = if columns.is_null() {
-        if columns_len != 0 {
-            return Err(FfiError::new(
-                ErrorCode::InvalidArgument,
-                "columns is null with non-zero length",
-            ));
-        }
-        projection::build_knn_projection(&handle.base_projection).to_vec()
-    } else {
-        let mut cols = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-        cols.push(crate::constants::DISTANCE_COLUMN.to_string());
-        cols.push(crate::constants::ROW_ID_COLUMN.to_string());
-        if let Some(filter) = &filter {
-            cols.extend(lance::io::exec::Planner::column_names_in_expr(filter));
-        }
-        cols.sort();
-        cols.dedup();
-        cols
-    };
-
+    let filter_sql = unsafe { optional_cstr_to_str(filter_sql, "filter_sql")? };
     let mut scan = handle.dataset.scan();
     scan.prefilter(prefilter != 0);
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
-    if let Some(filter) = filter {
-        scan.filter_expr(filter);
-    }
     let query = validate_query_vector(handle, vector_column, query, distance_type.as_ref())?;
     scan.nearest(vector_column, query.as_ref(), k_usize)
         .map_err(|err| FfiError::new(ErrorCode::ExplainPlan, format!("knn scan nearest: {err}")))?;
@@ -401,6 +379,34 @@ fn explain_knn_scan_ir_inner(
     }
     scan.use_index(use_index != 0);
     scan.with_row_id();
+    let filter = apply_scanner_filter(
+        &mut scan,
+        filter,
+        filter_sql,
+        ErrorCode::ExplainPlan,
+        "knn filter_sql",
+    )?;
+    // Bind-time EXPLAIN has no projection yet. At execution, an empty
+    // projection (e.g. count(*)) still needs score, row id and filter columns.
+    let projection = if columns.is_null() {
+        if columns_len != 0 {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "columns is null with non-zero length",
+            ));
+        }
+        projection::build_knn_projection(&handle.base_projection).to_vec()
+    } else {
+        let mut projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
+        projection.push(crate::constants::DISTANCE_COLUMN.to_string());
+        projection.push(crate::constants::ROW_ID_COLUMN.to_string());
+        if let Some(filter) = &filter {
+            projection.extend(lance::io::exec::Planner::column_names_in_expr(filter));
+        }
+        projection.sort();
+        projection.dedup();
+        projection
+    };
     scan.disable_scoring_autoprojection();
     scan.project(projection.as_ref())
         .map_err(|err| FfiError::new(ErrorCode::ExplainPlan, format!("knn scan project: {err}")))?;

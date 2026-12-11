@@ -54,7 +54,8 @@ void LanceExtension::Load(ExtensionLoader &loader) {
                             LogicalType::BOOLEAN, Value::BOOLEAN(true));
   config.AddExtensionOption(
       "lance_namespace_query_table",
-      "Route REST namespace table scans through the Lance Namespace "
+      "Route REST namespace scans and current vector and full-text searches "
+      "through the Lance Namespace "
       "query_table API. Disable to open the underlying dataset directly, "
       "e.g. against namespace servers that do not implement query_table",
       LogicalType::BOOLEAN, Value::BOOLEAN(true));
