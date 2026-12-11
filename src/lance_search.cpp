@@ -70,8 +70,8 @@ static bool TryLanceExplainKnn(
     void *dataset, const string &vector_column, const LanceQueryVector &query,
     const vector<string> *projected_columns, uint64_t k, uint64_t nprobes,
     uint64_t refine_factor, uint64_t ef, const string &distance_type,
-    const string *filter_ir, bool prefilter, bool use_index, bool verbose,
-    string &out_plan, string &out_error) {
+    const string *filter_ir, const string &filter_sql, bool prefilter,
+    bool use_index, bool verbose, string &out_plan, string &out_error) {
   out_plan.clear();
   out_error.clear();
 
@@ -112,7 +112,8 @@ static bool TryLanceExplainKnn(
       refine_factor, ef,
       distance_type.empty() ? nullptr : distance_type.c_str(), columns_arg,
       columns_len, filter_ptr, NumericCast<size_t>(filter_len),
-      prefilter ? 1 : 0, use_index ? 1 : 0, verbose ? 1 : 0);
+      filter_sql.empty() ? nullptr : filter_sql.c_str(), prefilter ? 1 : 0,
+      use_index ? 1 : 0, verbose ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -709,6 +710,14 @@ ResolveSearchDataset(ClientContext &context, const Value &target,
                              function_name, at, scope);
 }
 
+static bool UseNamespaceSearch(ClientContext &context,
+                               const LanceTableEntry &table,
+                               optional_ptr<BoundAtClause> version) {
+  return !version && !table.HasBlobColumns() &&
+         (table.NamespaceConfig().IsDirectory() ||
+          LanceNamespaceQueryTableEnabled(context));
+}
+
 static shared_ptr<LanceDatasetCacheEntry>
 OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
                   optional_ptr<BoundAtClause> at, string &display_uri,
@@ -848,7 +857,7 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
     }
     result->vector_column = RequireNamespaceSearchColumn(
         *table, result->vector_column, "lance_vector_search", "vector_column");
-    if (!version && !table->HasBlobColumns()) {
+    if (UseNamespaceSearch(context, *table, version.get())) {
       result->namespace_backed = true;
       result->namespace_config = table->NamespaceConfig();
       result->target = target.Reference();
@@ -1239,8 +1248,9 @@ LanceKnnToString(TableFunctionToStringInput &input) {
           bind_data.dataset, bind_data.vector_column, bind_data.query, nullptr,
           bind_data.k, bind_data.nprobes, bind_data.refine_factor, bind_data.ef,
           bind_data.distance_type,
-          filter_ir_msg.empty() ? nullptr : &filter_ir_msg, bind_data.prefilter,
-          bind_data.use_index, bind_data.explain_verbose, plan, error)) {
+          filter_ir_msg.empty() ? nullptr : &filter_ir_msg,
+          bind_data.namespace_filter, bind_data.prefilter, bind_data.use_index,
+          bind_data.explain_verbose, plan, error)) {
     result["Lance Plan (Bind)"] = plan;
   } else if (!error.empty()) {
     result["Lance Plan Error (Bind)"] = error;
@@ -1313,8 +1323,8 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
           &global_state.native_columns, bind_data.k, bind_data.nprobes,
           bind_data.refine_factor, bind_data.ef, bind_data.distance_type,
           use_filter ? &global_state.lance_filter_ir : nullptr,
-          bind_data.prefilter, bind_data.use_index, bind_data.explain_verbose,
-          plan, error);
+          bind_data.namespace_filter, bind_data.prefilter, bind_data.use_index,
+          bind_data.explain_verbose, plan, error);
       if (ok) {
         global_state.explain_plan = std::move(plan);
       } else {
@@ -1685,7 +1695,7 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
       result->text_column = RequireNamespaceSearchColumn(
           *table, result->text_column, "lance_fts", "text_column");
     }
-    if (!version && !table->HasBlobColumns()) {
+    if (UseNamespaceSearch(context, *table, version.get())) {
       result->namespace_backed = true;
       result->namespace_config = table->NamespaceConfig();
       result->target = target.Reference();

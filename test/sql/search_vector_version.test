@@ -146,6 +146,19 @@ SELECT id FROM lance_vector_search('ns.main.items', 'vec', [0, 0]::FLOAT[2],
 ----
 12
 
+# Both plan surfaces include the named predicate passed to the native scanner.
+query TT
+EXPLAIN (FORMAT JSON) SELECT _distance FROM lance_vector_search('ns.main.items', 'vec', [0,0],
+    version=1, k=1, use_index=false, prefilter=true, filter='id >= 12');
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Plan \(Bind\)": \[[\s\S]*FilterExec: id@[0-9]+ >= 12[\s\S]*
+
+query TT
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT _distance FROM lance_vector_search('ns.main.items', 'vec', [0,0],
+    version=1, k=1, use_index=false, prefilter=true, filter='id >= 12');
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*FilterExec: id@[0-9]+ >= 12[\s\S]*
+
 # Appending keeps id 11 addressable at both versions, but makes id 91 the live nearest neighbor.
 statement ok
 CREATE TABLE ns.main.delete_candidates AS SELECT 11 AS id, [1,0]::FLOAT[2] AS vec;
