@@ -162,7 +162,13 @@ void *lance_open_namespace_version(const char *endpoint, const char *table_id,
                                    const char *bearer_token,
                                    const char *api_key, const char *delimiter,
                                    const char *headers_tsv, void *session,
-                                   int64_t version, const char **out_table_uri);
+                                   int64_t version, const char *tag,
+                                   const char **out_table_uri);
+int32_t lance_namespace_list_tags(const char *endpoint, const char *table_id,
+                                  const char *bearer_token, const char *api_key,
+                                  const char *delimiter,
+                                  const char *headers_tsv, void *session,
+                                  LanceStringList *out_tags);
 const char *
 lance_namespace_request_identity(const char *endpoint, const char *table_id,
                                  const char *bearer_token, const char *api_key,
@@ -274,14 +280,15 @@ const char *lance_dataset_list_field_metadata(void *dataset,
                                               const char *field_path);
 const char *lance_dataset_list_indices(void *dataset);
 
-// Version history. The list functions return tab separated rows:
-// `version, timestamp_micros, tags, timestamp_nanos` and
-// `tag, version, branch, created_micros, updated_micros`.
-const char *lance_dataset_list_versions(void *dataset, bool include_timestamp,
-                                        bool include_tags,
-                                        bool include_timestamp_ns,
-                                        uint64_t recent_count);
-const char *lance_dataset_list_tags(void *dataset);
+// Version rows contain version, timestamp_micros, timestamp_nanos, tag_count
+// and that many tag names. Tag rows contain name, version, branch,
+// created_micros and updated_micros.
+int32_t lance_dataset_list_versions(void *dataset, bool include_timestamp,
+                                    bool include_tags,
+                                    bool include_timestamp_ns,
+                                    uint64_t recent_count,
+                                    LanceStringList *out);
+int32_t lance_dataset_list_tags(void *dataset, LanceStringList *out);
 // Branches are returned as a positional string stream: six fields per branch
 // (name, parent_branch, parent_version, created_micros, manifest_size,
 // metadata_count) followed by that many key/value pairs.

@@ -506,10 +506,12 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
   return true;
 }
 
-void *LanceOpenDatasetInNamespace(
-    ClientContext &context, const string &endpoint, const string &table_id,
-    const string &bearer_token, const string &api_key, const string &delimiter,
-    const string &headers_tsv, string &out_table_uri, optional_idx version) {
+void *
+LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
+                            const string &table_id, const string &bearer_token,
+                            const string &api_key, const string &delimiter,
+                            const string &headers_tsv, string &out_table_uri,
+                            optional_idx version, const char *tag) {
   out_table_uri.clear();
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -525,7 +527,7 @@ void *LanceOpenDatasetInNamespace(
             endpoint.c_str(), table_id.c_str(), bearer_ptr, api_key_ptr,
             delimiter_ptr, headers_ptr, session,
             version.IsValid() ? NumericCast<int64_t>(version.GetIndex()) : 0,
-            &uri_ptr);
+            tag, &uri_ptr);
       });
   if (uri_ptr) {
     out_table_uri = uri_ptr;
@@ -618,6 +620,29 @@ BuildNamespaceAuthOverrideOptions(const string &bearer_token_override,
     options["api_key"] = Value(api_key_override);
   }
   return options;
+}
+
+bool TryLanceListManagedTableTags(ClientContext &context,
+                                  const LanceNamespaceTableConfig &config,
+                                  LanceStringList &tags) {
+  auto overrides = BuildNamespaceAuthOverrideOptions(
+      config.bearer_token_override, config.api_key_override);
+  string token, key;
+  ResolveLanceNamespaceAuth(context, config.endpoint, overrides, token, key);
+  std::unique_ptr<void, decltype(&lance_close_session)> session(
+      LanceCreateSourceSession(context, LanceCreateSourceResolver(context)),
+      lance_close_session);
+  auto rc = lance_namespace_list_tags(
+      config.endpoint.c_str(), config.table_id.c_str(),
+      token.empty() ? nullptr : token.c_str(),
+      key.empty() ? nullptr : key.c_str(), config.delimiter.c_str(),
+      config.headers_tsv.empty() ? nullptr : config.headers_tsv.c_str(),
+      session.get(), &tags);
+  if (rc < 0) {
+    throw IOException("Failed to list tags for Lance namespace table %s%s",
+                      config.table_id, LanceFormatErrorSuffix());
+  }
+  return rc == 0;
 }
 
 void *LanceOpenDirectoryDataset(void *session, const string &root,

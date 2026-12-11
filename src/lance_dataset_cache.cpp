@@ -872,10 +872,10 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetDirectorySnapshot(
 }
 
 string LanceRestVersionKey(ClientContext &context, const string &namespace_key,
-                           idx_t version) {
+                           const string &selector) {
   auto key = "rest-version|" + namespace_key;
   AppendCacheKeyPart(key, LanceNamespaceSecretsFingerprint(context));
-  AppendCacheKeyPart(key, version);
+  AppendCacheKeyPart(key, selector);
   return key;
 }
 

@@ -75,7 +75,7 @@ LookupDatasetTable(ClientContext &context, QualifiedName &name,
                    LanceVersionScope scope) {
   // A two-part string can name an attached table or a relative dataset path.
   // Apply DuckDB's ambiguity check only when the attachment contains a match.
-  if (version && name.Path().size() == 2) {
+  if (name.Path().size() == 2) {
     auto catalog = Catalog::GetCatalogEntry(context, name.Schema());
     if (catalog && IsLanceCatalog(*catalog)) {
       QualifiedName qualified(name.Schema(), Identifier(), name.Name());

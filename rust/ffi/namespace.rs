@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use arrow::ffi::FFI_ArrowSchema;
 use async_trait::async_trait;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::refs::Refs;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::session::Session;
 use lance_core::Error as LanceError;
 use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+    LanceNamespaceStorageOptionsProvider, ObjectStore, StorageOptionsAccessor,
+    StorageOptionsProvider,
 };
 use lance_table::io::commit::{
     external_manifest::ExternalManifestCommitHandler, CommitHandler, ManifestLocation,
 };
+use lance_table_runtime::branch_location::BranchLocation;
 use object_store::path::Path as ObjectPath;
 
 use lance_namespace::models::{
@@ -33,6 +36,7 @@ use crate::error::{
 };
 use crate::runtime;
 
+use super::namespace_tags::ManagedTags;
 use super::session::{record_dataset_open, record_namespace_describe};
 use super::source_resolver::{
     activate_source_resolution_for_session, normalize_s3_uri,
@@ -109,7 +113,7 @@ pub(super) fn build_config(
 struct NamespaceDescribeObservation {
     location: Option<String>,
     has_vended_storage_options: bool,
-    managed_versioning: bool,
+    managed_tags: Option<ManagedTags>,
 }
 
 #[derive(Debug)]
@@ -119,7 +123,7 @@ pub(super) struct RegisteredManifest {
 }
 
 impl RegisteredManifest {
-    fn parse(record: &TableVersion, version: i64) -> Result<Self, String> {
+    pub(super) fn parse(record: &TableVersion, version: i64) -> Result<Self, String> {
         if record.version != version {
             return Err("namespace returned a different version".into());
         }
@@ -130,11 +134,30 @@ impl RegisteredManifest {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| "invalid registered manifest size".to_string())?;
+        if path.extension() != Some("manifest") {
+            let filename = path.filename().unwrap_or_default();
+            let scheme =
+                lance_table::io::commit::ManifestNamingScheme::detect_scheme_staging(filename);
+            let valid = filename
+                .split_once(".manifest-")
+                .is_some_and(|(base, suffix)| {
+                    !suffix.is_empty()
+                        && base.parse::<u64>().is_ok()
+                        && scheme.parse_version(filename) == Some(version as u64)
+                });
+            if !valid {
+                return Err("invalid registered manifest path".into());
+            }
+        }
         Ok(Self { path, size })
     }
 
     pub(super) fn matches(&self, location: &ManifestLocation) -> bool {
         self.path == location.path && self.size.is_none_or(|size| Some(size) == location.size)
+    }
+
+    pub(super) fn is_final(&self) -> bool {
+        self.path.extension() == Some("manifest")
     }
 }
 
@@ -150,6 +173,10 @@ pub(super) enum InitialPublication {
 enum NamespaceSnapshot {
     Latest,
     Storage(i64),
+    PhysicalTags {
+        uri: String,
+        managed: bool,
+    },
     Creating {
         uri: String,
         publication: Arc<Mutex<InitialPublication>>,
@@ -157,6 +184,7 @@ enum NamespaceSnapshot {
     Registered {
         uri: String,
         record: DescribeTableVersionResponse,
+        branch: Option<String>,
     },
 }
 
@@ -190,14 +218,15 @@ impl LanceNamespace for DescribeObservingNamespace {
         &self,
         mut request: DescribeTableRequest,
     ) -> lance_core::Result<DescribeTableResponse> {
+        request.with_table_uri = Some(true);
         if !matches!(self.snapshot, NamespaceSnapshot::Latest) {
             if let NamespaceSnapshot::Storage(version) = self.snapshot {
                 request.version = Some(version);
             }
             request.load_detailed_metadata = Some(false);
-            request.with_table_uri = Some(true);
             request.vend_credentials = Some(true);
         }
+        let table_id = request.id.clone().unwrap_or_default();
         let mut response = self.inner.describe_table(request).await?;
         response.location = response
             .location
@@ -206,17 +235,20 @@ impl LanceNamespace for DescribeObservingNamespace {
             .table_uri
             .map(|table_uri| normalize_s3_uri(&table_uri));
         let managed = response.managed_versioning == Some(true);
-        if !matches!(self.snapshot, NamespaceSnapshot::Latest) {
-            // Lance 14's namespace builder reads only location, which can be
-            // relative when a service supplies a separate complete table URI.
-            if let Some(uri) = &response.table_uri {
-                response.location = Some(uri.clone());
-            }
+        // The native builder reads location. A service can return a relative
+        // location and supply its complete storage address in table_uri.
+        if let Some(uri) = response.table_uri.as_ref().filter(|uri| !uri.is_empty()) {
+            response.location = Some(uri.clone());
         }
-        if let NamespaceSnapshot::Registered { uri, .. } | NamespaceSnapshot::Creating { uri, .. } =
-            &self.snapshot
-        {
-            if !managed || response.location.as_ref() != Some(uri) {
+        let expected = match &self.snapshot {
+            NamespaceSnapshot::Registered { uri, .. } | NamespaceSnapshot::Creating { uri, .. } => {
+                Some((uri, true))
+            }
+            NamespaceSnapshot::PhysicalTags { uri, managed } => Some((uri, *managed)),
+            _ => None,
+        };
+        if let Some((uri, expected_managed)) = expected {
+            if managed != expected_managed || response.location.as_ref() != Some(uri) {
                 return Err(LanceError::io(
                     "namespace table changed while binding a managed snapshot",
                 ));
@@ -225,7 +257,7 @@ impl LanceNamespace for DescribeObservingNamespace {
         let mut prior = self.observation.lock().unwrap();
         if !matches!(self.snapshot, NamespaceSnapshot::Latest)
             && prior.as_ref().is_some_and(|old| {
-                old.location != response.location || old.managed_versioning != managed
+                old.location != response.location || old.managed_tags.is_some() != managed
             })
         {
             return Err(LanceError::io(
@@ -234,7 +266,7 @@ impl LanceNamespace for DescribeObservingNamespace {
         }
         *prior = Some(NamespaceDescribeObservation {
             location: response.location.clone(),
-            managed_versioning: managed,
+            managed_tags: managed.then(|| ManagedTags::new(self.inner.clone(), table_id)),
             has_vended_storage_options: response
                 .storage_options
                 .as_ref()
@@ -247,8 +279,8 @@ impl LanceNamespace for DescribeObservingNamespace {
         &self,
         request: DescribeTableVersionRequest,
     ) -> lance_core::Result<DescribeTableVersionResponse> {
-        if let NamespaceSnapshot::Registered { record, .. } = &self.snapshot {
-            if request.version == Some(record.version.version) && request.branch.is_none() {
+        if let NamespaceSnapshot::Registered { record, branch, .. } = &self.snapshot {
+            if request.version == Some(record.version.version) && request.branch == *branch {
                 // Load exactly the registration already selected for this bind. A
                 // second lookup could return staging and trigger write-side recovery.
                 return Ok(record.clone());
@@ -360,6 +392,15 @@ fn namespace_describe_error(err: LanceError) -> FfiError {
     )
 }
 
+// Only an initial describe returning TableNotFound can trigger DuckDB's
+// retry under a different spelling of a case-sensitive namespace table ID.
+fn after_table_discovery(mut err: FfiError) -> FfiError {
+    if matches!(err.code, ErrorCode::NamespaceTableNotFound) {
+        err.code = ErrorCode::DatasetOpen;
+    }
+    err
+}
+
 async fn describe_namespace_dataset(
     namespace: Arc<dyn LanceNamespace>,
     table_id_segments: Vec<String>,
@@ -380,23 +421,22 @@ async fn describe_namespace_dataset(
     Ok((builder, binding))
 }
 
-async fn load_namespace_builder(
+fn configure_namespace_builder(
     mut builder: DatasetBuilder,
-    observation: NamespaceDescribeObservation,
+    observation: &NamespaceDescribeObservation,
     session: Option<Arc<Session>>,
     session_ptr: *mut c_void,
-) -> FfiResult<DatasetHandle> {
+) -> FfiResult<DatasetBuilder> {
     if let Some(session) = session {
         builder = builder.with_session(session);
     }
 
-    let namespace_managed_versioning = observation.managed_versioning;
     // A non-empty namespace response is authoritative. Static DuckDB
     // secrets only fill the gap when the namespace did not vend options.
     if !observation.has_vended_storage_options {
-        if let Some(location) = observation.location {
+        if let Some(location) = observation.location.as_deref() {
             let fallback =
-                unsafe { resolve_dataset_storage_options_for_session(session_ptr, &location) }
+                unsafe { resolve_dataset_storage_options_for_session(session_ptr, location) }
                     .map_err(|err| {
                         FfiError::new(
                             ErrorCode::DatasetOpen,
@@ -408,18 +448,28 @@ async fn load_namespace_builder(
             }
         }
     }
+    Ok(builder)
+}
+
+async fn load_namespace_builder(
+    builder: DatasetBuilder,
+    observation: NamespaceDescribeObservation,
+    session: Option<Arc<Session>>,
+    session_ptr: *mut c_void,
+) -> FfiResult<DatasetHandle> {
+    let builder = configure_namespace_builder(builder, &observation, session, session_ptr)?;
     let dataset = builder.load().await.map_err(|err| {
-        FfiError::new(
+        after_table_discovery(FfiError::new(
             namespace_error_code(&err, ErrorCode::DatasetOpen),
             format!("namespace dataset open: {err}"),
-        )
+        ))
     })?;
     unsafe {
         activate_source_resolution_for_session(session_ptr, &dataset);
     }
     record_dataset_open();
     Ok(DatasetHandle {
-        namespace_managed_versioning,
+        managed_tags: observation.managed_tags,
         ..DatasetHandle::new(Arc::new(dataset))
     })
 }
@@ -1204,8 +1254,7 @@ pub unsafe extern "C" fn lance_namespace_drop_table(
     }
 }
 
-/// Describe a table with `load_detailed_metadata=true` and return the schema
-/// as a JSON string. This avoids opening the dataset from S3.
+/// Catalog lookup requests the schema only when the caller needs to bind columns.
 fn describe_table_with_schema_inner(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1213,43 +1262,32 @@ fn describe_table_with_schema_inner(
     api_key: *const c_char,
     delimiter: *const c_char,
     headers_tsv: *const c_char,
+    include_schema: bool,
 ) -> FfiResult<Option<String>> {
-    let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
-    let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
-    let delimiter = unsafe { optional_cstr_to_string(delimiter, "delimiter")? };
-    let bearer_token = unsafe { optional_cstr_to_string(bearer_token, "bearer_token")? };
-    let api_key = unsafe { optional_cstr_to_string(api_key, "api_key")? };
-    let headers_tsv = unsafe { optional_cstr_to_string(headers_tsv, "headers_tsv")? };
+    // SAFETY: the calling FFI operation keeps every C string live.
+    let connection = unsafe {
+        parse_namespace_connection(
+            endpoint,
+            table_id,
+            bearer_token,
+            api_key,
+            delimiter,
+            headers_tsv,
+        )
+    }?;
+    let namespace = build_namespace(&connection);
+    runtime::block_on(async move {
+        let resp = namespace
+            .describe_table(DescribeTableRequest {
+                id: Some(connection.namespace_parts),
+                with_table_uri: Some(true),
+                load_detailed_metadata: Some(include_schema),
+                ..Default::default()
+            })
+            .await
+            .map_err(namespace_describe_error)?;
 
-    let delimiter = delimiter.unwrap_or_else(|| "$".to_string());
-    let namespace = build_config(
-        endpoint,
-        bearer_token.as_deref(),
-        api_key.as_deref(),
-        headers_tsv.as_deref(),
-    )
-    .delimiter(delimiter.clone())
-    .build();
-
-    let schema_json = runtime::block_on(async move {
-        let mut req = DescribeTableRequest::new();
-        // FIX: split the qualified id into its namespace segments (see describe_table_info_inner).
-        req.id = Some(
-            table_id
-                .split(delimiter.as_str())
-                .map(|s| s.to_string())
-                .collect(),
-        );
-        req.with_table_uri = Some(true);
-        req.load_detailed_metadata = Some(true);
-        let resp = namespace.describe_table(req).await.map_err(|err| {
-            FfiError::new(
-                namespace_error_code(&err, ErrorCode::NamespaceDescribeTable),
-                format!("namespace describe_table: {err}"),
-            )
-        })?;
-
-        let Some(schema) = resp.schema else {
+        let Some(schema) = resp.schema.filter(|_| include_schema) else {
             return Ok(None);
         };
 
@@ -1260,9 +1298,7 @@ fn describe_table_with_schema_inner(
             )
         })
     })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))??;
-
-    Ok(schema_json)
+    .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
 }
 
 #[no_mangle]
@@ -1288,6 +1324,7 @@ pub unsafe extern "C" fn lance_namespace_describe_table_with_schema(
         api_key,
         delimiter,
         headers_tsv,
+        !out_schema_json.is_null(),
     ) {
         Ok(Some(schema_json)) => {
             clear_last_error();
@@ -1370,12 +1407,15 @@ async fn open_registered_version(
     table_id: Vec<String>,
     uri: String,
     version: i64,
+    branch: Option<String>,
+    allow_storage_fallback: bool,
     session_ptr: *mut c_void,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
     let record = namespace
         .describe_table_version(DescribeTableVersionRequest {
             id: Some(table_id.clone()),
             version: Some(version),
+            branch: branch.clone(),
             ..Default::default()
         })
         .await
@@ -1387,24 +1427,15 @@ async fn open_registered_version(
         })?;
     let registered = RegisteredManifest::parse(&record.version, version)
         .map_err(|message| FfiError::new(ErrorCode::DatasetOpen, message))?;
-    let path = &registered.path;
-    if path.extension() != Some("manifest") {
-        let filename = path.filename().unwrap_or_default();
-        if let Some((base, suffix)) = filename.split_once(".manifest-") {
-            let scheme =
-                lance_table::io::commit::ManifestNamingScheme::detect_scheme_staging(filename);
-            if !suffix.is_empty()
-                && base.parse::<u64>().is_ok()
-                && scheme.parse_version(filename) == Some(version as u64)
-            {
-                // Older registries expose Lance staging names. Native recovery
-                // can issue a COPY. Preserve their storage-only read.
-                return Ok((None, uri));
-            }
+    if !registered.is_final() {
+        // Older registries expose Lance staging names. Native recovery can
+        // issue a COPY. Preserve their existing numeric storage-only read.
+        if allow_storage_fallback {
+            return Ok((None, uri));
         }
         return Err(FfiError::new(
             ErrorCode::DatasetOpen,
-            "invalid registered manifest path",
+            "tag registration points to a pending manifest",
         ));
     }
     let (builder, binding) = describe_namespace_dataset(
@@ -1413,21 +1444,23 @@ async fn open_registered_version(
         NamespaceSnapshot::Registered {
             uri: uri.clone(),
             record,
+            branch: branch.clone(),
         },
     )
     .await?;
     // SAFETY: the calling FFI operation keeps the optional session live.
     let snapshot_session = unsafe { session_ptr.cast::<super::types::SessionHandle>().as_ref() }
         .map(super::snapshot_cache::snapshot_session);
-    let handle = load_namespace_builder(
-        builder.with_version(version as u64),
-        binding,
-        snapshot_session,
-        session_ptr,
-    )
-    .await?;
+    let builder = match branch.as_deref() {
+        Some(branch) => builder.with_branch(branch, Some(version as u64)),
+        None => builder.with_version(version as u64),
+    };
+    let handle = load_namespace_builder(builder, binding, snapshot_session, session_ptr).await?;
     let location = handle.dataset.manifest_location();
-    if handle.dataset.version_id() != version as u64 || !registered.matches(location) {
+    if handle.dataset.version_id() != version as u64
+        || handle.dataset.manifest.branch != branch
+        || !registered.matches(location)
+    {
         return Err(FfiError::new(
             ErrorCode::DatasetOpen,
             format!("opened manifest does not match the registration for version {version}"),
@@ -1436,21 +1469,145 @@ async fn open_registered_version(
     Ok((Some(handle), uri))
 }
 
+/// Resolve a table's manifest authority without requesting the current schema.
+async fn snapshot_discovery(
+    namespace: &dyn LanceNamespace,
+    table_id: &[String],
+) -> FfiResult<DescribeTableResponse> {
+    record_namespace_describe();
+    namespace
+        .describe_table(DescribeTableRequest {
+            id: Some(table_id.to_vec()),
+            with_table_uri: Some(true),
+            load_detailed_metadata: Some(false),
+            ..Default::default()
+        })
+        .await
+        .map_err(namespace_describe_error)
+}
+
+fn snapshot_uri(discovery: DescribeTableResponse) -> Option<String> {
+    discovery
+        .table_uri
+        .filter(|uri| !uri.is_empty())
+        .or_else(|| discovery.location.filter(|uri| !uri.is_empty()))
+        .map(|uri| normalize_s3_uri(&uri))
+}
+
+/// A physical tag is a root reference. Reading it needs storage access but
+/// does not need the current dataset's schema, manifest, or data files.
+async fn physical_tag_refs(
+    namespace: Arc<dyn LanceNamespace>,
+    table_id: Vec<String>,
+    uri: &str,
+    session: Option<Arc<Session>>,
+    session_ptr: *mut c_void,
+) -> FfiResult<Option<(Arc<ObjectStore>, Refs)>> {
+    let (builder, binding) = describe_namespace_dataset(
+        namespace,
+        table_id,
+        NamespaceSnapshot::PhysicalTags {
+            uri: uri.to_owned(),
+            managed: true,
+        },
+    )
+    .await?;
+    let builder = configure_namespace_builder(builder, &binding, session, session_ptr)?;
+    let (store, path, handler) = match builder.build_object_store().await {
+        Ok(parts) => parts,
+        Err(err) if super::namespace_tags::storage_access_denied(&err) => return Ok(None),
+        Err(err) => {
+            return Err(FfiError::new(
+                ErrorCode::DatasetOpen,
+                format!("namespace tag storage: {err}"),
+            ))
+        }
+    };
+    let refs = Refs::new(
+        store.clone(),
+        handler,
+        BranchLocation {
+            path,
+            uri: uri.to_owned(),
+            branch: None,
+        },
+    );
+    Ok(Some((store, refs)))
+}
+
+/// List the authorized tags of a managed REST table without opening its HEAD.
+/// Returns 1 for storage-managed tables, 0 for a managed result, and -1 on error.
+///
+/// # Safety
+/// Inputs must be valid C strings or null. The optional session remains live
+/// for the call, and `out` is writable storage for a `LanceStringList`.
+#[no_mangle]
+pub unsafe extern "C" fn lance_namespace_list_tags(
+    endpoint: *const c_char,
+    table_id: *const c_char,
+    bearer_token: *const c_char,
+    api_key: *const c_char,
+    delimiter: *const c_char,
+    headers: *const c_char,
+    session: *mut c_void,
+    out: *mut LanceStringList,
+) -> i32 {
+    let result = (|| {
+        // SAFETY: the caller keeps strings and the optional session live.
+        let (connection, handle) = unsafe {
+            (
+                parse_namespace_connection(
+                    endpoint,
+                    table_id,
+                    bearer_token,
+                    api_key,
+                    delimiter,
+                    headers,
+                )?,
+                optional_session_handle(session)?,
+            )
+        };
+        runtime::block_on(async {
+            let namespace = Arc::new(build_namespace(&connection));
+            let table_id = connection.namespace_parts;
+            let discovery = snapshot_discovery(namespace.as_ref(), &table_id).await?;
+            if discovery.managed_versioning != Some(true) {
+                return Ok(None);
+            }
+            let authority = ManagedTags::new(namespace.clone(), table_id.clone());
+            let mut tags = authority.catalog_tags().await?;
+            if let Some(uri) = snapshot_uri(discovery) {
+                if let Some((_, refs)) =
+                    physical_tag_refs(namespace, table_id, &uri, handle, session).await?
+                {
+                    authority.overlay_physical(&mut tags, &refs).await?;
+                }
+            }
+            Ok(Some(super::versions::tag_fields(tags)))
+        })
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+    })();
+    let unmanaged = matches!(result, Ok(None));
+    // SAFETY: out is the writable list storage promised by this function's contract.
+    let rc = unsafe { export_string_list(result.map(Option::unwrap_or_default), out) };
+    if rc == 0 && unmanaged {
+        1
+    } else {
+        rc
+    }
+}
+
 async fn open_namespace_version(
     connection: NamespaceConnection,
     session: Option<Arc<Session>>,
     session_ptr: *mut c_void,
     version: i64,
+    tag: Option<&str>,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
     let namespace = Arc::new(build_namespace(&connection));
-    if version == 0 {
-        let handle = load_dataset_from_namespace(
-            namespace,
-            connection.namespace_parts,
-            session,
-            session_ptr,
-        )
-        .await?;
+    let table_id = connection.namespace_parts;
+    if version == 0 && tag.is_none() {
+        let handle = load_dataset_from_namespace(namespace, table_id, session, session_ptr).await?;
         let uri = handle.dataset.uri().to_owned();
         return Ok((Some(handle), uri));
     }
@@ -1462,43 +1619,102 @@ async fn open_namespace_version(
     }
     // Managed servers may expose fixed versions only through their registry.
     // A lightweight routing request avoids asking either authority to load HEAD.
-    record_namespace_describe();
-    let discovery = namespace
-        .describe_table(DescribeTableRequest {
-            id: Some(connection.namespace_parts.clone()),
-            with_table_uri: Some(true),
-            load_detailed_metadata: Some(false),
-            ..Default::default()
-        })
-        .await
-        .map_err(namespace_describe_error)?;
-    if discovery.managed_versioning == Some(true) {
-        let uri = discovery
-            .table_uri
-            .or(discovery.location)
-            .filter(|uri| !uri.is_empty())
-            .ok_or_else(|| {
-                FfiError::new(
-                    ErrorCode::NamespaceDescribeTable,
-                    "missing managed table URI",
-                )
-            })?;
+    let discovery = snapshot_discovery(namespace.as_ref(), &table_id).await?;
+    open_discovered_snapshot(
+        namespace,
+        table_id,
+        discovery,
+        version,
+        tag,
+        session,
+        session_ptr,
+    )
+    .await
+    .map_err(after_table_discovery)
+}
+
+async fn open_discovered_snapshot(
+    namespace: Arc<dyn LanceNamespace>,
+    table_id: Vec<String>,
+    discovery: DescribeTableResponse,
+    version: i64,
+    tag: Option<&str>,
+    session: Option<Arc<Session>>,
+    session_ptr: *mut c_void,
+) -> FfiResult<(Option<DatasetHandle>, String)> {
+    let managed = discovery.managed_versioning == Some(true);
+    let uri = snapshot_uri(discovery).ok_or_else(|| {
+        FfiError::new(
+            ErrorCode::NamespaceDescribeTable,
+            "missing namespace table URI",
+        )
+    });
+    if managed {
+        let uri = uri?;
+        let (branch, version) = if let Some(tag) = tag {
+            let authority = ManagedTags::new(namespace.clone(), table_id.clone());
+            match authority.resolve(tag).await? {
+                Some(target) => target,
+                None => {
+                    let (store, refs) = physical_tag_refs(
+                        namespace.clone(),
+                        table_id.clone(),
+                        &uri,
+                        session,
+                        session_ptr,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        FfiError::new(ErrorCode::DatasetOpen, "access to physical tags denied")
+                    })?;
+                    super::versions::physical_tag_target(&refs, &store, tag).await?
+                }
+            }
+        } else {
+            (None, version)
+        };
         return open_registered_version(
             namespace,
-            connection.namespace_parts,
-            normalize_s3_uri(&uri),
+            table_id,
+            uri,
             version,
+            branch,
+            tag.is_none(),
             session_ptr,
         )
         .await;
     }
-    let (builder, binding) = describe_namespace_dataset(
-        namespace,
-        connection.namespace_parts,
-        NamespaceSnapshot::Storage(version),
-    )
-    .await?;
-    if binding.managed_versioning {
+    if let Some(tag) = tag {
+        let uri = uri?;
+        let (builder, binding) = describe_namespace_dataset(
+            namespace,
+            table_id,
+            NamespaceSnapshot::PhysicalTags {
+                uri: uri.clone(),
+                managed: false,
+            },
+        )
+        .await?;
+        let handle = load_namespace_builder(builder, binding, session, session_ptr).await?;
+        // An unmanaged namespace may expose a branch URI. Use its loaded
+        // branch location to find the dataset root that owns the tag.
+        let snapshot = async {
+            let target = super::versions::resolve_tag(&handle.dataset, tag).await?;
+            handle.dataset.checkout_version(target).await
+        }
+        .await
+        .map_err(|err| {
+            FfiError::new(
+                ErrorCode::DatasetOpen,
+                format!("checkout dataset reference: {err}"),
+            )
+        })?;
+        return Ok((Some(handle.with_dataset(snapshot)), uri));
+    }
+    let (builder, binding) =
+        describe_namespace_dataset(namespace, table_id, NamespaceSnapshot::Storage(version))
+            .await?;
+    if binding.managed_tags.is_some() {
         return Err(FfiError::new(
             ErrorCode::NamespaceDescribeTable,
             "namespace table changed to managed versioning while binding a storage snapshot",
@@ -1531,9 +1747,10 @@ pub unsafe extern "C" fn lance_open_namespace_version(
     headers: *const c_char,
     session: *mut c_void,
     version: i64,
+    tag: *const c_char,
     out_uri: *mut *const c_char,
 ) -> *mut c_void {
-    if version != 0 && out_uri.is_null() {
+    if (version != 0 || !tag.is_null()) && out_uri.is_null() {
         set_last_error(
             ErrorCode::InvalidArgument,
             "missing namespace version URI output",
@@ -1559,8 +1776,22 @@ pub unsafe extern "C" fn lance_open_namespace_version(
                 optional_session_handle(session)?,
             )
         };
-        runtime::block_on(open_namespace_version(connection, handle, session, version))
-            .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+        // SAFETY: the optional tag is a live C string for the duration of this call.
+        let tag = if tag.is_null() {
+            None
+        } else {
+            Some(unsafe { cstr_to_str(tag, "tag")? })
+        };
+        if tag.is_some() && version != 0 {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "expected either a tag or a numeric version",
+            ));
+        }
+        runtime::block_on(open_namespace_version(
+            connection, handle, session, version, tag,
+        ))
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
     })();
     match result {
         Ok((dataset, uri)) => {
@@ -1601,6 +1832,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace(
             headers,
             ptr::null_mut(),
             0,
+            ptr::null(),
             out_uri,
         )
     }
@@ -1628,6 +1860,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
             headers,
             session,
             0,
+            ptr::null(),
             out_uri,
         )
     }
@@ -1787,7 +2020,7 @@ fn namespace_checkout_latest_if_stale_inner(
             location.as_deref() == Some(cached_uri) || table_uri.as_deref() == Some(cached_uri);
 
         if !location_matches
-            || response.managed_versioning.unwrap_or(false) != handle.namespace_managed_versioning
+            || response.managed_versioning.unwrap_or(false) != handle.managed_tags.is_some()
         {
             // A new manifest authority can point at a different snapshot at
             // the same URI. Rebuild using the namespace's current binding.

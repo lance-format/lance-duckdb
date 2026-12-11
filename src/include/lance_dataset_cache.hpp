@@ -70,7 +70,7 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetDirectorySnapshot(
     const BoundAtClause &at, bool pinned_only);
 
 string LanceRestVersionKey(ClientContext &context, const string &namespace_key,
-                           idx_t version);
+                           const string &selector);
 shared_ptr<LanceDatasetCacheEntry>
 LanceGetPinnedSnapshot(ClientContext &context, const string &key);
 void LancePinSnapshot(ClientContext &context, const string &key,

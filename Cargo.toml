@@ -31,6 +31,7 @@ lance-linalg = "15.0.0"
 lance-namespace = "15.0.0"
 lance-namespace-impls = { version = "15.0.0", features = ["rest"] }
 lance-table = "15.0.0"
+lance-table-runtime = "15.0.0"
 object_store = "0.14.2"
 
 arrow = { version = "59.2.0", features = ["ffi"] }

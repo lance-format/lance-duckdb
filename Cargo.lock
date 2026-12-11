@@ -4054,6 +4054,7 @@ dependencies = [
  "lance-namespace",
  "lance-namespace-impls",
  "lance-table",
+ "lance-table-runtime",
  "object_store 0.14.2",
  "rand 0.8.5",
  "roaring",
