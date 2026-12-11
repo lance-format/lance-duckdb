@@ -14,6 +14,7 @@
   "metadata": {
     "stage": "dev",
     "note": "line1\tline2\nnext",
-    "owner": "etl"
+    "owner": "etl",
+    "nul\u0000key": "before\u0000after"
   }
 }

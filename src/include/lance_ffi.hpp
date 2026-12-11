@@ -44,6 +44,7 @@ typedef struct LanceExecContext {
 typedef struct LanceStringList {
   const char **items;
   size_t count;
+  const size_t *lengths;
 } LanceStringList;
 
 typedef struct LanceSourceResolverCallbacks {

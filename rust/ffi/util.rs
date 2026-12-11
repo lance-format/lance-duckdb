@@ -37,8 +37,11 @@ pub(crate) type FfiResult<T> = Result<T, FfiError>;
 pub struct LanceStringList {
     pub items: *mut *const c_char,
     pub count: usize,
+    pub lengths: *mut usize,
 }
 
+/// Export each value as a boxed byte slice with its own length, so embedded NULs
+/// cross the boundary unchanged. No C string is involved in the transfer.
 pub(crate) unsafe fn write_string_list(
     values: Vec<String>,
     out: *mut LanceStringList,
@@ -51,55 +54,44 @@ pub(crate) unsafe fn write_string_list(
     }
 
     unsafe {
-        ptr::write_unaligned(
-            out,
-            LanceStringList {
-                items: ptr::null_mut(),
-                count: 0,
-            },
-        );
+        ptr::write_unaligned(out, empty_string_list());
     }
-
-    // Build all CString values before transferring ownership. If a value
-    // contains NUL, the ordinary Vec drop releases every string already built.
-    let strings = values
-        .into_iter()
-        .enumerate()
-        .map(|(idx, value)| {
-            CString::new(value).map_err(|_| {
-                FfiError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("string list item {idx} contains NUL"),
-                )
-            })
-        })
-        .collect::<FfiResult<Vec<_>>>()?;
-
-    let count = strings.len();
-    if strings.is_empty() {
-        unsafe {
-            ptr::write_unaligned(
-                out,
-                LanceStringList {
-                    items: ptr::null_mut(),
-                    count: 0,
-                },
-            );
-        }
+    if values.is_empty() {
         return Ok(());
     }
 
-    let pointers = strings
-        .into_iter()
-        .map(|value| value.into_raw() as *const c_char)
-        .collect::<Vec<_>>();
-    let mut boxed = pointers.into_boxed_slice();
-    let items = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    unsafe {
-        ptr::write_unaligned(out, LanceStringList { items, count });
+    let count = values.len();
+    let mut pointers = Vec::with_capacity(count);
+    let mut lengths = Vec::with_capacity(count);
+    for value in values {
+        let mut bytes = value.into_bytes().into_boxed_slice();
+        lengths.push(bytes.len());
+        pointers.push(bytes.as_mut_ptr() as *const c_char);
+        std::mem::forget(bytes);
     }
+    let mut items = pointers.into_boxed_slice();
+    let mut lens = lengths.into_boxed_slice();
+    unsafe {
+        ptr::write_unaligned(
+            out,
+            LanceStringList {
+                items: items.as_mut_ptr(),
+                count,
+                lengths: lens.as_mut_ptr(),
+            },
+        );
+    }
+    std::mem::forget(items);
+    std::mem::forget(lens);
     Ok(())
+}
+
+fn empty_string_list() -> LanceStringList {
+    LanceStringList {
+        items: ptr::null_mut(),
+        count: 0,
+        lengths: ptr::null_mut(),
+    }
 }
 
 pub(crate) unsafe fn export_string_list(
@@ -114,13 +106,7 @@ pub(crate) unsafe fn export_string_list(
 
     // Every call starts with a valid empty output, including all error paths.
     unsafe {
-        ptr::write_unaligned(
-            out,
-            LanceStringList {
-                items: ptr::null_mut(),
-                count: 0,
-            },
-        );
+        ptr::write_unaligned(out, empty_string_list());
     }
 
     match result.and_then(|values| unsafe { write_string_list(values, out) }) {
@@ -142,18 +128,22 @@ pub unsafe extern "C" fn lance_free_string_list(list: *mut LanceStringList) {
     }
 
     let list = unsafe { &mut *list };
-    if !list.items.is_null() {
+    if !list.items.is_null() && !list.lengths.is_null() {
         let items = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(list.items, list.count)) };
-        for item in items.iter().copied() {
+        let lengths =
+            unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(list.lengths, list.count)) };
+        for (item, len) in items.iter().copied().zip(lengths.iter().copied()) {
             if !item.is_null() {
                 unsafe {
-                    drop(CString::from_raw(item as *mut c_char));
+                    drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                        item as *mut u8,
+                        len,
+                    )));
                 }
             }
         }
     }
-    list.items = ptr::null_mut();
-    list.count = 0;
+    unsafe { ptr::write_unaligned(list, empty_string_list()) };
 }
 
 pub(crate) fn to_c_string(s: impl AsRef<str>) -> CString {

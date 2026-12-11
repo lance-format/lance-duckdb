@@ -6,7 +6,7 @@ require lance
 
 # Fixture: test/data/branch_catalog_fixture.lance, regenerate with
 # test/scripts/gen_branch_catalog_fixture.py (requires pylance + pyarrow).
-# Main has versions 1..2; dev carries three metadata keys and the nested
+# Main has versions 1..2; dev carries four metadata keys and the nested
 # feature/new-model branch is created from dev and carries one.
 
 query T
@@ -58,11 +58,11 @@ FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'de
 etl	dev	NULL
 
 # Keys are emitted in a deterministic order, not the fixture's insertion order.
-query T
-SELECT map_keys(metadata) FROM lance_branches('test/data/branch_catalog_fixture.lance')
-WHERE branch = 'dev';
+query I
+SELECT map_keys(metadata) = ['note', 'nul' || chr(0) || 'key', 'owner', 'stage']
+FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'dev';
 ----
-[note, owner, stage]
+1
 
 # A tab and a newline in a metadata value survive the C++/Rust boundary.
 query I
@@ -70,6 +70,15 @@ SELECT metadata['note'] = 'line1' || chr(9) || 'line2' || chr(10) || 'next'
 FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'dev';
 ----
 1
+
+# Embedded NULs in both a key and a value cross the private FFI boundary
+# losslessly; a NUL-terminated string list would fail the whole query here.
+query II
+SELECT metadata['nul' || chr(0) || 'key'] = 'before' || chr(0) || 'after',
+       length(map_keys(metadata))
+FROM lance_branches('test/data/branch_catalog_fixture.lance') WHERE branch = 'dev';
+----
+1	4
 
 query T
 SELECT metadata['stage'] FROM lance_branches('test/data/branch_catalog_fixture.lance')
