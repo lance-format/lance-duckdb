@@ -31,6 +31,7 @@ use super::blob::{
     plan_blob_conversions, BlobColumnConversion, BlobColumnTarget, BlobWriteContext, IngestWindow,
     SourceOptionsMap,
 };
+use super::namespace::{InitialPublication, LanceNamespaceCreateTarget};
 use super::session::record_commit;
 use super::stored_type::{cast_to_stored, needs_stored_cast, stored_field};
 use super::util::{
@@ -83,6 +84,7 @@ struct WriterHandle {
     input_schema: SchemaRef,
     data_type: DataType,
     state: Mutex<WriterState>,
+    publication: Option<Arc<Mutex<InitialPublication>>>,
 }
 
 struct WriterResult(Box<lance::dataset::transaction::Transaction>);
@@ -625,11 +627,11 @@ fn convert_list_array_to_fixed_size(
 /// like a create.
 fn existing_dataset_context(
     path: &str,
-    storage_options: &HashMap<String, String>,
+    store_params: &ObjectStoreParams,
     must_resolve: bool,
 ) -> FfiResult<Option<(Schema, String, bool)>> {
     let builder = lance::dataset::builder::DatasetBuilder::from_uri(path)
-        .with_storage_options(storage_options.clone());
+        .with_store_params(store_params.clone());
     let loaded = runtime::block_on(builder.load());
     let dataset = match loaded {
         Ok(Ok(dataset)) => dataset,
@@ -1181,6 +1183,7 @@ fn spawn_writer_thread(
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_open_writer_with_storage_options(
+    namespace_target: *const LanceNamespaceCreateTarget,
     path: *const c_char,
     mode: *const c_char,
     option_keys: *const *const c_char,
@@ -1199,6 +1202,7 @@ pub unsafe extern "C" fn lance_open_writer_with_storage_options(
 ) -> *mut c_void {
     match open_writer_inner(
         WriterKind::Committed,
+        unsafe { namespace_target.as_ref() },
         path,
         mode,
         option_keys,
@@ -1246,6 +1250,7 @@ pub unsafe extern "C" fn lance_open_uncommitted_writer_with_storage_options(
 ) -> *mut c_void {
     match open_writer_inner(
         WriterKind::Uncommitted,
+        None,
         path,
         mode,
         option_keys,
@@ -1302,6 +1307,7 @@ fn parse_data_storage_version_arg(
 #[allow(clippy::too_many_arguments)]
 fn open_writer_inner(
     kind: WriterKind,
+    namespace_target: Option<&LanceNamespaceCreateTarget>,
     path: *const c_char,
     mode: *const c_char,
     option_keys: *const *const c_char,
@@ -1318,7 +1324,6 @@ fn open_writer_inner(
     blob_columns_len: usize,
     ingest_batch_budget: u64,
 ) -> FfiResult<WriterHandle> {
-    let path = unsafe { cstr_to_str(path, "path")? }.to_string();
     let mode = unsafe { cstr_to_str(mode, "mode")? };
 
     if schema.is_null() {
@@ -1374,7 +1379,7 @@ fn open_writer_inner(
         .map_err(|message| FfiError::new(ErrorCode::DatasetWriteOpen, message))?;
     let mut schema: SchemaRef = std::sync::Arc::new(Schema::new(fields.clone()));
 
-    let write_mode = WriteMode::try_from(mode).map_err(|err| {
+    let mut write_mode = WriteMode::try_from(mode).map_err(|err| {
         FfiError::new(
             ErrorCode::DatasetWriteOpen,
             format!("invalid write mode '{mode}': {err}"),
@@ -1389,13 +1394,40 @@ fn open_writer_inner(
     let mut existing_schema = None;
     let mut existing_version = None;
     let mut existing_stable_row_ids = None;
+    let (path, credentials, commit_handler, publication) = match namespace_target {
+        Some(target) => {
+            let declared = target.declare()?;
+            if declared.commit_handler.is_some() {
+                write_mode = WriteMode::Create;
+            }
+            (
+                declared.uri,
+                declared.credentials,
+                declared.commit_handler,
+                declared.publication,
+            )
+        }
+        None => (
+            unsafe { cstr_to_str(path, "path")? }.to_owned(),
+            None,
+            None,
+            None,
+        ),
+    };
+    let store_params = ObjectStoreParams {
+        storage_options_accessor: credentials.or_else(|| {
+            (!storage_options.is_empty())
+                .then(|| Arc::new(StorageOptionsAccessor::with_static_options(storage_options)))
+        }),
+        ..Default::default()
+    };
     let appends = matches!(write_mode, WriteMode::Append);
     // An existing dataset keeps its stable row id setting, so an append
     // resolves it and an overwrite that requests one checks it. An overwrite
     // without a request leaves the setting to Lance and needs no load.
     if appends || (stable_row_ids.is_some() && matches!(write_mode, WriteMode::Overwrite)) {
         if let Some((existing, version, stable)) =
-            existing_dataset_context(&path, &storage_options, stable_row_ids.is_some())?
+            existing_dataset_context(&path, &store_params, stable_row_ids.is_some())?
         {
             existing_stable_row_ids = Some(stable);
             if appends {
@@ -1482,15 +1514,9 @@ fn open_writer_inner(
         flags.to_vec()
     };
 
-    let mut store_params = ObjectStoreParams::default();
-    if !storage_options.is_empty() {
-        store_params.storage_options_accessor = Some(Arc::new(
-            StorageOptionsAccessor::with_static_options(storage_options),
-        ));
-    }
-
     let params = WriteParams {
         mode: write_mode,
+        commit_handler,
         max_rows_per_file,
         max_rows_per_group,
         max_bytes_per_file,
@@ -1565,6 +1591,7 @@ fn open_writer_inner(
     }
 
     Ok(WriterHandle {
+        publication,
         input_schema: schema.clone(),
         data_type,
         state: Mutex::new(WriterState {
@@ -1789,25 +1816,48 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
         .finish()
         .map_err(|e| FfiError::new(ErrorCode::DatasetWriteFinish, e))?
         .0;
-    let (path, store_params, session, stable_row_ids) = {
+    let (path, params) = {
         let guard = handle
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            guard.path.clone(),
-            guard.params.store_params.clone().unwrap_or_default(),
-            guard.params.session.clone(),
-            guard.params.enable_stable_row_ids,
-        )
+        (guard.path.clone(), guard.params.clone())
     };
     let mut builder = CommitBuilder::new(path.as_str())
-        .with_store_params(store_params)
-        .use_stable_row_ids(stable_row_ids);
-    if let Some(session) = session {
+        .with_store_params(params.store_params.unwrap_or_default())
+        .use_stable_row_ids(params.enable_stable_row_ids);
+    if let Some(handler) = params.commit_handler {
+        // A competing first version must win without rebasing CREATE as an overwrite.
+        builder = builder.with_commit_handler(handler).with_max_retries(0);
+    }
+    if let Some(session) = params.session {
         builder = builder.with_session(session);
     }
-    match runtime::block_on(builder.execute(*txn)) {
+    let outcome = runtime::block_on(builder.execute(*txn));
+    if let Some(publication) = &handle.publication {
+        let publication = publication.lock().unwrap();
+        match &*publication {
+            InitialPublication::Failed(message) => return Err(FfiError::new(
+                ErrorCode::DatasetWriteFinish,
+                format!("namespace create_table_version: {message}; check the catalog before retrying CREATE"),
+            )),
+            InitialPublication::Conflict(registered) => {
+                if let Ok(Ok(dataset)) = &outcome {
+                    // Lance may recover from the canonical path when the catalog's object is missing.
+                    let recovered = dataset.manifest_location();
+                    if recovered.version != 1 || !registered.as_ref().is_some_and(|record| record.matches(recovered)) {
+                        return Err(FfiError::new(ErrorCode::DatasetWriteFinish,
+                            "could not confirm CREATE at the registered manifest"));
+                    }
+                }
+            }
+            InitialPublication::Pending if matches!(&outcome, Ok(Ok(_))) => {
+                return Err(FfiError::new(ErrorCode::DatasetWriteFinish, "initial version was not submitted to the catalog"));
+            }
+            _ => {}
+        }
+    }
+    match outcome {
         Ok(Ok(_)) => {
             record_commit();
             Ok(())
@@ -2706,6 +2756,7 @@ mod lifecycle_tests {
                 super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
             let mut writer = open_writer_inner(
                 kind,
+                None,
                 path.as_ptr(),
                 c"create".as_ptr(),
                 ptr::null(),
@@ -2794,6 +2845,7 @@ mod lifecycle_tests {
             super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
         let mut writer = open_writer_inner(
             WriterKind::Committed,
+            None,
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -2876,6 +2928,7 @@ mod lifecycle_tests {
             super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
+            None,
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -2937,6 +2990,7 @@ mod lifecycle_tests {
             super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
+            None,
             path.as_ptr(),
             c"create".as_ptr(),
             ptr::null(),
@@ -3054,6 +3108,7 @@ mod lifecycle_tests {
             super::super::util::schema_to_ffi_arrow_schema(append_batch.schema().as_ref()).unwrap();
         let mut writer = open_writer_inner(
             WriterKind::Uncommitted,
+            None,
             path.as_ptr(),
             c"append".as_ptr(),
             ptr::null(),
@@ -3125,6 +3180,7 @@ mod lifecycle_tests {
             super::super::util::schema_to_ffi_arrow_schema(batch.schema().as_ref()).unwrap();
         let mut writer = open_writer_inner(
             kind,
+            None,
             path.as_ptr(),
             mode.as_ptr(),
             ptr::null(),

@@ -1250,6 +1250,8 @@ public:
         GetCreateTableDataStorageVersionOption(create_info);
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
     string dataset_path;
+    string bearer_token, api_key, table_id_for_ops;
+    LanceNamespaceCreateTarget create_target{};
     vector<string> option_keys;
     vector<string> option_values;
     // For REST namespaces the ticket is taken before any DROP/declaration and
@@ -1267,8 +1269,6 @@ public:
         overrides["api_key"] = Value(rest_ns->api_key_override);
       }
 
-      string bearer_token;
-      string api_key;
       ResolveLanceNamespaceAuth(context, rest_ns->endpoint, overrides,
                                 bearer_token, api_key);
 
@@ -1281,7 +1281,6 @@ public:
         throw IOException("Failed to list tables from Lance namespace: " +
                           (list_error.empty() ? "unknown error" : list_error));
       }
-      string table_id_for_ops;
       auto exists = FindRestNamespaceTableId(
           rest_ns->namespace_id, create_info.GetTableName().GetIdentifierName(),
           rest_ns->delimiter, discovered, table_id_for_ops);
@@ -1311,20 +1310,10 @@ public:
         }
       }
 
-      string create_error;
-      if (!TryLanceNamespaceCreateEmptyTable(
-              context, rest_ns->endpoint, table_id_for_ops, bearer_token,
-              api_key, rest_ns->delimiter, rest_ns->headers_tsv, dataset_path,
-              option_keys, option_values, create_error)) {
-        throw IOException(
-            "Failed to create Lance table via namespace: " +
-            (create_error.empty() ? "unknown error" : create_error));
-      }
-      if (dataset_path.empty()) {
-        throw IOException(
-            "Failed to create Lance table via namespace: empty location");
-      }
-      dataset_path = LanceNormalizeS3Scheme(dataset_path);
+      create_target = {
+          rest_ns->endpoint.c_str(),  table_id_for_ops.c_str(),
+          bearer_token.c_str(),       api_key.c_str(),
+          rest_ns->delimiter.c_str(), rest_ns->headers_tsv.c_str()};
     } else {
       if (!IsSafeDatasetTableName(
               create_info.GetTableName().GetIdentifierName())) {
@@ -1410,7 +1399,7 @@ public:
     }
 
     auto *writer = lance_open_writer_with_storage_options(
-        dataset_path.c_str(), mode.c_str(),
+        rest_ns ? &create_target : nullptr, dataset_path.c_str(), mode.c_str(),
         key_ptrs.empty() ? nullptr : key_ptrs.data(),
         value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size(),
         LANCE_DEFAULT_MAX_ROWS_PER_FILE, LANCE_DEFAULT_MAX_ROWS_PER_GROUP,
@@ -1420,7 +1409,8 @@ public:
         blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size(),
         LanceBlobIngestBatchBudget(context));
     if (!writer) {
-      throw IOException("Failed to open Lance writer: " + dataset_path +
+      throw IOException("Failed to open Lance writer: " +
+                        (rest_ns ? table_id_for_ops : dataset_path) +
                         LanceFormatErrorSuffix());
     }
     auto rc = lance_writer_finish(writer);
@@ -2141,9 +2131,6 @@ public:
           int8_t enable_stable_row_ids = LANCE_STABLE_ROW_IDS_UNSPECIFIED;
 
           string table_id;
-          string open_path;
-          vector<string> option_keys;
-          vector<string> option_values;
 
           vector<string> column_names;
           vector<LogicalType> column_types;
@@ -2254,26 +2241,10 @@ public:
             }
           }
 
-          string create_error;
-          if (!TryLanceNamespaceCreateEmptyTable(
-                  context, state->endpoint, state->table_id, bearer_token,
-                  api_key, state->delimiter, state->headers_tsv,
-                  state->open_path, state->option_keys, state->option_values,
-                  create_error)) {
-            throw IOException(
-                "Failed to create Lance table via namespace: " +
-                (create_error.empty() ? "unknown error" : create_error));
-          }
-          if (state->open_path.empty()) {
-            throw IOException(
-                "Failed to create Lance table via namespace: empty location");
-          }
-          state->open_path = LanceNormalizeS3Scheme(state->open_path);
-
-          vector<const char *> key_ptrs;
-          vector<const char *> value_ptrs;
-          BuildStorageOptionPointerArrays(
-              state->option_keys, state->option_values, key_ptrs, value_ptrs);
+          LanceNamespaceCreateTarget create_target{
+              state->endpoint.c_str(),  state->table_id.c_str(),
+              bearer_token.c_str(),     api_key.c_str(),
+              state->delimiter.c_str(), state->headers_tsv.c_str()};
 
           const char *data_storage_version_ptr =
               state->data_storage_version.empty()
@@ -2283,10 +2254,8 @@ public:
           // The writer is opened in GetGlobalSinkState and finished in
           // Finalize; the global state owns the ticket across both.
           state->writer = lance_open_writer_with_storage_options(
-              state->open_path.c_str(), state->writer_mode.c_str(),
-              key_ptrs.empty() ? nullptr : key_ptrs.data(),
-              value_ptrs.empty() ? nullptr : value_ptrs.data(),
-              state->option_keys.size(), LANCE_DEFAULT_MAX_ROWS_PER_FILE,
+              &create_target, nullptr, state->writer_mode.c_str(), nullptr,
+              nullptr, 0, LANCE_DEFAULT_MAX_ROWS_PER_FILE,
               LANCE_DEFAULT_MAX_ROWS_PER_GROUP,
               LANCE_DEFAULT_MAX_BYTES_PER_FILE, data_storage_version_ptr,
               state->enable_stable_row_ids, LanceGetSessionHandle(context),
@@ -2295,7 +2264,7 @@ public:
               blob_flags.size(), LanceBlobIngestBatchBudget(context));
           if (!state->writer) {
             throw IOException("Failed to open Lance writer: " +
-                              state->open_path + LanceFormatErrorSuffix());
+                              state->table_id + LanceFormatErrorSuffix());
           }
 
           return std::move(state);
