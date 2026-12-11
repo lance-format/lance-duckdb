@@ -46,6 +46,20 @@ true
 
 # Plain EXPLAIN does not execute prewarm. A subsequent execution resolves the current snapshot.
 statement ok
+ATTACH '{TEST_DIR}' AS warm_catalog (TYPE LANCE);
+
+query I
+CALL lance_prewarm_index('warm_catalog.main.prewarm', 'vectors');
+----
+true
+
+statement ok
+EXPLAIN SELECT * FROM lance_prewarm_index('warm_catalog.main.prewarm', 'missing');
+
+statement ok
+PREPARE warm_attached AS SELECT * FROM lance_prewarm_index('warm_catalog.main.prewarm', 'words_idx');
+
+statement ok
 EXPLAIN SELECT * FROM lance_prewarm_index('{TEST_DIR}/prewarm.lance', 'missing');
 
 statement ok
@@ -55,12 +69,22 @@ statement ok
 DROP INDEX words_idx ON '{TEST_DIR}/prewarm.lance';
 
 statement error
+EXECUTE warm_attached;
+----
+Catalog Error: Failed to prewarm Lance index
+
+statement error
 EXECUTE warm;
 ----
 Catalog Error: Failed to prewarm Lance index (Lance error: Lance index not found: name=words_idx
 
 statement ok
 CREATE INDEX words_idx ON '{TEST_DIR}/prewarm.lance' (words) USING INVERTED;
+
+query I
+EXECUTE warm_attached;
+----
+true
 
 query I
 EXECUTE warm;

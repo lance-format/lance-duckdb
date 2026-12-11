@@ -1042,19 +1042,30 @@ SHOW INDEXES ON 'path/to/dataset.lance';
 
 ```sql
 CALL lance_prewarm_index('s3://bucket/docs.lance', 'vec_idx');
+CALL lance_prewarm_index('ns.main.docs', 'vec_idx');
 ```
 
-Pass two strings, the dataset path or URI and the case-sensitive index name.
-For an attached table, use its underlying dataset path. The call targets only
-the current committed snapshot, resolved at execution. It returns one row
-with `success BOOLEAN` set to `true` when Lance finishes prewarming. A missing
-index raises a catalog error.
+Pass a dataset path, URI or attached Lance table name and the case-sensitive
+index name. The call opens the current committed snapshot at execution. For a
+managed REST table it uses the registered snapshot and namespace credentials.
+It returns one row with `success BOOLEAN` set to `true` when Lance finishes
+prewarming. A missing index raises a catalog error.
+If a relative path also names a table, prefix it with `./` to select the path.
 
 Lance applies the default prewarm for the index type. For example, full-text
 prewarming caches posting lists. A phrase query may still fetch positions.
-Connections to the same DuckDB database share the cache for local searches.
-Entries can be evicted. Namespace-delegated searches use the service's cache.
-Prewarming preserves the dataset version.
+The cache belongs to the DuckDB database instance in the calling process.
+Connections to that instance can reuse it when they search the dataset directly.
+For ordinary unversioned vector and full-text searches on tables without Blob
+columns, cache reuse depends on the attachment.
+
+- On a **REST attachment**, set `lance_namespace_query_table = false` to search locally and
+  reuse the warmed cache. With the default setting (`true`), the REST service
+  executes the search using its own cache.
+- On a **directory attachment**, these searches run in a separate Lance session under either
+  setting. Prewarming the attached table benefits local dataset reads only.
+
+Entries can be evicted. Prewarming preserves the dataset version.
 
 ### `DROP INDEX`
 
