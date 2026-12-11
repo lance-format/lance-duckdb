@@ -103,7 +103,7 @@ Failed to open version 3
 
 # Keep Lance's escaped field path intact in both overloads.
 statement ok
-COPY (SELECT id, struct_pack("vec.v1" := vec) AS embedding, body FROM (VALUES
+COPY (SELECT id, struct_pack("vec.v1" := vec, words := 'nested ' || id::VARCHAR) AS embedding, body FROM (VALUES
     (11, [15,0]::UTINYINT[2], 'orchid'), (12, [3,0]::UTINYINT[2], 'orchid seed')
 ) t(id, vec, body)) TO '{TEST_DIR}/binary_docs.lance' (FORMAT lance);
 
@@ -111,7 +111,27 @@ statement ok
 CREATE INDEX binary_text ON '{TEST_DIR}/binary_docs.lance' (body) USING INVERTED;
 
 statement ok
+CREATE INDEX nested_text ON '{TEST_DIR}/binary_docs.lance' (embedding.words) USING INVERTED;
+
+statement ok
 COPY (SELECT 91 AS id) TO '{TEST_DIR}/binary_docs.lance' (FORMAT lance, mode 'overwrite');
+
+query II
+SELECT id, _distance FROM lance_vector_search('ns.main.binary_docs', 'embedding.`vec.v1`',
+    [15,0]::UTINYINT[2], k = 2, version = 3) ORDER BY id;
+----
+11	0
+12	2
+
+query I
+SELECT id FROM lance_fts('ns.main.binary_docs', 'embedding.words', '12', version = 3);
+----
+12
+
+query I
+SELECT count(*) FROM lance_fts('ns.main.binary_docs', 'body', '12', version = 3);
+----
+0
 
 query II
 SELECT h.id, h._distance

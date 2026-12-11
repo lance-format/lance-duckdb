@@ -341,12 +341,12 @@ Signature: `lance_vector_search(uri, vector_column, query_vector, ...)`
 Positional arguments:
 - `uri` (VARCHAR): Dataset root path, object store URI (e.g. `s3://...`), or an attached Lance table name.
 - `vector_column` (VARCHAR): Vector column name.
-- `query_vector`: Non-empty query vector. `FLOAT[dim]` / `DOUBLE[dim]` are preferred; `FLOAT[]` / `DOUBLE[]` are also accepted and cast to float32. To pass a `UTINYINT[]` or `UTINYINT[dim]` query, use a dataset path, an object store URI, or a directory-attached table with an explicit `version`. Binary vector columns use Hamming distance. On floating-point columns, UINT8 follows the ordinary numeric cast to float32.
+- `query_vector`: Non-empty query vector. `FLOAT[dim]` / `DOUBLE[dim]` are preferred; `FLOAT[]` / `DOUBLE[]` are also accepted and cast to float32. To pass a `UTINYINT[]` or `UTINYINT[dim]` query, use a dataset path, an object store URI, or an attached table with a numeric `version` or a supported named reference. Binary vector columns use Hamming distance. On floating-point columns, UINT8 follows the ordinary numeric cast to float32.
 
 For a multi-vector column such as `FLOAT[dim][]`, a dataset path or URI also accepts a nested query such as `[[1, 0], [0, 1]]::FLOAT[][]`. Each inner vector represents one query token and must have the column's dimension. The search returns one row per matching document. For exact cosine MaxSim, set `distance_type = 'cosine'` and `use_index = false`. The distance sums each query token's smallest cosine distance to any token in the document. With `use_index = true`, Lance selects an eligible index. If `distance_type` is omitted, an indexed query uses the index metric and an exact search uses its native default.
 
 Named parameters:
-- `version` (optional): Select a snapshot by positive integer in the `BIGINT` range, or by a case-sensitive Lance reference such as `'tag:release'`, `'branch:dev'` or `'branch:dev:3'`. Dataset paths, object store URIs and directory-attached names such as `'ns.main.items'` support this option. The vector index, output columns, row IDs and distances come from that snapshot. A new statement resolves a tag or branch head again. Omit the option to search the current version. An unavailable snapshot or a versioned search of a managed REST table raises an error.
+- `version` (optional): A positive integer in the `BIGINT` range selects the same snapshot as `AT (VERSION => n)` on an attached table. Numeric REST searches require direct access to that snapshot regardless of `lance_namespace_query_table`. Paths, object store URIs and directory-attached names also accept case-sensitive references such as `'tag:release'`, `'branch:dev'` or `'branch:dev:3'`. The snapshot supplies the index, output columns, row IDs and distances. Omit `version` to search the current table. A new statement resolves a named reference again.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage when available.
 - `nprobs` (BIGINT, optional): Number of IVF partitions to probe when using a vector index. Must be > 0. Only affects IVF-based vector indices.
@@ -409,7 +409,7 @@ Positional arguments:
 - `query` (VARCHAR): Query string, or a structured query in the two-argument form.
 
 Named parameters:
-- `version` (optional): Select a numeric version, tag or branch of a dataset path, object store URI or directory-attached table, as in `lance_vector_search`. Both FTS signatures use that snapshot's text columns, index and term statistics to compute `_score`. Omit it to search the current version. Managed REST tables reject this option.
+- `version` (optional): Uses the same numeric versions and named references as `lance_vector_search`. Both FTS signatures compute `_score` using the selected snapshot's text columns, index and term statistics. Omit `version` to search the current table.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
 - `filter` (VARCHAR, optional): Filter expression for an attached Lance table.
@@ -468,13 +468,13 @@ Signatures:
 Positional arguments:
 - `uri` (VARCHAR): Dataset root path, object store URI (e.g. `s3://...`), or an attached Lance table name.
 - `vector_column` (VARCHAR): Vector column name.
-- `query_vector`: Non-empty query vector. `FLOAT[dim]` / `DOUBLE[dim]` are preferred; `FLOAT[]` / `DOUBLE[]` are also accepted and cast to float32. To pass a `UTINYINT[]` or `UTINYINT[dim]` query, use a dataset path, an object store URI, or a directory-attached table with an explicit `version`. Binary vector columns use Hamming distance. On floating-point columns, UINT8 follows the ordinary numeric cast to float32.
+- `query_vector`: Non-empty query vector. `FLOAT[dim]` / `DOUBLE[dim]` are preferred; `FLOAT[]` / `DOUBLE[]` are also accepted and cast to float32. To pass a `UTINYINT[]` or `UTINYINT[dim]` query, use a dataset path, an object store URI, or an attached table with a numeric `version` or a supported named reference. Binary vector columns use Hamming distance. On floating-point columns, UINT8 follows the ordinary numeric cast to float32.
 - For a multi-vector column such as `FLOAT[dim][]`, either signature accepts a nested query such as `[[1, 0], [0, 1]]::FLOAT[][]`. Each query token must have the column's dimension. For exact cosine MaxSim, set `distance_type = 'cosine'` and `use_index = false`. With an eligible cosine index, omitting the metric uses that index's cosine distances. Fusion uses the resulting document distance in `_distance`.
 - `text_column` (VARCHAR): Text column name.
 - `query` (VARCHAR): Query string, or a structured query in the four-argument form.
 
 Named parameters:
-- `version` (optional): Select a numeric version, tag or branch of a dataset path, object store URI or directory-attached table, as in `lance_vector_search`. Vector and text retrieval, fusion and output rows all use that snapshot. Omit it to search the current version. An unavailable snapshot or a versioned search of a managed REST table raises an error.
+- `version` (optional): Uses the same numeric versions and named references as `lance_vector_search`. Vector and text retrieval, fusion and output rows all use the selected snapshot. Omit `version` to search the current table.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `nprobs` (BIGINT, optional): Number of IVF partitions to probe when using a vector index. Must be > 0. Only affects IVF-based vector indices.
 - `refine_factor` (BIGINT, optional): Refine factor for the vector branch. Must be > 0.
