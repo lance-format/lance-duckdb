@@ -227,7 +227,7 @@ FROM lance_vector_search(
   k = 1
 );
 ----
-Invalid Input Error: lance_vector_search UINT8 query vectors require a dataset path, URI or directory-attached table with an explicit version
+Invalid Input Error: lance_vector_search UINT8 query vectors require a dataset path, URI or attached table with a supported explicit version
 
 statement error
 SELECT id
@@ -240,4 +240,4 @@ FROM lance_hybrid_search(
   k = 1
 );
 ----
-Invalid Input Error: lance_hybrid_search UINT8 query vectors require a dataset path, URI or directory-attached table with an explicit version
+Invalid Input Error: lance_hybrid_search UINT8 query vectors require a dataset path, URI or attached table with a supported explicit version

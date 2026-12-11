@@ -294,6 +294,10 @@ static string RequireNamespaceSearchColumn(const LanceTableEntry &table,
       return physical;
     }
   }
+  if (table.IsHistorical()) {
+    // Lance resolves nested and escaped field paths against the pinned schema.
+    return column;
+  }
   throw InvalidInputException(function_name + " requires " + argument_name +
                               " to name an existing column on " +
                               "namespace-backed table: " + column);
@@ -694,6 +698,18 @@ BindSearchVersion(const TableFunctionBindInput &input) {
                                   Value::UBIGINT(version));
 }
 
+static LanceResolvedDataset
+ResolveSearchDataset(ClientContext &context, const Value &target,
+                     const string &function_name,
+                     optional_ptr<BoundAtClause> at) {
+  auto scope = at && LanceTableEntry::IsNumericAtVersion(*at)
+                   ? LanceVersionScope::ALL_NAMESPACES
+                   : LanceVersionScope::DIRECTORY;
+  return ResolveLanceDataset(context, target,
+                             LanceResolvePolicy::FALLBACK_TO_PATH,
+                             function_name, at, scope);
+}
+
 static bool UseNamespaceSearch(ClientContext &context,
                                const LanceTableEntry &table,
                                optional_ptr<BoundAtClause> version) {
@@ -826,9 +842,8 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
   }
 
   auto version = BindSearchVersion(input);
-  auto target = ResolveLanceDataset(context, input.inputs[0],
-                                    LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_vector_search", version.get());
+  auto target = ResolveSearchDataset(context, input.inputs[0],
+                                     "lance_vector_search", version.get());
   auto table = target.table;
   if (table && result->query.token_width) {
     throw InvalidInputException("lance_vector_search multi-vector queries "
@@ -838,7 +853,7 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
     if (result->query.is_uint8 && !version) {
       throw InvalidInputException(
           "lance_vector_search UINT8 query vectors require a dataset path, "
-          "URI or directory-attached table with an explicit version");
+          "URI or attached table with a supported explicit version");
     }
     result->vector_column = RequireNamespaceSearchColumn(
         *table, result->vector_column, "lance_vector_search", "vector_column");
@@ -1672,9 +1687,8 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
   }
 
   auto version = BindSearchVersion(input);
-  auto target = ResolveLanceDataset(context, input.inputs[0],
-                                    LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_fts", version.get());
+  auto target = ResolveSearchDataset(context, input.inputs[0], "lance_fts",
+                                     version.get());
   auto table = target.table;
   if (table && table->IsNamespaceBacked()) {
     if (!structured_query) {
@@ -1777,14 +1791,13 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
   result->vector_query =
       ParseQueryVector(input.inputs[2], "lance_hybrid_search");
   auto version = BindSearchVersion(input);
-  auto target = ResolveLanceDataset(context, input.inputs[0],
-                                    LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "lance_hybrid_search", version.get());
+  auto target = ResolveSearchDataset(context, input.inputs[0],
+                                     "lance_hybrid_search", version.get());
   if (!version && target.table && target.table->IsNamespaceBacked() &&
       result->vector_query.is_uint8) {
     throw InvalidInputException(
         "lance_hybrid_search UINT8 query vectors require a dataset path, "
-        "URI or directory-attached table with an explicit version");
+        "URI or attached table with a supported explicit version");
   }
   result->dataset_entry =
       OpenSearchDataset(context, target, version.get(), result->file_path,

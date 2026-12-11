@@ -131,6 +131,20 @@ def main() -> None:
         config_unmanaged = Path(tmp) / "config_unmanaged.lance"
         shutil.copytree(dataset_b, config_unmanaged)
         version_lookups: list[int] = []
+        indexed = Path(tmp) / "indexed.lance"
+        search_fixture = REPO_ROOT / "test/data/search_test_data.lance"
+        shutil.copytree(search_fixture, indexed)
+        duckdb(f"LOAD '{args.extension}'; COPY (SELECT 99 AS id) TO '{indexed}' (FORMAT lance, mode 'overwrite');")
+        search_manifest = Path(tmp) / "indexed-v3.manifest"
+        (indexed / "_versions/3.manifest").rename(search_manifest)
+        search_record = {
+            "version": 3,
+            "manifest_path": str(search_manifest.resolve()).lstrip("/"),
+            "manifest_size": search_manifest.stat().st_size,
+        }
+        search_lookups: list[int] = []
+        search_queries: list[str] = []
+        deny_search = False
         version_creates: list[tuple[str, dict[str, object]]] = []
         registry_head = {
             "version": 3,
@@ -197,6 +211,29 @@ def main() -> None:
                     response = {"location": dataset_a}
                 elif "/default$config_unmanaged/" in path and path.endswith("/describe"):
                     response = {"location": str(config_unmanaged.resolve()), "schema": SCHEMA}
+                elif "/default$indexed/" in path and path.endswith("/version/describe"):
+                    version = json.loads(body)["version"]
+                    search_lookups.append(version)
+                    if deny_search:
+                        status, response = 403, {"code": 403, "error": "Forbidden", "message": "search access denied"}
+                    elif version != 3:
+                        status, response = 404, {"code": 11, "error": "search version not registered"}
+                    else:
+                        response = {"version": search_record}
+                elif "/default$indexed/" in path and path.endswith("/version/list"):
+                    search_queries.append(path)
+                    response = {"versions": [search_record]}
+                elif "/default$indexed/" in path and path.endswith("/describe"):
+                    response = {
+                        "location": "relative/unusable",
+                        "table_uri": indexed.resolve().as_uri(),
+                        "managed_versioning": True,
+                    }
+                    if json.loads(body).get("load_detailed_metadata"):
+                        status, response = 500, {"code": 500, "error": "unreadable current search schema"}
+                elif "/default$indexed/" in path and path.endswith("/query"):
+                    search_queries.append(path)
+                    status, response = 403, {"code": 403, "error": "current search denied"}
                 elif "/default$authority/" in path and path.endswith("/version/create"):
                     version_creates.append((path, json.loads(body)))
                     status, response = 403, {
@@ -294,11 +331,43 @@ def main() -> None:
                 f"COPY (SELECT 1) TO '{media_published}'; EXECUTE latest_blob; EXECUTE fixed_blob;",
                 "1|0|616C706861|2049\n2|0|616C706861|2049\n1|0|616C706861|2049",
             )
-            duckdb(
-                attach + "SELECT * FROM lance_hybrid_search('ns.main.CasePair', 'vec', "
-                "[0,0]::FLOAT[2], 'text', 'orchid', version=1);",
-                expected_error="Search by version requires a dataset path, URI or directory-attached Lance table",
+            vector = "'vec', [1,0,0,0]::FLOAT[4]"
+            term = "'text', 'puppy'"
+            searches = (
+                ("lance_vector_search", vector, "h._distance"),
+                ("lance_fts", term, "h._score"),
+                ("lance_hybrid_search", f"{vector}, {term}", "h._distance,h._score,h._hybrid_score"),
             )
+            for function, args_sql, scores in searches:
+                values = f"list(row(h.id,h.text,h._rowid,{scores}) ORDER BY h.id)"
+                for push_query in ("true", "false"):
+                    search_lookups.clear()
+                    duckdb(
+                        attach + mount("alias") + f"SET lance_namespace_query_table={push_query}; "
+                        f"SELECT (SELECT {values} FROM {function}('{search_fixture}',{args_sql},version=3,k=2) h) = "
+                        f"(SELECT {values} FROM {function}('ns.main.indexed',{args_sql},version=3,k=2) h "
+                        "JOIN alias.main.indexed t AT (VERSION => 3) ON (h.id,h._rowid)=(t.id,t.rowid));",
+                        "true",
+                    )
+                    if search_lookups != [3] or search_queries:
+                        raise RuntimeError(f"Unexpected search requests: {search_lookups}, {search_queries}")
+            search = f"SELECT count(*) FROM lance_fts('ns.main.indexed',{term},version="
+            duckdb(attach + search + "4)", expected_error="search version not registered")
+            if args.library:
+                with binding_connections(args.library) as (sql, _, _):
+                    sql(mount("ns"))
+                    sql("PREPARE hits AS " + search + "3)")
+                    assert sql("EXECUTE hits", 1) == [2]
+                    deny_search = True
+                    try:
+                        sql("EXECUTE hits")
+                    except RuntimeError as error:
+                        if "Forbidden" not in str(error):
+                            raise
+                    else:
+                        raise RuntimeError("Prepared search reused a denied version")
+                    finally:
+                        deny_search = False
             for push_query in ("true", "false"):
                 fixed_requests.clear()
                 duckdb(
