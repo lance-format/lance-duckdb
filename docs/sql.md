@@ -266,8 +266,10 @@ FROM lance_read_blob_ranges(
 
 Positional arguments:
 
-- `dataset` (VARCHAR): Dataset root path or object store URI. Storage
-  credentials resolve through the same secrets and session as scans.
+- `dataset` (VARCHAR): An attached table name such as `'ns.main.media'`,
+  a dataset root path or an object store URI. An attached table uses the same
+  namespace, credentials and version resolution as a scan. Use an explicit
+  relative path such as `'./media.lance'` if its name also identifies a table.
 - `column` (VARCHAR): A top-level blob column.
 - `version` (BIGINT): Dataset version to pin. `NULL` means the latest version
   and is only allowed for `row_id` requests against a dataset whose manifest

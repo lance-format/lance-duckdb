@@ -48,8 +48,10 @@ def main() -> None:
         default=REPO_ROOT / "build" / "release" / "extension" / "lance" / "lance.duckdb_extension",
     )
     args = parser.parse_args()
+    args.duckdb = (REPO_ROOT / args.duckdb).resolve()
+    args.extension = (REPO_ROOT / args.extension).resolve()
 
-    def duckdb(sql: str, expected: str | None = None, *, expected_error: str | None = None) -> None:
+    def duckdb(sql: str, expected: str | None = None, *, expected_error: str | None = None, cwd=REPO_ROOT) -> None:
         result = subprocess.run(
             [
                 str(args.duckdb),
@@ -60,7 +62,7 @@ def main() -> None:
                 "-c",
                 sql,
             ],
-            cwd=REPO_ROOT,
+            cwd=cwd,
             text=True,
             capture_output=True,
             timeout=120,
@@ -92,6 +94,29 @@ def main() -> None:
         fixed_requests = []
         fixed_managed = False
         fixed_denied = False
+        media = Path(tmp) / "media.lance"
+        shutil.copytree(REPO_ROOT / "test/data/blob_range_stable_fixture.lance", media)
+        shutil.copytree(REPO_ROOT / "test/data/blob_range_fixture.lance", Path(tmp) / "ns.main.media")
+        duckdb(
+            f"LOAD '{args.extension}'; ATTACH '{tmp}' AS local_ns (TYPE LANCE); "
+            "ALTER TABLE local_ns.media SET ('fixture.marker' = 'v2');"
+        )
+        media_v1 = Path(tmp) / "registered-media-v1.manifest"
+        (media / "_versions" / f"{2**64 - 2:020}.manifest").rename(media_v1)
+        media_v2 = media / "_versions" / f"{2**64 - 3:020}.manifest"
+        media_published = Path(tmp) / "media-published.csv"
+        media_denied = False
+        media_allow_current = False
+        media_lookups = []
+
+        def media_record(version):
+            path = media_v1 if version == 1 else media_v2
+            return {
+                "version": version,
+                "manifest_path": path.resolve().as_posix().lstrip("/"),
+                "manifest_size": path.stat().st_size,
+            }
+
         swapped = False
         managed_flip = False
         casepair_exists = True
@@ -122,7 +147,22 @@ def main() -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 path = unquote(urlparse(self.path).path)
                 status = 200
-                if "/default$historical/" in path and path.endswith("/describe"):
+                if path.endswith("/default$media/version/describe"):
+                    version = json.loads(body)["version"]
+                    media_lookups.append(version)
+                    if media_denied:
+                        status, response = 403, {"code": 15, "error": "media version denied"}
+                    elif version == 1 or (version == 2 and media_published.exists()):
+                        response = {"version": media_record(version)}
+                    else:
+                        status, response = 404, {"code": 11, "error": "media version not registered"}
+                elif path.endswith("/default$media/version/list"):
+                    response = {"versions": [media_record(2 if media_published.exists() else 1)]}
+                elif path.endswith("/default$media/describe"):
+                    response = {"location": str(media.resolve()), "managed_versioning": True}
+                    if not media_allow_current and json.loads(body).get("load_detailed_metadata"):
+                        status, response = 500, {"code": 500, "error": "unreadable current schema"}
+                elif "/default$historical/" in path and path.endswith("/describe"):
                     request = json.loads(body)
                     fixed_requests.append(request)
                     response = {"location": str(historical)}
@@ -229,6 +269,31 @@ def main() -> None:
 
             load = f"LOAD '{args.extension}'; "
             attach = load + mount("ns")
+
+            def blob_query(version, selector, target="ns.main.media", offset=7):
+                return (
+                    "SELECT version, row_address, hex(data), count(*) FROM lance_read_blob_ranges("
+                    f"'{target}', 'payload', {version}, '{selector}', "
+                    f"(SELECT i AS request_id, 0 AS row_value, {offset} AS offset, 5 AS length FROM range(2049) r(i))) "
+                    "GROUP BY ALL"
+                )
+
+            fixed_blob = blob_query(1, "row_address")
+            duckdb(attach + fixed_blob, "1|0|616C706861|2049", cwd=tmp)
+            if media_lookups != [1]:
+                raise RuntimeError(f"expected one registered snapshot across Blob requests, saw {media_lookups}")
+            duckdb(attach + blob_query(2, "row_address"), expected_error="media version not registered", cwd=tmp)
+            media_denied = True
+            duckdb(attach + fixed_blob, expected_error="media version denied", cwd=tmp)
+            duckdb(attach + blob_query(1, "row_address", "./ns.main.media", offset=6), "1|0|776F726C64|2049", cwd=tmp)
+            media_denied = False
+            media_allow_current = True
+            duckdb(
+                attach + "PREPARE latest_blob AS " + blob_query("NULL", "row_id") + "; "
+                "PREPARE fixed_blob AS " + fixed_blob + "; EXECUTE latest_blob; "
+                f"COPY (SELECT 1) TO '{media_published}'; EXECUTE latest_blob; EXECUTE fixed_blob;",
+                "1|0|616C706861|2049\n2|0|616C706861|2049\n1|0|616C706861|2049",
+            )
             duckdb(
                 attach + "SELECT * FROM lance_hybrid_search('ns.main.CasePair', 'vec', "
                 "[0,0]::FLOAT[2], 'text', 'orchid', version=1);",

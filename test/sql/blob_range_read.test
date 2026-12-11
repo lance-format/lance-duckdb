@@ -4,6 +4,19 @@
 
 require lance
 
+statement ok
+ATTACH 'test/data' AS blobs (TYPE LANCE);
+
+query IIT
+SELECT version, row_address, hex(data)
+FROM lance_read_blob_ranges('blobs.main.blob_range_fixture', 'payload', 1, 'row_address',
+  (SELECT 0 AS request_id, 0 AS row_value, 6 AS offset, 5 AS length));
+----
+1	0	776F726C64
+
+statement ok
+DETACH blobs;
+
 # test/data/blob_range_fixture.lance holds two versions written with Blob v2
 # columns: version 1 (ids 0-4, touching inline, packed, NULL, empty and
 # dedicated layouts) and version 2 (id 5 in a second fragment).
