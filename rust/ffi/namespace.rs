@@ -1409,14 +1409,10 @@ pub unsafe extern "C" fn lance_namespace_request_identity(
             connection.api_key.as_deref(),
             connection.headers_tsv.as_deref(),
         );
-        serde_json::to_vec(&(
-            route,
-            connection.delimiter,
-            connection.namespace_parts,
-            headers,
-        ))
-        .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-        .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))
+        // The delimiter only encodes the table ID on the wire.
+        serde_json::to_vec(&(route, connection.namespace_parts, headers))
+            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))
     });
     match result {
         Ok(identity) => to_c_string(identity).into_raw(),

@@ -552,9 +552,11 @@ Projection, supported filters, and `LIMIT`/`OFFSET` pairs are pushed into the
 request; unsupported filters and standalone `OFFSET` operations remain in
 DuckDB. Directory namespace scans continue to read the Lance dataset directly.
 
-For a managed REST table, a statement sends the same registered version on
-every delegated scan, vector search and full-text search of that table under
-the same credentials. The service must honor the requested version. If the
+For a managed REST table, a statement uses one registered version for all
+delegated scans, vector searches and full-text searches that read the latest
+version. Attachments share this snapshot when the endpoint, table ID segments,
+effective credentials and request headers match, even with different
+`DELIMITER` settings. The service must honor the requested version. If the
 table description omits its version, the caller also needs permission to list
 versions. A later statement can see a new version, including when it executes
 the same prepared query again inside a transaction.
