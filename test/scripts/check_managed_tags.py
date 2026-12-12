@@ -19,9 +19,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         table = Path(tmp).resolve() / "t.lance"
         shutil.copytree(Path(__file__).resolve().parents[1] / "data/branch_tag_fixture.lance", table)
-        # The physical main_tag points to main v1. The service uses that name on
-        # dev v3. dev_tag stays physical. main and dev have different rows at v3.
-        service = {"main_tag": ("dev", 3), "release": (None, 3), "a,b": (None, 3)}
+        service = {"release": (None, 3), "a,b": (None, 3)}
         dev_v3 = min((table / "tree/dev/_versions").glob("*.manifest"))
         registered_dev = Path(tmp) / "registered-dev-v3.manifest"
         dev_v3.rename(registered_dev)
@@ -159,6 +157,20 @@ def main():
                             f"ATTACH 'default' AS {alias} (TYPE LANCE, DEFAULT_TABLE 't', "
                             f"ENDPOINT 'http://127.0.0.1:{server.server_port}')"
                         )
+                    # A namespace tag shadows the storage tag until the namespace tag is dropped.
+                    physical = table / "_refs/tags/main_tag.json"
+                    original = physical.read_bytes()
+                    tagged = "SELECT id FROM ns.main.t AT (VERSION => 'tag:main_tag')"
+                    assert sql(tagged, 1) == [1]
+                    sql("ALTER TABLE ns.main.t CREATE TAG 'main_tag' AT VERSION 2")
+                    assert sql(tagged, 1) == [2]
+                    assert physical.read_bytes() == original
+                    sql("ALTER TABLE ns.main.t DROP TAG 'main_tag'")
+                    assert sql(tagged, 1) == [1]
+                    assert physical.read_bytes() == original
+
+                    # Main and dev have different rows at v3. dev_tag stays physical.
+                    service["main_tag"] = ("dev", 3)
                     listing = "SELECT count(*) FROM lance_tags('ns.main.t')"
                     publish_uri = False
                     assert sql(listing, 1) == [3]
