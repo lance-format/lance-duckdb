@@ -1335,8 +1335,8 @@ version are registered. Namespace permission errors propagate to the query.
 Dataset paths, directory attachments and unmanaged REST tables read physical
 tags directly.
 
-On a writable directory attachment, use `ALTER TABLE` to tag a committed
-version or drop a tag. Both statements require autocommit.
+Use `ALTER TABLE` on a writable directory or managed REST attachment to tag a
+committed version or drop a tag. Both statements require autocommit.
 
 ```sql
 ALTER TABLE ns.main.my_table CREATE TAG 'Release-2' AT VERSION 7;
@@ -1344,16 +1344,38 @@ SELECT * FROM ns.main.my_table AT (VERSION => 'tag:Release-2');
 ALTER TABLE ns.main.my_table DROP TAG 'Release-2';
 ```
 
-Creating a tag requires a new name and an existing positive version. New tag
-names may contain ASCII letters, digits, underscores, hyphens and dots, subject
-to Lance's naming rules. Dropping a tag takes its exact name and leaves the
-version in place, subject to ordinary cleanup. Neither statement advances the
-table version. When another client or attachment uses the same storage,
-coordinate table replacement and operations that delete or re-create the same
-tag (including case variants on case-insensitive filesystems). REST attachments
-do not support these two write statements.
+Creating a tag requires a name unused in the target scope and an existing
+positive version. New tag names may contain ASCII letters, digits, underscores,
+hyphens and dots, subject to Lance's naming rules. Dropping a tag takes its
+exact name and leaves the version in place, subject to ordinary cleanup.
+Neither statement advances the table version.
 
-Run `CREATE TAG` and any cleanup that could remove its target version at
-different times, even when both connections use the same attachment. This
+When another client or attachment uses the same storage,
+coordinate table replacement and operations that delete or re-create the same
+tag (including case variants on case-insensitive filesystems).
+
+On a managed REST table, both statements act on namespace tags. If the service
+keeps namespace tags separate from storage tags, `CREATE TAG` can reuse a name
+that exists only in storage. For example, if the storage tag `release` points
+to version 1, creating the namespace tag `release` at version 2 changes
+`AT (VERSION => 'tag:release')` from version 1 to version 2. Dropping the
+namespace tag exposes the unchanged storage tag again under the read rules above.
+
+Both statements require permission to list tables and describe the target
+table. The service must support the optional tag operation for each statement.
+
+- `CREATE TAG` also requires permission to describe the registered main-branch
+  version (`DescribeTableVersion`) and create the tag (`CreateTableTag`).
+- `DROP TAG` also requires permission to list tags (`ListTableTags`) and delete
+  the exact name (`DeleteTableTag`).
+
+Unmanaged REST tables do not support tag DDL.
+
+Lance 15 cleanup can delete a version referenced only by a namespace tag,
+even when the tag was present before cleanup began. Keep that version outside
+the deletion window for both manual and automatic cleanup.
+
+For directory tags, run `CREATE TAG` and any cleanup that could remove its target
+version at different times, even when both connections use the same attachment. This
 includes automatic cleanup after ordinary writes. Cleanup reads the tag list
 once and can delete a version whose tag was created after that read.

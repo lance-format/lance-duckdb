@@ -1057,7 +1057,7 @@ pub unsafe extern "C" fn lance_namespace_describe_table(
 }
 
 #[repr(C)]
-pub struct LanceNamespaceCreateTarget {
+pub struct LanceNamespaceTableTarget {
     endpoint: *const c_char,
     table_id: *const c_char,
     bearer_token: *const c_char,
@@ -1108,10 +1108,10 @@ pub(super) struct DeclaredTable {
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 }
 
-impl LanceNamespaceCreateTarget {
-    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
-        // The writer's FFI call owns the input strings until declaration returns.
-        let connection = unsafe {
+impl LanceNamespaceTableTarget {
+    unsafe fn connection(&self) -> FfiResult<NamespaceConnection> {
+        // SAFETY: the caller keeps the target's C strings live throughout the call.
+        unsafe {
             parse_namespace_connection(
                 self.endpoint,
                 self.table_id,
@@ -1119,8 +1119,13 @@ impl LanceNamespaceCreateTarget {
                 self.api_key,
                 self.delimiter,
                 self.headers_tsv,
-            )?
-        };
+            )
+        }
+    }
+
+    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
+        // SAFETY: the writer keeps its target live until declaration returns.
+        let connection = unsafe { self.connection()? };
         let namespace: Arc<dyn LanceNamespace> = Arc::new(build_namespace(&connection));
         let table_id = connection.namespace_parts;
         let response = runtime::block_on(namespace.declare_table(DeclareTableRequest {
@@ -1533,6 +1538,70 @@ async fn physical_tag_refs(
         },
     );
     Ok(Some((store, refs)))
+}
+
+/// Create or delete a catalog tag without opening storage. A null version
+/// selects DROP; returns 1 for unmanaged tables, 0 on success, and -1 on error.
+///
+/// # Safety
+/// The target and its C strings, tag, and optional version are live for this call.
+#[no_mangle]
+pub unsafe extern "C" fn lance_namespace_mutate_tag(
+    target: *const LanceNamespaceTableTarget,
+    tag: *const c_char,
+    version: *const i64,
+) -> i32 {
+    let result = (|| {
+        // SAFETY: The caller keeps the target, its strings and optional version live.
+        let (connection, tag, version) = unsafe {
+            let target = target
+                .as_ref()
+                .ok_or_else(|| FfiError::new(ErrorCode::InvalidArgument, "null tag target"))?;
+            (
+                target.connection()?,
+                cstr_to_str(tag, "tag")?,
+                version.as_ref().copied(),
+            )
+        };
+        let namespace: Arc<dyn LanceNamespace> = Arc::new(build_namespace(&connection));
+        let table_id = connection.namespace_parts;
+        let authority = runtime::block_on(async {
+            if snapshot_discovery(namespace.as_ref(), &table_id)
+                .await?
+                .managed_versioning
+                != Some(true)
+            {
+                return Ok(None);
+            }
+            super::versions::validate_tag_change(tag, version)?;
+            let authority = ManagedTags::new(namespace, table_id);
+            authority.check_mutation(tag, version).await?;
+            Ok(Some(authority))
+        })
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))??;
+        let Some(authority) = authority else {
+            return Ok(1);
+        };
+        // Once dispatched a mutation can outlive a cancelled future. Wait
+        // for its response, just as for a physical tag write.
+        if runtime::interrupt_hook().is_some_and(|hook| hook.interrupted()) {
+            return Err(FfiError::new(ErrorCode::Runtime, "interrupted"));
+        }
+        runtime::runtime()
+            .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+            .block_on(authority.mutate(tag, version))?;
+        Ok(0)
+    })();
+    match result {
+        Ok(rc) => {
+            clear_last_error();
+            rc
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
 }
 
 /// List the authorized tags of a managed REST table without opening its HEAD.

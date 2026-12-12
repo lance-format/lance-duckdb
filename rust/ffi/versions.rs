@@ -156,6 +156,21 @@ pub unsafe extern "C" fn lance_dataset_mutate_tag(
     }
 }
 
+pub(super) fn validate_tag_change(tag: &str, version: Option<i64>) -> FfiResult<()> {
+    lance::dataset::refs::check_valid_tag(tag).map_err(|err| version_error(err.to_string()))?;
+    match version {
+        // Lance can re-encode non-ASCII tag filenames in physical listings.
+        Some(_) if !tag.is_ascii() => {
+            return Err(version_error(
+                "CREATE TAG requires an ASCII tag name".into(),
+            ))
+        }
+        Some(v) if v <= 0 => return Err(version_error("tag version must be positive".into())),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn mutate_tag_inner(
     dataset: *mut c_void,
     tag: *const c_char,
@@ -165,17 +180,7 @@ fn mutate_tag_inner(
     let handle = unsafe { dataset_handle(dataset)? };
     let tag = unsafe { cstr_to_str(tag, "tag")? };
     let version = unsafe { version.as_ref() }.copied();
-    lance::dataset::refs::check_valid_tag(tag).map_err(|err| version_error(err.to_string()))?;
-    match version {
-        // Lance 14.0.3 re-encodes non-ASCII tag filenames while listing them.
-        Some(_) if !tag.is_ascii() => {
-            return Err(version_error(
-                "CREATE TAG requires an ASCII tag name".into(),
-            ))
-        }
-        Some(v) if v <= 0 => return Err(version_error("tag version must be positive".into())),
-        _ => {}
-    }
+    validate_tag_change(tag, version)?;
     runtime::block_on(async {
         let store = handle.dataset.object_store(None).await?;
         if version.is_none() && (store.is_local() || store.scheme() == "file-object-store") {

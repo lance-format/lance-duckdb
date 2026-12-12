@@ -283,7 +283,8 @@ static bool FindRestNamespaceTableId(const string &namespace_id,
                                      const string &table_name,
                                      const string &delimiter,
                                      const vector<string> &listed_names,
-                                     string &out_table_id) {
+                                     string &out_table_id,
+                                     string *out_name = nullptr) {
   out_table_id = AppendRestNamespaceId(namespace_id, table_name, delimiter);
   const string *matched = nullptr;
   for (const auto &name : listed_names) {
@@ -301,6 +302,9 @@ static bool FindRestNamespaceTableId(const string &namespace_id,
     return false;
   }
   out_table_id = AppendRestNamespaceId(namespace_id, *matched, delimiter);
+  if (out_name) {
+    *out_name = *matched;
+  }
   return true;
 }
 
@@ -642,6 +646,41 @@ public:
                               std::move(pin));
   }
 
+  void MutateTag(ClientContext &context, const string &table_id,
+                 const string &tag, const int64_t *version) {
+    string token, key;
+    ResolveAuth(context, token, key);
+    LanceNamespaceTableTarget target{endpoint.c_str(),  table_id.c_str(),
+                                     token.c_str(),     key.c_str(),
+                                     delimiter.c_str(), headers_tsv.c_str()};
+    context.BlockingInterruptCheck();
+    auto rc = lance_namespace_mutate_tag(&target, tag.c_str(), version);
+    if (rc == 1) {
+      throw NotImplementedException("Tag changes require a managed REST or "
+                                    "directory-attached Lance table");
+    }
+    if (rc < 0) {
+      context.BlockingInterruptCheck();
+      throw IOException("Failed to %s catalog tag '%s'%s",
+                        version ? "create" : "drop", tag,
+                        LanceFormatErrorSuffix());
+    }
+  }
+
+  unique_ptr<CatalogEntry> TagMutationEntry(ClientContext &context,
+                                            const Identifier &name) {
+    string token, key;
+    ResolveAuth(context, token, key);
+    auto listed = ListRestNamespaceTables(endpoint, namespace_id, token, key,
+                                          delimiter, headers_tsv);
+    string id, spelling;
+    if (!FindRestNamespaceTableId(namespace_id, name.GetIdentifierName(),
+                                  delimiter, listed, id, &spelling)) {
+      return nullptr;
+    }
+    return MakeNamespaceEntry(spelling, id, LanceTableSchema());
+  }
+
   vector<Identifier> GetDefaultEntries(ClientContext &context) override {
     string bearer_token;
     string api_key;
@@ -918,17 +957,25 @@ private:
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
-static thread_local const ClientContext *metadata_lookup_context = nullptr;
+struct LanceTagLookup {
+  const ClientContext *context = nullptr;
+  bool for_mutation = false;
+};
+static thread_local LanceTagLookup tag_lookup;
 
 LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
                                            const Value &input,
-                                           LanceResolvePolicy policy) {
+                                           LanceResolvePolicy policy,
+                                           bool for_mutation) {
   struct Restore {
-    const ClientContext *previous;
-    ~Restore() { metadata_lookup_context = previous; }
-  } restore{metadata_lookup_context};
-  metadata_lookup_context = &context;
-  return ResolveLanceDataset(context, input, policy, "lance_tags");
+    LanceTagLookup previous;
+    ~Restore() { tag_lookup = previous; }
+  } restore{tag_lookup};
+  tag_lookup = {&context, for_mutation};
+  return ResolveLanceDataset(context, input, policy,
+                             for_mutation
+                                 ? "Tag changes require an attached Lance table"
+                                 : "lance_tags");
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -985,6 +1032,13 @@ public:
                  const string &tag, const int64_t *version) {
     lock_guard<mutex> guard(table_lock);
     LanceInterruptScope interrupt_scope(context);
+    if (rest_ns) {
+      auto &generator = static_cast<LanceRestNamespaceDefaultGenerator &>(
+          *table_default_generator);
+      generator.MutateTag(context, table.NamespaceConfig().table_id, tag,
+                          version);
+      return;
+    }
     auto current = tables.find(table.name);
     if (current == tables.end() || current->second.get() != &table) {
       throw TransactionException(
@@ -1279,7 +1333,7 @@ public:
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
     string dataset_path;
     string bearer_token, api_key, table_id_for_ops;
-    LanceNamespaceCreateTarget create_target{};
+    LanceNamespaceTableTarget create_target{};
     vector<string> option_keys;
     vector<string> option_values;
     // For REST namespaces the ticket is taken before any DROP/declaration and
@@ -1564,10 +1618,15 @@ private:
       } else if (known != historical_names.end()) {
         backend_name = known->second;
       }
-      if (metadata_lookup_context == transaction.context.get() && !at_clause) {
-        auto entry = table_default_generator->CreateDefaultEntry(
-            *transaction.context, backend_name, nullptr);
-        if (!entry &&
+      if (tag_lookup.context == transaction.context.get() && !at_clause) {
+        auto &generator = static_cast<LanceRestNamespaceDefaultGenerator &>(
+            *table_default_generator);
+        auto entry =
+            tag_lookup.for_mutation
+                ? generator.TagMutationEntry(*transaction.context, name)
+                : generator.CreateDefaultEntry(*transaction.context,
+                                               backend_name, nullptr);
+        if (!tag_lookup.for_mutation && !entry &&
             backend_name.GetIdentifierName() != name.GetIdentifierName()) {
           entry = table_default_generator->CreateDefaultEntry(
               *transaction.context, name, nullptr);
@@ -2286,7 +2345,7 @@ public:
             }
           }
 
-          LanceNamespaceCreateTarget create_target{
+          LanceNamespaceTableTarget create_target{
               state->endpoint.c_str(),  state->table_id.c_str(),
               bearer_token.c_str(),     api_key.c_str(),
               state->delimiter.c_str(), state->headers_tsv.c_str()};

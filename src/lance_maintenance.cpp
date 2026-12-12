@@ -96,21 +96,38 @@ LanceMaintenanceInitGlobal(ClientContext &, TableFunctionInitInput &) {
 
 struct LanceTagBindData final : public FunctionData {
   LanceTagBindData(LanceDatasetReference table_p, idx_t oid_p, string tag_p,
-                   Value version_p)
+                   Value version_p, string rest_table_id_p)
       : table(std::move(table_p)), oid(oid_p), tag(std::move(tag_p)),
-        version(std::move(version_p)) {}
+        version(std::move(version_p)),
+        rest_table_id(std::move(rest_table_id_p)) {}
   LanceDatasetReference table;
   idx_t oid;
   string tag;
   Value version;
+  // REST metadata entries are statement-local. Identify the attachment and
+  // exact service name.
+  string rest_table_id;
+
+  bool Matches(LanceTableEntry &entry) const {
+    if (!entry.IsNamespaceBacked()) {
+      return false;
+    }
+    const auto &cfg = entry.NamespaceConfig();
+    if (cfg.IsDirectory()) {
+      return rest_table_id.empty() && entry.oid == oid;
+    }
+    return rest_table_id == cfg.table_id &&
+           entry.ParentCatalog().GetOid() == oid;
+  }
 
   unique_ptr<FunctionData> Copy() const override {
-    return make_uniq<LanceTagBindData>(table, oid, tag, version);
+    return make_uniq<LanceTagBindData>(table, oid, tag, version, rest_table_id);
   }
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceTagBindData>();
     return table == other.table && oid == other.oid && tag == other.tag &&
-           Value::NotDistinctFrom(version, other.version);
+           Value::NotDistinctFrom(version, other.version) &&
+           rest_table_id == other.rest_table_id;
   }
 };
 
@@ -123,7 +140,7 @@ static unique_ptr<FunctionData> LanceTagBind(ClientContext &,
   return make_uniq<LanceTagBindData>(
       LanceDatasetReference{input.inputs[0].GetValue<string>(), true},
       input.inputs[1].GetValue<uint64_t>(), input.inputs[2].GetValue<string>(),
-      input.inputs[3]);
+      input.inputs[3], input.inputs[4].GetValue<string>());
 }
 
 static void LanceTagExecute(ClientContext &context, TableFunctionInput &input,
@@ -137,8 +154,9 @@ static void LanceTagExecute(ClientContext &context, TableFunctionInput &input,
     throw TransactionException("Lance tag changes require autocommit");
   }
   auto &data = input.bind_data->Cast<LanceTagBindData>();
-  auto target = data.table.Resolve(context);
-  if (target.table->oid != data.oid) {
+  auto target = ResolveLanceTagTarget(context, Value(data.table.identifier),
+                                      LanceResolvePolicy::STRICT, true);
+  if (!data.Matches(*target.table)) {
     throw TransactionException(
         "Lance table changed concurrently; retry tag operation");
   }
@@ -1266,37 +1284,39 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
       throw ParserException(error);
     }
     Binder::BindSchemaOrCatalog(context, qname);
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     if (parse_data->kind == LanceMaintenanceStmtKind::CREATE_TAG ||
         parse_data->kind == LanceMaintenanceStmtKind::DROP_TAG) {
-      auto *table = dynamic_cast<LanceTableEntry *>(&entry);
-      if (!table) {
+      auto resolved = ResolveLanceTagTarget(context, Value(qname.ToString()),
+                                            LanceResolvePolicy::STRICT, true);
+      auto &table = *resolved.table;
+      if (!table.IsNamespaceBacked()) {
         throw BinderException("Tag changes require an attached Lance table");
       }
-      if (!table->IsNamespaceBacked() ||
-          !table->NamespaceConfig().IsDirectory()) {
-        throw NotImplementedException(
-            "Tag changes require a directory-attached Lance table");
-      }
-      target = table->schema.GetQualifiedName(table->name).ToString();
+      const auto &cfg = table.NamespaceConfig();
+      target = resolved.Reference().identifier;
       StatementProperties properties;
-      properties.RegisterDBModify(entry.ParentCatalog(), context,
+      properties.RegisterDBModify(table.ParentCatalog(), context,
                                   DatabaseModificationType::ALTER_TABLE);
       result.modified_databases = std::move(properties.modified_databases);
       // Bind the write directly so only the ALTER statement can execute it.
       result.function = TableFunction(
           "__lance_mutate_tag",
           {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::VARCHAR,
-           LogicalType::BIGINT},
+           LogicalType::BIGINT, LogicalType::VARCHAR},
           LanceTagExecute, LanceTagBind, LanceMaintenanceInitGlobal);
       result.function.verify_serialization = false;
       result.parameters = {
-          Value(target), Value::UBIGINT(entry.oid), Value(parse_data->tag),
+          Value(target),
+          Value::UBIGINT(cfg.IsRest() ? table.ParentCatalog().GetOid()
+                                      : table.oid),
+          Value(parse_data->tag),
           parse_data->kind == LanceMaintenanceStmtKind::CREATE_TAG
               ? Value::BIGINT(parse_data->tag_version)
-              : Value(LogicalType::BIGINT)};
+              : Value(LogicalType::BIGINT),
+          Value(cfg.IsRest() ? cfg.table_id : string())};
       return result;
     }
+    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     auto &table = entry.Cast<TableCatalogEntry>();
     target = table.schema.GetQualifiedName(table.name).ToString();
   }
