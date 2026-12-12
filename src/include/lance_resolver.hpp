@@ -41,6 +41,9 @@ struct LanceResolvedDataset {
 
   LanceDatasetReference Reference() const;
   void *Open(ClientContext &context, string &display_uri) const;
+  shared_ptr<LanceDatasetCacheEntry> GetOrOpenForRead(ClientContext &context,
+                                                      string &display_uri,
+                                                      bool *cache_hit) const;
   shared_ptr<LanceDatasetCacheEntry> GetOrOpenCached(ClientContext &context,
                                                      string &display_uri,
                                                      bool *cache_hit) const;

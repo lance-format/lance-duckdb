@@ -494,6 +494,9 @@ Output:
 predicates available at bind time. Use `EXPLAIN ANALYZE` to see the filters
 DuckDB supplied at execution and each operator's runtime metrics. Both plans
 cover candidate selection before score fusion and the final row fetch.
+For an unversioned managed REST search, DuckDB can bind the columns from the
+catalog before selecting a native dataset. When the native plan is deferred,
+`EXPLAIN ANALYZE` shows the candidate plans for the snapshot actually searched.
 
 Filter semantics:
 - With `prefilter=false` (the default), DuckDB applies `WHERE` to the final fused top-k. The result can contain fewer than `k` rows.
@@ -548,6 +551,16 @@ Scans of REST namespace tables use the Lance Namespace `query_table` API.
 Projection, supported filters, and `LIMIT`/`OFFSET` pairs are pushed into the
 request; unsupported filters and standalone `OFFSET` operations remain in
 DuckDB. Directory namespace scans continue to read the Lance dataset directly.
+
+For a managed REST table, a statement uses one registered version for all
+delegated scans, vector searches and full-text searches that read the latest
+version. Attachments share this snapshot when the endpoint, table ID segments,
+effective credentials and request headers match, even with different
+`DELIMITER` settings. The service must honor the requested version. If the
+table description omits its version, the caller also needs permission to list
+versions. A later statement can see a new version, including when it executes
+the same prepared query again inside a transaction.
+
 Set `lance_namespace_query_table = false` to read the underlying dataset
 directly for REST namespace scans and unversioned `lance_vector_search` and
 `lance_fts` calls. This supports namespace servers that only serve metadata.

@@ -72,6 +72,9 @@ jobs:
       - name: Check direct search on managed REST tables
         run: python3 test/scripts/check_direct_search_rest.py --library build/release/src/libduckdb.so
 
+      - name: Check delegated managed REST statement snapshots
+        run: python3 test/scripts/check_rest_statement_snapshot.py --library build/release/src/libduckdb.so
+
       - name: Check AT TIMESTAMP dataset identity
         run: python3 test/scripts/check_time_travel_at_rest.py --library build/release/src/libduckdb.so
 

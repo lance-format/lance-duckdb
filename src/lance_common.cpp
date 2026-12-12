@@ -100,18 +100,18 @@ static void BuildStringPointerArray(const vector<string> &values,
   }
 }
 
-void FillLanceNamespaceQueryConfig(
-    ClientContext &context, const LanceNamespaceTableConfig &cfg, uint64_t k,
-    bool prefilter, const string &filter, const vector<string> &columns,
-    vector<const char *> &option_key_ptrs,
-    vector<const char *> &option_value_ptrs, vector<const char *> &column_ptrs,
-    string &bearer_token, string &api_key,
-    LanceNamespaceQueryConfig &out_config) {
+void FillLanceNamespaceQueryConfig(const LanceNamespaceTableConfig &cfg,
+                                   uint64_t k, bool prefilter,
+                                   const string &filter,
+                                   const vector<string> &columns,
+                                   vector<const char *> &option_key_ptrs,
+                                   vector<const char *> &option_value_ptrs,
+                                   vector<const char *> &column_ptrs,
+                                   LanceNamespaceQueryConfig &out_config) {
   static constexpr uint8_t NAMESPACE_KIND_DIRECTORY = 0;
   static constexpr uint8_t NAMESPACE_KIND_REST = 1;
 
   out_config = {};
-  out_config.table_id = cfg.table_id.c_str();
   out_config.k = k;
   out_config.prefilter = prefilter ? 1 : 0;
   out_config.filter = filter.empty() ? nullptr : filter.c_str();
@@ -121,6 +121,7 @@ void FillLanceNamespaceQueryConfig(
   out_config.columns_len = column_ptrs.size();
 
   if (cfg.IsDirectory()) {
+    out_config.table_id = cfg.table_id.c_str();
     out_config.namespace_kind = NAMESPACE_KIND_DIRECTORY;
     out_config.root = cfg.root.c_str();
     BuildStorageOptionPointerArrays(cfg.option_keys, cfg.option_values,
@@ -133,22 +134,17 @@ void FillLanceNamespaceQueryConfig(
     return;
   }
 
+  auto &binding = *cfg.read_binding;
   out_config.namespace_kind = NAMESPACE_KIND_REST;
-  out_config.endpoint = cfg.endpoint.c_str();
+  out_config.table_id = binding.table_id.c_str();
+  out_config.endpoint = binding.endpoint.c_str();
   out_config.delimiter =
-      cfg.delimiter.empty() ? nullptr : cfg.delimiter.c_str();
+      binding.delimiter.empty() ? nullptr : binding.delimiter.c_str();
   out_config.headers_tsv =
-      cfg.headers_tsv.empty() ? nullptr : cfg.headers_tsv.c_str();
-
-  unordered_map<string, Value> overrides;
-  if (!cfg.bearer_token_override.empty()) {
-    overrides["bearer_token"] = Value(cfg.bearer_token_override);
-  }
-  if (!cfg.api_key_override.empty()) {
-    overrides["api_key"] = Value(cfg.api_key_override);
-  }
-  ResolveLanceNamespaceAuth(context, cfg.endpoint, overrides, bearer_token,
-                            api_key);
+      binding.headers_tsv.empty() ? nullptr : binding.headers_tsv.c_str();
+  out_config.version = binding.version;
+  auto &bearer_token = binding.bearer_token;
+  auto &api_key = binding.api_key;
   out_config.bearer_token =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
   out_config.api_key = api_key.empty() ? nullptr : api_key.c_str();
@@ -506,12 +502,11 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
   return true;
 }
 
-void *
-LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
-                            const string &table_id, const string &bearer_token,
-                            const string &api_key, const string &delimiter,
-                            const string &headers_tsv, string &out_table_uri,
-                            optional_idx version, const char *tag) {
+void *LanceOpenDatasetInNamespace(
+    ClientContext &context, const string &endpoint, const string &table_id,
+    const string &bearer_token, const string &api_key, const string &delimiter,
+    const string &headers_tsv, string &out_table_uri, optional_idx version,
+    const char *tag, const char *managed_uri) {
   out_table_uri.clear();
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -527,7 +522,7 @@ LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
             endpoint.c_str(), table_id.c_str(), bearer_ptr, api_key_ptr,
             delimiter_ptr, headers_ptr, session,
             version.IsValid() ? NumericCast<int64_t>(version.GetIndex()) : 0,
-            tag, &uri_ptr);
+            tag, managed_uri, &uri_ptr);
       });
   if (uri_ptr) {
     out_table_uri = uri_ptr;

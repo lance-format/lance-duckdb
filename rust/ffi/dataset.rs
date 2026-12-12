@@ -281,6 +281,28 @@ fn open_dataset_with_storage_options_inner(
     Ok(DatasetHandle::new(dataset))
 }
 
+/// Validate a write's existing pin before serving a read of the same table.
+///
+/// # Safety
+/// Both inputs must be live dataset handles for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_matches_managed_snapshot(
+    candidate: *mut c_void,
+    snapshot: *mut c_void,
+) -> bool {
+    // SAFETY: both handles remain live for the duration of the comparison.
+    let (Ok(candidate), Ok(snapshot)) = (unsafe { dataset_handle(candidate) }, unsafe {
+        dataset_handle(snapshot)
+    }) else {
+        return false;
+    };
+    candidate.managed_tags.is_some()
+        && snapshot.managed_tags.is_some()
+        && candidate.dataset.uri() == snapshot.dataset.uri()
+        && candidate.dataset.manifest_location().path == snapshot.dataset.manifest_location().path
+        && candidate.dataset.manifest == snapshot.dataset.manifest
+}
+
 /// Report the version the dataset handle is pinned to.
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_version(dataset: *mut c_void, out_version: *mut u64) -> i32 {

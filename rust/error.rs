@@ -85,6 +85,7 @@ pub enum ErrorCode {
     IndexNotFound = 67,
     DatasetPrewarmIndex = 68,
     IndexAlreadyExists = 69,
+    NamespacePermissionDenied = 70,
 }
 
 pub(crate) fn datafusion_error_code(
@@ -116,6 +117,10 @@ pub(crate) fn downcast_namespace_error(
 
 pub(crate) fn namespace_error_code(err: &LanceError, fallback: ErrorCode) -> ErrorCode {
     match downcast_namespace_error(err) {
+        Some(
+            lance_namespace::NamespaceError::PermissionDenied { .. }
+            | lance_namespace::NamespaceError::Unauthenticated { .. },
+        ) => ErrorCode::NamespacePermissionDenied,
         Some(lance_namespace::NamespaceError::Unsupported { .. }) => {
             ErrorCode::NamespaceUnsupported
         }
