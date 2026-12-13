@@ -105,6 +105,8 @@ def main():
                 writes.append((branch, version))
                 if publish_error == "unknown":
                     return 500, {"code": 18, "error": "service failure"}
+                if publish_error == "throttle":
+                    return 429, {"code": 21, "error": "branch write rate limit exceeded"}
                 if publish_error == "reject" or branch != "dev" or version != versions["dev"] + 1:
                     return 403, {"code": 15, "error": "publication rejected"}
                 staged = Path("/") / body["manifest_path"]
@@ -214,14 +216,18 @@ def main():
                         assert heads == expected, heads
                         assert sql(f"SELECT score FROM {branch}", 1) == [42]
                     advance = False
-                    publish_error = "reject"
-                    diagnostic = fails(f"{alter} rejected INTEGER", "publication rejected")
-                    assert "unknown" not in diagnostic.lower(), diagnostic
+                    for publish_error, message in (
+                        ("reject", "publication rejected"),
+                        ("throttle", "branch write rate limit exceeded"),
+                    ):
+                        diagnostic = fails(f"{alter} rejected INTEGER", message)
+                        assert "unknown" not in diagnostic.lower(), diagnostic
+                        assert versions["dev"] == 4 and not manifest("dev", 5).exists()
                     lookups.clear()
                     publish_error = "unknown"
                     fails(f"{alter} uncertain INTEGER DEFAULT 7", "unknown")
                     assert ("dev", 5) in lookups, lookups
-                    assert writes == [("dev", 4), ("dev", 5), ("dev", 5)], writes
+                    assert writes == [("dev", 4)] + [("dev", 5)] * 3, writes
                     assert not manifest("dev", 5).exists()
                     assert sql(f"SELECT id, score FROM {branch}", 2) == [99, 42]
                     # Even this transaction's own physical manifest is not proof
@@ -238,14 +244,15 @@ def main():
                     publish_error = "lost_ack"
                     sql(f"{alter} recovered INTEGER DEFAULT 8")
                     assert sql(f"SELECT recovered FROM {branch}", 1, reader) == [8]
-                    assert writes == [("dev", 4)] + [("dev", 5)] * 6, writes
+                    assert writes == [("dev", 4)] + [("dev", 5)] * 7, writes
                     # Native conflict resolution permits Merge over UpdateConfig.
                     # Do not rebase a managed schema change onto an unregistered v6.
                     sql(f"ALTER TABLE '{table}/tree/dev' SET AUTO_CLEANUP WITH (interval=1000, older_than='45d')")
                     assert manifest("dev", 6).exists()
                     publish_error = None
-                    fails(f"{alter} leaked INTEGER", "Failed to add column")
-                    assert len(writes) == 7, writes
+                    diagnostic = fails(f"{alter} leaked INTEGER", "branch conflict")
+                    assert "unknown" not in diagnostic.lower(), diagnostic
+                    assert len(writes) == 8, writes
                     assert not manifest("dev", 7).exists()
                     # A readable physical v4 cannot override a catalog pinned to v3.
                     versions["dev"] = 3
@@ -258,7 +265,7 @@ def main():
                     fails(f"{alter} orphan INTEGER", "Lance branch")
                     managed = False
                     fails(f"{alter} unmanaged INTEGER", "require managed versioning")
-                    assert len(writes) == 7 and not manifest(None, 4).exists()
+                    assert len(writes) == 8 and not manifest(None, 4).exists()
             finally:
                 server.shutdown()
                 thread.join()

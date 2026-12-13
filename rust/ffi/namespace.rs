@@ -394,7 +394,16 @@ impl LanceNamespace for DescribeObservingNamespace {
                 || record.version.version.checked_add(1) != Some(request.version)
                 || publish.attempted.set(()).is_err()
             {
-                return Err(LanceError::io("Lance branch changed during ADD COLUMN"));
+                let conflict = format!(
+                    "Lance branch conflict during ADD COLUMN: expected the next version on the pinned branch after version {}",
+                    record.version.version
+                );
+                // A local refusal is definitive only before dispatch. A blocked
+                // retry must not hide an earlier request's uncertain outcome.
+                if publish.attempted.get().is_none() {
+                    let _ = publish.rejection.set(conflict.clone());
+                }
+                return Err(LanceError::io(conflict));
             }
             let version = request.version;
             let size = request.manifest_size;
@@ -406,6 +415,7 @@ impl LanceNamespace for DescribeObservingNamespace {
                     if let Some(
                         rejection @ (NamespaceError::PermissionDenied { .. }
                         | NamespaceError::Unauthenticated { .. }
+                        | NamespaceError::Throttling { .. }
                         | NamespaceError::Unsupported { .. }
                         | NamespaceError::InvalidInput { .. }
                         | NamespaceError::InvalidTableState { .. }

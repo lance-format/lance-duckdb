@@ -653,12 +653,14 @@ head and fixed reads open the manifest from `DescribeTableVersion`.
 Lance 15 also reads the branch identity from storage, so both reads and
 writes require a storage ref and access to the data. Adding a column requires
 `CreateTableVersion` on that branch. The service must conditionally publish
-the next branch version. SQL rejects a rebase onto a newer version.
-Coordinate branch deletion and recreation with active readers and writers.
-SQL reports a permission rejection with the service diagnostic. If the
-response is lost, Lance checks the transaction at the registered target
-version. If the outcome remains unknown, check the registered schema
-before retrying.
+the next branch version. An attempted rebase onto a newer version fails
+with a branch conflict before publication. Coordinate branch deletion and
+recreation with active readers and writers.
+
+SQL preserves the service diagnostic for permission and rate-limit
+rejections. If the response is lost, Lance checks the transaction at the
+registered target version. If the outcome remains unknown, check the
+registered schema before retrying.
 
 ## Write datasets
 
