@@ -145,6 +145,10 @@ def main():
                         fails(f"{alter} bad INT USING COMPRESSION UNCOMPRESSED", "USING COMPRESSION")
                         fails(f"{alter} bad INTEGER DEFAULT 'oops'", "Could not convert")
                         fails(f"{alter} IF NOT EXISTS bad DOUBLE DEFAULT random()", "requires a constant default")
+                        sql("SET arrow_lossless_conversion = true")
+                        fails(f"{alter} bad TIMETZ[2]", "cannot preserve Arrow extension metadata")
+                        fails(f"{alter} bad STRUCT(x BOOLEAN[2])", "cannot preserve Arrow extension metadata")
+                        sql("RESET arrow_lossless_conversion")
                         sql(f"{alter} score INTEGER DEFAULT 41.8")
                         assert sql(f"SELECT id, score FROM {branch}", 2, reader) == [99, 42]
                         assert sql(f"SELECT id FROM {name}", 1) == [3]

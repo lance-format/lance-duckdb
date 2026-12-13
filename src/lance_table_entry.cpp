@@ -502,6 +502,10 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
   memset(&new_schema_root.arrow_schema, 0,
          sizeof(new_schema_root.arrow_schema));
   auto props = context.GetClientProperties();
+  // Export a single schema and an optional scalar for storage. Client result
+  // preferences for Arrow views must not change the backfill representation.
+  props.arrow_output_version = ArrowFormatVersion::V1_0;
+  props.arrow_offset_size = ArrowOffsetSize::REGULAR;
   ArrowConverter::ToArrowSchema(&new_schema_root.arrow_schema, types, names,
                                 props);
   LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);

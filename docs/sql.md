@@ -637,7 +637,9 @@ Constraints, collations, explicit compression and volatile defaults are
 unsupported. Choose a column type that round-trips with the current Arrow
 settings. For example, a conversion from TIMETZ to TIME would lose the offset
 and is rejected before any files are written. Set `arrow_lossless_conversion`
-to `true` to keep TIMETZ as a DuckDB Arrow extension type.
+to `true` to keep TIMETZ as a DuckDB Arrow extension type. Lance 15 drops
+extension metadata on primitive fixed-size list elements. Use a variable-length
+list for such types, for example `TIMETZ[]` instead of `TIMETZ[2]`.
 
 On legacy (0.1) files, only string and binary columns support a null backfill.
 Use a non-null default for other types. Legacy files treat empty strings and

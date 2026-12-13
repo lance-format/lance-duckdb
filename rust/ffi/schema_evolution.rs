@@ -466,6 +466,28 @@ fn dataset_add_columns_inner(
             .map(|flag| *flag != 0)
             .collect()
     };
+    // A DuckDB type can round-trip through Arrow but lose its extension
+    // metadata in Lance (e.g. the primitive element of a fixed-size list).
+    // Compare the schema Lance would persist before accepting the mutation.
+    let fields = output_schema.flattened_fields();
+    if fields.iter().any(|f| f.extension_type_name().is_some()) {
+        let stored = lance_core::datatypes::Schema::try_from(output_schema.as_ref())
+            .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))?;
+        let stored = ArrowSchema::from(&stored);
+        fn extension(f: &ArrowField) -> (Option<&str>, Option<&str>) {
+            (f.extension_type_name(), f.extension_type_metadata())
+        }
+        if fields
+            .into_iter()
+            .map(extension)
+            .ne(stored.flattened_fields().into_iter().map(extension))
+        {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "Lance ADD COLUMN cannot preserve Arrow extension metadata",
+            ));
+        }
+    }
     let input_fields = output_schema.fields().clone();
     let output_schema = add_blob_v2_schema_fields(&ds, output_schema, &blob_flags)?;
 

@@ -107,7 +107,21 @@ COPY (SELECT i AS id FROM range(7,10) t(i)) TO '{TEST_DIR}/branch_add/legacy.lan
   (FORMAT lance, data_storage_version 'legacy');
 
 statement ok
+SET arrow_output_version = '1.4';
+
+statement ok
+SET produce_arrow_string_view = true;
+
+statement ok
 ALTER TABLE ns.legacy ADD COLUMN payload BLOB DEFAULT NULL;
+
+statement ok
+ALTER TABLE ns.t ADD COLUMN payload BLOB DEFAULT 'abc'::BLOB;
+
+query I
+SELECT payload = 'abc'::BLOB FROM ns.t;
+----
+true
 
 statement error
 ALTER TABLE ns.legacy ADD COLUMN extra INTEGER;
@@ -123,6 +137,12 @@ statement error
 ALTER TABLE ns.legacy ADD COLUMN extra VARCHAR DEFAULT '';
 ----
 legacy ADD COLUMN does not support
+
+statement ok
+RESET arrow_output_version;
+
+statement ok
+RESET produce_arrow_string_view;
 
 statement ok
 ALTER TABLE ns.legacy ADD COLUMN extra INTEGER DEFAULT 42;
