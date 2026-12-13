@@ -502,10 +502,12 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
   memset(&new_schema_root.arrow_schema, 0,
          sizeof(new_schema_root.arrow_schema));
   auto props = context.GetClientProperties();
-  // Export a single schema and an optional scalar for storage. Client result
-  // preferences for Arrow views must not change the backfill representation.
-  props.arrow_output_version = ArrowFormatVersion::V1_0;
-  props.arrow_offset_size = ArrowOffsetSize::REGULAR;
+  // Use offset arrays for plain strings and Blob v2 inputs. Extension
+  // exporters (including nested ones) read the session's Arrow settings
+  // directly, so their appenders must keep those same settings.
+  if (types[0] == LogicalType::VARCHAR || types[0] == LogicalType::BLOB) {
+    props.arrow_output_version = ArrowFormatVersion::V1_0;
+  }
   ArrowConverter::ToArrowSchema(&new_schema_root.arrow_schema, types, names,
                                 props);
   LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);

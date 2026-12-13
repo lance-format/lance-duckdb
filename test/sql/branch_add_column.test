@@ -139,7 +139,35 @@ ALTER TABLE ns.legacy ADD COLUMN extra VARCHAR DEFAULT '';
 legacy ADD COLUMN does not support
 
 statement ok
+SET arrow_lossless_conversion = true;
+
+statement ok
+ALTER TABLE ns.t ADD COLUMN mask BIT DEFAULT '101'::BIT;
+
+query I
+SELECT mask = '101'::BIT FROM ns.t;
+----
+true
+
+statement ok
 RESET arrow_output_version;
+
+statement ok
+SET arrow_large_buffer_size = true;
+
+statement ok
+ALTER TABLE ns.t ADD COLUMN large_mask BIT DEFAULT '11001'::BIT;
+
+query I
+SELECT large_mask = '11001'::BIT FROM ns.t;
+----
+true
+
+statement ok
+RESET arrow_large_buffer_size;
+
+statement ok
+RESET arrow_lossless_conversion;
 
 statement ok
 RESET produce_arrow_string_view;
