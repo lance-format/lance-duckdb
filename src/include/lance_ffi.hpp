@@ -376,6 +376,8 @@ struct LanceBranchChange {
   int64_t from_version;
 };
 
+int32_t lance_namespace_list_branches(const LanceNamespaceTableTarget *target,
+                                      LanceStringList *out);
 int32_t lance_namespace_mutate_branch(const LanceNamespaceTableTarget *target,
                                       const LanceBranchChange *change);
 int32_t lance_dir_namespace_mutate_branch(const char *root,

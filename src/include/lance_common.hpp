@@ -123,9 +123,9 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &headers_tsv, string &out_error);
 
 struct LanceNamespaceTableConfig;
-bool TryLanceListManagedTableTags(ClientContext &context,
+bool TryLanceListManagedTableRefs(ClientContext &context,
                                   const LanceNamespaceTableConfig &config,
-                                  LanceStringList &tags);
+                                  bool branches, LanceStringList &refs);
 class LanceTableEntry;
 
 void FillLanceNamespaceQueryConfig(

@@ -1540,6 +1540,43 @@ async fn physical_tag_refs(
     Ok(Some((store, refs)))
 }
 
+unsafe fn managed_branch_target(
+    target: *const LanceNamespaceTableTarget,
+) -> FfiResult<Option<(impl LanceNamespace, Vec<String>)>> {
+    // SAFETY: the caller keeps the target and its strings alive.
+    let connection = unsafe {
+        target
+            .as_ref()
+            .ok_or_else(|| FfiError::new(ErrorCode::InvalidArgument, "null branch target"))?
+            .connection()?
+    };
+    let namespace = build_namespace(&connection);
+    let id = connection.namespace_parts;
+    let table = runtime::block_on(snapshot_discovery(&namespace, &id))
+        .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))??;
+    Ok((table.managed_versioning == Some(true)).then_some((namespace, id)))
+}
+
+/// Return 1 for storage-managed tables. A managed catalog is authoritative.
+///
+/// # Safety
+/// The target and strings remain live for the call. The caller owns writable list storage.
+#[no_mangle]
+pub unsafe extern "C" fn lance_namespace_list_branches(
+    target: *const LanceNamespaceTableTarget,
+    out: *mut LanceStringList,
+) -> i32 {
+    let result = (|| {
+        let Some((namespace, id)) = (unsafe { managed_branch_target(target) })? else {
+            return Ok(None);
+        };
+        runtime::block_on(super::branches::catalog_branch_fields(&namespace, &id))
+            .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+            .map(Some)
+    })();
+    unsafe { export_namespace_refs(result, out) }
+}
+
 /// # Safety
 /// The target, change and their strings must remain valid for this call.
 #[no_mangle]
@@ -1548,25 +1585,21 @@ pub unsafe extern "C" fn lance_namespace_mutate_branch(
     change: *const super::branches::LanceBranchChange,
 ) -> i32 {
     super::branches::branch_status((|| {
-        // SAFETY: the caller keeps the target and its strings alive.
-        let connection = unsafe {
-            target
-                .as_ref()
-                .ok_or_else(|| FfiError::new(ErrorCode::InvalidArgument, "null branch target"))?
-                .connection()?
-        };
-        let namespace = build_namespace(&connection);
-        let id = connection.namespace_parts;
-        let table = runtime::block_on(snapshot_discovery(&namespace, &id))
-            .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))??;
-        if table.managed_versioning != Some(true) {
+        let Some((namespace, id)) = (unsafe { managed_branch_target(target) })? else {
             return Err(FfiError::new(
                 ErrorCode::InvalidArgument,
                 "Branch changes require a managed REST or directory-attached Lance table",
             ));
-        }
+        };
         // SAFETY: the change is borrowed for this synchronous call.
-        unsafe { super::branches::mutate_branch(&namespace, id, change) }
+        unsafe {
+            super::branches::mutate_branch(
+                &namespace,
+                id,
+                change,
+                super::branches::BranchAuthority::Catalog,
+            )
+        }
     })())
 }
 
@@ -1622,6 +1655,13 @@ pub unsafe extern "C" fn lance_namespace_list_tags(
         })
         .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
     })();
+    unsafe { export_namespace_refs(result, out) }
+}
+
+unsafe fn export_namespace_refs(
+    result: FfiResult<Option<Vec<String>>>,
+    out: *mut LanceStringList,
+) -> i32 {
     let unmanaged = matches!(result, Ok(None));
     // SAFETY: out is the writable list storage promised by this function's contract.
     let rc = unsafe { export_string_list(result.map(Option::unwrap_or_default), out) };

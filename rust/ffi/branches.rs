@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_char;
 
 use lance::dataset::refs::check_valid_branch;
 use lance_namespace::models::{
-    CreateTableBranchRequest, DeleteTableBranchRequest, ListTableBranchesRequest,
+    BranchContents, CreateTableBranchRequest, DeleteTableBranchRequest, ListTableBranchesRequest,
 };
 use lance_namespace::LanceNamespace;
 
@@ -24,13 +24,16 @@ fn branch_error(err: impl std::fmt::Display) -> FfiError {
     FfiError::new(ErrorCode::DatasetVersions, err.to_string())
 }
 
-// A case-insensitive filesystem can resolve a differently spelled parent.
-// Check the exact ref before asking Lance to record its name in the lineage.
-async fn require_branch(
+pub(super) enum BranchAuthority {
+    Directory,
+    Catalog,
+}
+
+async fn list_branches(
     namespace: &dyn LanceNamespace,
     id: &[String],
-    name: &str,
-) -> FfiResult<()> {
+) -> FfiResult<BTreeMap<String, BranchContents>> {
+    let mut branches = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut page_token = None;
     loop {
@@ -42,11 +45,13 @@ async fn require_branch(
             })
             .await
             .map_err(branch_error)?;
-        if page.branches.contains_key(name) {
-            return Ok(());
+        for (name, contents) in page.branches {
+            if branches.insert(name, contents).is_some() {
+                return Err(branch_error("duplicate branch across namespace pages"));
+            }
         }
         let Some(next) = page.page_token.filter(|s| !s.is_empty()) else {
-            return Err(branch_error(format!("branch {name} does not exist")));
+            return Ok(branches);
         };
         if !seen.insert(next.clone()) {
             return Err(branch_error("repeated branch page token"));
@@ -55,10 +60,40 @@ async fn require_branch(
     }
 }
 
+pub(super) async fn catalog_branch_fields(
+    namespace: &dyn LanceNamespace,
+    id: &[String],
+) -> FfiResult<Vec<String>> {
+    let mut fields = Vec::new();
+    for (name, contents) in list_branches(namespace, id).await? {
+        if name == "main" {
+            continue;
+        }
+        let micros = contents
+            .create_at
+            .checked_mul(1_000_000)
+            .ok_or_else(|| branch_error("branch creation time is out of range"))?;
+        if contents.parent_version < 0 || contents.manifest_size < 0 {
+            return Err(branch_error("invalid branch version or manifest size"));
+        }
+        super::versions::push_branch_fields(
+            &mut fields,
+            name,
+            contents.parent_branch,
+            contents.parent_version,
+            micros,
+            contents.manifest_size,
+            contents.metadata.unwrap_or_default(),
+        );
+    }
+    Ok(fields)
+}
+
 pub(super) unsafe fn mutate_branch(
     namespace: &dyn LanceNamespace,
     id: Vec<String>,
     change: *const LanceBranchChange,
+    authority: BranchAuthority,
 ) -> FfiResult<()> {
     // SAFETY: the caller keeps the change and its strings alive until dispatch completes.
     let (change, name, parent) = unsafe {
@@ -75,7 +110,16 @@ pub(super) unsafe fn mutate_branch(
     let parent = super::versions::branch_of(Some(parent));
     if let Some(source) = parent {
         check_valid_branch(source).map_err(branch_error)?;
-        runtime::block_on(require_branch(namespace, &id, source)).map_err(branch_error)??;
+        // A case-insensitive filesystem can resolve a misspelled parent.
+        // REST services validate the source during CreateTableBranch. A
+        // separate list would impose an unrelated permission and race create.
+        if matches!(authority, BranchAuthority::Directory) {
+            let branches =
+                runtime::block_on(list_branches(namespace, &id)).map_err(branch_error)??;
+            if !branches.contains_key(source) {
+                return Err(branch_error(format!("branch {source} does not exist")));
+            }
+        }
     }
     if change.from_version < 0 {
         return Err(branch_error("branch version must be positive"));

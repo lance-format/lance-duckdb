@@ -15,6 +15,10 @@ def main():
     parser.add_argument("--library", type=Path, required=True)
     args = parser.parse_args()
     changes = []
+    catalog = {}
+    lists = []
+    allow_list = True
+    repeat = False
     managed = True
     denied = False
     tables = ["Sales"]
@@ -45,13 +49,31 @@ def main():
             if op == "describe" and not body.get("load_detailed_metadata"):
                 return 200, {"managed_versioning": managed}
             if op == "branches/list":
-                if "page_token" not in query:
+                lists.append(query.get("page_token"))
+                if not allow_list:
+                    return 403, {"code": 15, "error": "branch listing denied"}
+                if repeat or "page_token" not in query:
                     return 200, {"branches": {}, "page_token": "more"}
-                return 200, {"branches": {"dev": {"parentVersion": 1, "createAt": 0, "manifestSize": 42}}}
+                if query["page_token"] != ["more"]:
+                    return 400, {"code": 13, "error": "wrong page token"}
+                return 200, {"branches": catalog}
             if op in ("branches/create", "branches/delete"):
                 changes.append((op, body["name"], body.get("from_branch"), body.get("from_version")))
                 if denied:
                     return 403, {"code": 15, "error": "branch permission denied"}
+                if op == "branches/create":
+                    parent = body.get("from_branch")
+                    if parent and parent not in catalog:
+                        return 400, {"code": 13, "error": f"unknown parent {parent}"}
+                    catalog[body["name"]] = {
+                        "parentBranch": parent,
+                        "parentVersion": body.get("from_version", 1),
+                        "createAt": 123,
+                        "manifestSize": 42,
+                        "metadata": {"owner": "sql"},
+                    }
+                else:
+                    catalog.pop(body["name"])
                 return 200, {}
         return 400, {"code": 13, "error": f"unexpected request {path} {body}"}
 
@@ -107,17 +129,39 @@ def main():
                 managed = False
                 expect_error(create, "managed REST")
                 managed = True
-                expect_error(alter + "CREATE BRANCH 'child' FROM BRANCH 'DEV'", "branch DEV does not exist")
+                listing = "SELECT count(*) FROM lance_branches('ns.main.Sales')"
+                assert sql(listing, 1) == [0]
+                assert lists == [None, ["more"]], lists
+                allow_list = False
+                lists.clear()
                 assert not changes, changes
                 sql(create)
+                expect_error(alter + "CREATE BRANCH 'child' FROM BRANCH 'DEV'", "unknown parent DEV")
                 sql(alter + "CREATE BRANCH 'child' FROM BRANCH 'dev' AT VERSION 2")
+                assert not lists, lists
+                expect_error(listing, "branch listing denied")
+                allow_list = True
+                repeat = True
+                expect_error(listing, "repeated branch page token")
+                repeat = False
+                assert sql(listing, 1) == [2]
+                assert sql(
+                    listing + " WHERE branch='child' AND parent_branch='dev' AND parent_version=2 "
+                    "AND epoch(created_at)=123 AND manifest_size=42 AND metadata['owner']='sql'",
+                    1,
+                ) == [1]
+                sql(alter + "DROP BRANCH 'child'")
                 denied = True
                 expect_error(drop, "branch permission denied")
                 denied = False
+                assert sql(listing + " WHERE branch='dev' AND parent_branch IS NULL", 1) == [1]
                 sql(drop)
+                assert sql(listing, 1) == [0]
                 assert changes == [
                     ("branches/create", "dev", None, None),
+                    ("branches/create", "child", "DEV", None),
                     ("branches/create", "child", "dev", 2),
+                    ("branches/delete", "child", None, None),
                     ("branches/delete", "dev", None, None),
                     ("branches/delete", "dev", None, None),
                 ], changes

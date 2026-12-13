@@ -1320,7 +1320,7 @@ FROM lance_branches('path/to/dataset.lance');
 - Select the virtual column `timestamp_ns` by name to read the commit time reported by Lance at nanosecond precision (`TIMESTAMPTZ_NS`). You can use it in `AT (TIMESTAMP => ...)`. It is `NULL` when DuckDB cannot represent the instant as a finite nanosecond timestamp. Use `AT (VERSION => ...)` to identify a specific version when commit times coincide or run out of order.
 - `lance_tags` returns `tag`, `version`, `branch` (`NULL` for the main branch), `created_at` and `updated_at`.
 - `lance_branches` returns `branch`, `parent_branch` (`NULL` when the parent is the main branch), `parent_version` (`BIGINT`), `created_at` (`TIMESTAMP WITH TIME ZONE`), `manifest_size` (`BIGINT`) and `metadata` (`MAP(VARCHAR, VARCHAR)`). Branches are ordered by name and metadata keys are ordered within each map; the main branch itself is not listed. `lance_tags.branch` uses the same spelling and joins on this column. A branch is identified by its lineage rather than a head version, so read its current data with `AT (VERSION => 'branch:dev')` on an attached table. `parent_version` is the version on the parent branch from which this branch was created, not the branch's latest version.
-- `lance_branches` lists branch refs from the dataset's storage. A REST-catalog-only branch is not visible through this function.
+- `lance_branches` uses `ListTableBranches` on managed REST tables, including branches with no local ref. A denied or unsupported request returns an error. Paths, directory attachments and unmanaged REST tables list storage refs.
 - Tags are shared by every branch of a dataset. `lance_versions` lists only the tags on the opened branch.
 
 On managed REST tables, `lance_tags`, the `tags` column of `lance_versions`,
@@ -1354,11 +1354,16 @@ Creating a branch requires a new name. Neither operation changes the main
 version or selects a branch for later statements.
 
 On managed REST tables the caller needs table listing and description access
-and permission to call `CreateTableBranch` or `DeleteTableBranch`. A named
-parent also requires `ListTableBranches`. The service owns the change and
-checks dependencies. An error never triggers a direct storage write.
-A service-only branch may be absent from storage-based reads and
-`lance_branches`.
+and permission to call `CreateTableBranch` or `DeleteTableBranch`. SQL passes
+the parent name and optional version directly to the service for validation.
+Only listing branches requires `ListTableBranches`. Directory attachments
+check the exact parent spelling before creating a branch, even on
+case-insensitive filesystems.
+
+Use `SELECT * FROM lance_branches('ns.main.my_table')` to verify the change.
+Listing a managed branch requires no storage access. Reading its data with
+`AT` requires storage access and a Lance branch ref. A catalog entry alone
+cannot satisfy Lance 15's branch identity check.
 
 Dropping a branch can remove its entire history. Lance rejects deletion of
 a branch with dependent branches or tags. Coordinate changes with cleanup,

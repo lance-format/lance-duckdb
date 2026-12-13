@@ -402,7 +402,14 @@ pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
         .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))?
         .map_err(|e| FfiError::new(ErrorCode::DatasetOpen, e.to_string()))?;
         // SAFETY: the change is borrowed for this synchronous call.
-        unsafe { super::branches::mutate_branch(&namespace, vec![table.to_owned()], change) }
+        unsafe {
+            super::branches::mutate_branch(
+                &namespace,
+                vec![table.to_owned()],
+                change,
+                super::branches::BranchAuthority::Directory,
+            )
+        }
     })())
 }
 
