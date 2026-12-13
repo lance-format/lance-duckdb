@@ -1338,6 +1338,8 @@ tags directly.
 ### Create and drop branches
 
 Use a writable directory or managed REST attachment in autocommit mode.
+For relative directory attachments, keep the working directory fixed.
+Reference changes fail if the attachment would resolve to another location.
 
 ```sql
 ALTER TABLE ns.main.my_table CREATE BRANCH 'dev' AT VERSION 7;

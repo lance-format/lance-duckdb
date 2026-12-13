@@ -24,6 +24,20 @@ def main():
             return 200, {"namespaces": []}
         if path.endswith("/namespace/default/table/list"):
             return 200, {"tables": tables}
+        if path.endswith("/namespace/second/list"):
+            return 200, {"namespaces": []}
+        if path.endswith("/namespace/second/table/list"):
+            return 200, {"tables": ["sales"]}
+        if path.endswith("/table/default$sales/describe"):
+            return 404, {"code": 4, "error": "table not found"}
+        if "/table/second$sales/" in path:
+            if path.endswith("/describe"):
+                return 200, {"managed_versioning": True}
+            if path.endswith("/tags/list"):
+                return 200, {"tags": {"v1": {"version": 1, "manifestSize": 0}}}
+            if path.endswith("/branches/delete"):
+                changes.append(("second", body["name"]))
+                return 200, {}
         if "/table/default$Sales/" in path:
             op = path.split("/table/default$Sales/")[1]
             if op != "branches/list" and body.get("id") != ["default", "Sales"]:
@@ -74,7 +88,14 @@ def main():
                         raise AssertionError(f"{statement} succeeded, expected {message!r}")
 
                 sql(f"ATTACH 'default' AS ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:{server.server_port}')")
-                alter = "ALTER TABLE ns.main.sales "
+                sql(f"ATTACH 'second' AS other (TYPE LANCE, ENDPOINT 'http://127.0.0.1:{server.server_port}')")
+                sql("SET search_path = 'ns.main,other.main'")
+                # A cold lookup must skip the first catalog's differently cased Sales.
+                assert sql("SELECT count(*) FROM lance_tags('sales')", 1) == [1]
+                sql("ALTER TABLE sales DROP BRANCH 'target'")
+                assert changes == [("second", "target")], changes
+                changes.clear()
+                alter = "ALTER TABLE ns.main.Sales "
                 create = alter + "CREATE BRANCH 'dev'"
                 drop = alter + "DROP BRANCH 'dev'"
                 sql("BEGIN")
