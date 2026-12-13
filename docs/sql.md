@@ -633,7 +633,8 @@ The new field and its default share a single branch commit. Main and earlier
 versions keep their original schemas. Use ordinary `ALTER TABLE` for main.
 Use a constant default that DuckDB can evaluate in a single ADD COLUMN.
 DuckDB casts it to the column type before Lance backfills existing rows.
-Constraints and volatile defaults are unsupported.
+Constraints, collations, explicit compression and volatile defaults are
+unsupported.
 
 On legacy (0.1) files, only string and binary columns support a null backfill.
 Use a non-null default for other types. Legacy files treat empty strings and

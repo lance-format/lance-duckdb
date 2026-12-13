@@ -610,6 +610,13 @@ static unique_ptr<AlterInfo> ParseBranchAddColumn(ClientContext &context,
   auto binder = Binder::CreateBinder(context);
   binder->SetSearchPath(table.catalog, table.schema.GetSchemaPath());
   binder->BindLogicalType(add.new_column.TypeMutable());
+  const auto &type = add.new_column.Type();
+  if ((type.id() == LogicalTypeId::VARCHAR &&
+       !StringType::GetCollation(type).empty()) ||
+      add.new_column.CompressionType() != CompressionType::COMPRESSION_AUTO) {
+    throw BinderException(
+        "Lance ON BRANCH does not support COLLATE or USING COMPRESSION");
+  }
   return std::move(alter);
 }
 

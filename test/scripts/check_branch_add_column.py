@@ -139,6 +139,8 @@ def main():
                         alter = f"ALTER TABLE {name} ON BRANCH 'dev' ADD COLUMN"
                         assert sql(f"SELECT id FROM {branch}", 1) == [99]
                         fails(f"ALTER TABLE {name} ON BRANCH 'DEV' ADD COLUMN bad INT", "Failed to open Lance branch")
+                        fails(f"{alter} bad VARCHAR COLLATE nocase DEFAULT 'Hello'", "does not support COLLATE")
+                        fails(f"{alter} bad INT USING COMPRESSION UNCOMPRESSED", "USING COMPRESSION")
                         fails(f"{alter} bad INTEGER DEFAULT 'oops'", "Could not convert")
                         fails(f"{alter} IF NOT EXISTS bad DOUBLE DEFAULT random()", "requires a constant default")
                         sql(f"{alter} score INTEGER DEFAULT 41.8")
