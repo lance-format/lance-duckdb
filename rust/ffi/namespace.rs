@@ -177,6 +177,7 @@ pub(super) struct BranchPublication {
     id: Vec<String>,
     attempted: OnceLock<()>,
     pub(super) rejection: OnceLock<String>,
+    pub(super) registered: Mutex<Option<RegisteredManifest>>,
 }
 
 #[derive(Debug)]
@@ -322,12 +323,12 @@ impl LanceNamespace for DescribeObservingNamespace {
                     .map_err(|err| {
                         LanceError::io(format!("cannot confirm branch registration: {err}"))
                     })?;
-                if !RegisteredManifest::parse(&target.version, version)
-                    .map_err(LanceError::io)?
-                    .is_final()
-                {
+                let registered =
+                    RegisteredManifest::parse(&target.version, version).map_err(LanceError::io)?;
+                if !registered.is_final() {
                     return Err(LanceError::io("pending branch manifest"));
                 }
+                *publish.registered.lock().unwrap() = Some(registered);
                 return Ok(target);
             }
         }
@@ -446,6 +447,7 @@ impl LanceNamespace for DescribeObservingNamespace {
                     "branch version does not match the published manifest",
                 ));
             }
+            *publish.registered.lock().unwrap() = Some(target);
             return Ok(response);
         }
         let NamespaceSnapshot::Creating { publication, .. } = &self.snapshot else {
@@ -1606,6 +1608,7 @@ async fn open_registered_version(
             id: table_id.clone(),
             attempted: OnceLock::new(),
             rejection: OnceLock::new(),
+            registered: Mutex::new(None),
         })
     });
     let (builder, binding) = describe_namespace_dataset(

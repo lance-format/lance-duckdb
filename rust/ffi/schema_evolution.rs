@@ -435,18 +435,6 @@ fn dataset_add_columns_inner(
 ) -> FfiResult<()> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let mut ds = (*handle.dataset).clone();
-    let add_error = |kind: &str, err: lance::Error| {
-        let detail = handle
-            .branch_publication
-            .as_ref()
-            .and_then(|p| p.rejection.get())
-            .cloned()
-            .unwrap_or_else(|| err.to_string());
-        FfiError::new(
-            ErrorCode::DatasetAddColumns,
-            format!("dataset add_columns({kind}): {detail}"),
-        )
-    };
 
     let output_schema = parse_arrow_schema(new_columns_schema, "new_columns_schema")?;
     super::write::reject_variable_width_fixed_size_list(output_schema.fields())
@@ -563,7 +551,7 @@ fn dataset_add_columns_inner(
     } else {
         None
     };
-    if let Some(value) = value {
+    let (transform, read_columns, kind) = if let Some(value) = value {
         let field = output_schema.field(0);
         let value = if is_blob_v2_field(field) {
             blob_v2_array_from_bytes(field.name(), value.as_ref())
@@ -582,19 +570,13 @@ fn dataset_add_columns_inner(
             result_checkpoint: None,
         });
         // The backfill only needs the batch length, never a source column.
-        return match runtime::block_on(ds.add_columns(transform, Some(Vec::new()), batch_size)) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(add_error("default", err)),
-            Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-        };
-    }
-    if expressions_len == 0 {
-        let transforms = NewColumnTransform::AllNulls(output_schema);
-        match runtime::block_on(ds.add_columns(transforms, None, batch_size)) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(add_error("all_nulls", err)),
-            Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-        }
+        (transform, Some(Vec::new()), "default")
+    } else if expressions_len == 0 {
+        (
+            NewColumnTransform::AllNulls(output_schema),
+            None,
+            "all_nulls",
+        )
     } else {
         let exprs = unsafe { optional_cstr_array(expressions, expressions_len, "expressions")? };
         if exprs.len() != output_schema.fields().len() {
@@ -712,12 +694,41 @@ fn dataset_add_columns_inner(
                 .map(|f| f.name().clone())
                 .collect::<Vec<_>>(),
         );
-        match runtime::block_on(ds.add_columns(transforms, read_columns, batch_size)) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(add_error("sql", err)),
-            Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+        (transforms, read_columns, "sql")
+    };
+    let outcome = runtime::block_on(ds.add_columns(transform, read_columns, batch_size))
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?;
+    if let Err(err) = outcome {
+        let detail = handle
+            .branch_publication
+            .as_ref()
+            .and_then(|p| p.rejection.get())
+            .cloned()
+            .unwrap_or_else(|| err.to_string());
+        return Err(FfiError::new(
+            ErrorCode::DatasetAddColumns,
+            format!("dataset add_columns({kind}): {detail}"),
+        ));
+    }
+    if let Some(publish) = &handle.branch_publication {
+        // Even when the transaction matches, Lance may have recovered it
+        // from a canonical file because the registered object was missing.
+        let location = ds.manifest_location();
+        if handle.dataset.version_id().checked_add(1) != Some(ds.version_id())
+            || ds.version_id() != location.version
+            || ds.manifest.branch != handle.dataset.manifest.branch
+            || !publish
+                .registered
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|record| record.matches(location))
+        {
+            return Err(FfiError::new(ErrorCode::DatasetAddColumns,
+                "branch commit outcome is unknown: the committed manifest does not match the registration"));
         }
     }
+    Ok(())
 }
 
 #[no_mangle]

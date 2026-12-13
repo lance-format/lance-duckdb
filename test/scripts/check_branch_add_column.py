@@ -94,6 +94,10 @@ def main():
                 return 200, {"versions": [record(branch, head)] if head else []}
             if op == "version/describe":
                 lookups.append((branch, version))
+                if publish_error == "missing_path" and version == 5 and manifest(branch, version).exists():
+                    missing = record(branch, version)
+                    missing["manifest_path"] = "registered/" + manifest(branch, version).name
+                    return 200, {"version": missing}
                 if version > versions.get(branch, 0):
                     return 404, {"code": 11, "error": "version not registered"}
                 return 200, {"version": record(branch, version)}
@@ -105,7 +109,7 @@ def main():
                     return 403, {"code": 15, "error": "publication rejected"}
                 staged = Path("/") / body["manifest_path"]
                 staged.replace(manifest(branch, version))
-                if publish_error == "storage_only":
+                if publish_error in ("storage_only", "missing_path"):
                     return 500, {"code": 18, "error": "registration failed"}
                 versions[branch] = version
                 if publish_error == "lost_ack":
@@ -222,22 +226,26 @@ def main():
                     assert sql(f"SELECT id, score FROM {branch}", 2) == [99, 42]
                     # Even this transaction's own physical manifest is not proof
                     # of publication without a matching catalog registration.
-                    publish_error = "storage_only"
-                    fails(f"{alter} hidden INTEGER", "unknown")
-                    assert versions["dev"] == 4 and manifest("dev", 5).exists()
-                    fails(f"SELECT hidden FROM {branch}", "hidden")
-                    manifest("dev", 5).unlink()
+                    for publish_error, definition in (
+                        ("storage_only", "INTEGER"),
+                        ("missing_path", "INTEGER"),
+                        ("missing_path", "INTEGER DEFAULT 88"),
+                    ):
+                        fails(f"{alter} hidden {definition}", "unknown")
+                        assert versions["dev"] == 4 and manifest("dev", 5).exists()
+                        fails(f"SELECT hidden FROM {branch}", "hidden")
+                        manifest("dev", 5).unlink()
                     publish_error = "lost_ack"
                     sql(f"{alter} recovered INTEGER DEFAULT 8")
                     assert sql(f"SELECT recovered FROM {branch}", 1, reader) == [8]
-                    assert writes == [("dev", 4)] + [("dev", 5)] * 4, writes
+                    assert writes == [("dev", 4)] + [("dev", 5)] * 6, writes
                     # Native conflict resolution permits Merge over UpdateConfig.
                     # Do not rebase a managed schema change onto an unregistered v6.
                     sql(f"ALTER TABLE '{table}/tree/dev' SET AUTO_CLEANUP WITH (interval=1000, older_than='45d')")
                     assert manifest("dev", 6).exists()
                     publish_error = None
                     fails(f"{alter} leaked INTEGER", "Failed to add column")
-                    assert len(writes) == 5, writes
+                    assert len(writes) == 7, writes
                     assert not manifest("dev", 7).exists()
                     # A readable physical v4 cannot override a catalog pinned to v3.
                     versions["dev"] = 3
@@ -250,7 +258,7 @@ def main():
                     fails(f"{alter} orphan INTEGER", "Lance branch")
                     managed = False
                     fails(f"{alter} unmanaged INTEGER", "require managed versioning")
-                    assert len(writes) == 5 and not manifest(None, 4).exists()
+                    assert len(writes) == 7 and not manifest(None, 4).exists()
             finally:
                 server.shutdown()
                 thread.join()
