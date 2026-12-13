@@ -87,6 +87,7 @@ int32_t lance_dataset_version_at_timestamp(void *dataset,
                                            uint64_t *out_version);
 int32_t lance_dataset_checkout_version(void *dataset, uint64_t version,
                                        void **out_dataset);
+const char *lance_dataset_branch_uri(void *dataset);
 int32_t lance_dataset_checkout_named_ref(void *dataset, const char *reference,
                                          void **out_dataset);
 int32_t lance_dataset_uses_stable_row_ids(void *dataset,
@@ -218,12 +219,11 @@ void lance_delete_abort(void *delete_handle);
 int32_t lance_delete_all_uncommitted(void *dataset, void **out_transaction,
                                      int64_t *out_deleted_rows);
 
-int32_t lance_dataset_add_columns(void *dataset,
-                                  const ArrowSchema *new_columns_schema,
-                                  const char **expressions,
-                                  size_t expressions_len, uint32_t batch_size,
-                                  const uint8_t *blob_columns,
-                                  size_t blob_columns_len);
+int32_t
+lance_dataset_add_columns(void *dataset, const ArrowSchema *new_columns_schema,
+                          ArrowArray *constant, const char **expressions,
+                          size_t expressions_len, uint32_t batch_size,
+                          const uint8_t *blob_columns, size_t blob_columns_len);
 int32_t lance_dataset_drop_columns(void *dataset, const char **columns,
                                    size_t columns_len);
 int32_t lance_dataset_alter_columns_rename(void *dataset, const char *path,

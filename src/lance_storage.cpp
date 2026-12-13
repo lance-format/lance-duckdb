@@ -1022,9 +1022,9 @@ public:
       throw TransactionException(
           "Lance table changed concurrently; retry ADD COLUMN");
     }
-    auto ticket = LanceAcquireWriteTicket(
-        context, LanceBuildDatasetCacheKeyForTable(context, table), true,
-        LanceFencePhysicalUriForTable(context, table));
+    const auto key = LanceBuildDatasetCacheKeyForTable(context, table);
+    const auto root_uri = LanceFencePhysicalUriForTable(context, table);
+    auto ticket = LanceAcquireWriteTicket(context, key, true, root_uri);
     const auto &cfg = table.NamespaceConfig();
     string uri;
     string reference = "branch:" + branch;
@@ -1052,6 +1052,17 @@ public:
       throw IOException("Failed to open Lance branch '%s'%s", branch,
                         LanceFormatErrorSuffix());
     }
+    // A destructive VACUUM can also target the checked-out data directory
+    // directly. An unknown root already excludes cleanup instance-wide.
+    LanceWriteTicketPtr branch_ticket;
+    if (!root_uri.empty()) {
+      unique_ptr<const char, decltype(&lance_free_string)> location(
+          lance_dataset_branch_uri(dataset.get()), lance_free_string);
+      branch_ticket = LanceAcquireWriteTicket(
+          context, key, true,
+          location ? LanceFencePhysicalUriForPath(context, location.get())
+                   : string());
+    }
     auto live = LanceTableSchema::FromDataset(context, dataset.get());
     if (live.columns.ColumnExists(add.new_column.Name())) {
       if (add.if_column_not_exists) {
@@ -1063,7 +1074,7 @@ public:
     context.BlockingInterruptCheck();
     // The catalog entry describes main. Never replace it with the branch
     // schema.
-    table.AddColumn(context, dataset.get(), uri, add);
+    table.AddColumn(context, dataset.get(), uri, add, true);
   }
 
   vector<string> CachedDatasetKeys(ClientContext &context) {

@@ -631,7 +631,9 @@ REST attachment. Run one `ADD COLUMN` in autocommit mode. The statement opens
 the branch head at execution and checks `IF NOT EXISTS` against that schema.
 The new field and its default share a single branch commit. Main and earlier
 versions keep their original schemas. Use ordinary `ALTER TABLE` for main.
-Constraints and defaults requiring multiple DuckDB statements are unsupported.
+Use a constant default that DuckDB can evaluate in a single ADD COLUMN.
+DuckDB casts it to the column type before Lance backfills existing rows.
+Constraints and volatile defaults are unsupported.
 
 Managed REST reads of a branch head use `ListTableVersions` with the branch
 name. Both head and fixed reads open the manifest from `DescribeTableVersion`.

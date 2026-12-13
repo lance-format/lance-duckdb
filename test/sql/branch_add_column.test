@@ -80,5 +80,21 @@ SELECT max(version) FROM lance_versions('ns.t');
 ----
 2
 
+# A typed constant cannot be mistaken for an existing field or
+# reinterpreted with a different engine's division semantics.
+statement ok
+CREATE TABLE ns.constants AS SELECT 99 AS "42";
+
+statement ok
+ALTER TABLE ns.constants ADD COLUMN score INTEGER DEFAULT 41.8;
+
+statement ok
+ALTER TABLE ns.constants ADD COLUMN IF NOT EXISTS ratio DOUBLE DEFAULT (1 / 2);
+
+query IIR
+SELECT * FROM ns.constants;
+----
+99	42	0.5
+
 statement ok
 DETACH ns;

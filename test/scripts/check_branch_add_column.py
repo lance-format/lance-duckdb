@@ -2,14 +2,48 @@
 
 import argparse
 import json
+import os
 import shutil
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from check_directory_time_travel import binding_connections
+
+
+def check_cleanup_first(library, root):
+    # Arm the existing cleanup hold before dispatching either thread. The
+    # destructive cleanup waits for two reservations at distinct locations.
+    with binding_connections(library) as (sql, cleaner, _):
+        path = root / "local.lance/tree/dev"
+        sql(f"ATTACH '{root}' AS dir (TYPE LANCE)")
+        sql("CREATE TABLE dir.unrelated AS SELECT 1 AS id")
+        os.environ["LANCE_FENCE_CLEANUP_HOLD"] = "local.lance:2"
+        try:
+            sql(f"VACUUM LANCE '{path}' WITH (dry_run=true)")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                cleanup = pool.submit(
+                    sql,
+                    f"VACUUM LANCE '{path}' WITH (delete_unverified=true, older_than_seconds=3153600000)",
+                    0,
+                    cleaner,
+                )
+                blocked = False
+                try:
+                    sql("ALTER TABLE dir.local ON BRANCH 'dev' ADD COLUMN risky INTEGER DEFAULT 17")
+                except RuntimeError as exc:
+                    if "delete_unverified cleanup is running" not in str(exc):
+                        raise
+                    blocked = True
+                finally:
+                    sql("INSERT INTO dir.unrelated VALUES (2)")
+                cleanup.result()
+                assert blocked, "branch writer admitted during cleanup of its data directory"
+        finally:
+            del os.environ["LANCE_FENCE_CLEANUP_HOLD"]
 
 
 def main():
@@ -22,6 +56,7 @@ def main():
         fixture = Path(__file__).resolve().parents[1] / "data/branch_tag_fixture.lance"
         shutil.copytree(fixture, table)
         shutil.copytree(fixture, root / "local.lance")
+        check_cleanup_first(args.library, root)
         versions = {None: 3, "dev": 3}
         writes = []
         reject = False
@@ -105,6 +140,7 @@ def main():
                         assert sql(f"SELECT id FROM {branch}", 1) == [99]
                         fails(f"ALTER TABLE {name} ON BRANCH 'DEV' ADD COLUMN bad INT", "Failed to open Lance branch")
                         fails(f"{alter} bad INTEGER DEFAULT 'oops'", "Could not convert")
+                        fails(f"{alter} IF NOT EXISTS bad DOUBLE DEFAULT random()", "requires a constant default")
                         sql(f"{alter} score INTEGER DEFAULT 41.8")
                         assert sql(f"SELECT id, score FROM {branch}", 2, reader) == [99, 42]
                         assert sql(f"SELECT id FROM {name}", 1) == [3]
@@ -114,6 +150,13 @@ def main():
                         sql(f"{alter} IF NOT EXISTS score INTEGER")
                     sql("ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN extra BIGINT")
                     assert sql("SELECT count(extra) FROM dir.main.local AT (VERSION => 'branch:dev')", 1) == [0]
+                    sql(
+                        "ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN IF NOT EXISTS ratio DOUBLE DEFAULT (1/2)"
+                    )
+                    assert sql("SELECT ratio = 0.5 FROM dir.main.local AT (VERSION => 'branch:dev')", 1) == [1]
+                    sql("""ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN "42" INTEGER DEFAULT 99""")
+                    sql("ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN exact INTEGER DEFAULT 42")
+                    assert sql("""SELECT "42", exact FROM dir.main.local AT (VERSION => 'branch:dev')""", 2) == [99, 42]
                     assert writes == [("dev", 4)], writes
                     assert b"duckdb_default_expr" in manifest("dev", 4).read_bytes()
                     reject = True

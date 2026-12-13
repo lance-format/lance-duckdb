@@ -34,17 +34,6 @@
 
 namespace duckdb {
 
-static string LanceHexEncode(const string &bytes) {
-  static constexpr char kHexDigits[] = "0123456789ABCDEF";
-  string result;
-  result.reserve(bytes.size() * 2);
-  for (auto byte : bytes) {
-    result.push_back(kHexDigits[(static_cast<uint8_t>(byte) >> 4) & 0x0F]);
-    result.push_back(kHexDigits[static_cast<uint8_t>(byte) & 0x0F]);
-  }
-  return result;
-}
-
 static void RestoreColumnDefault(ClientContext &context,
                                  const ArrowSchema &field,
                                  ColumnDefinition &column) {
@@ -504,8 +493,8 @@ LanceTableEntry::AtClause(ClientContext &context, const BoundAtClause &at,
 }
 
 void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
-                                const string &display_uri,
-                                AddColumnInfo &add) const {
+                                const string &display_uri, AddColumnInfo &add,
+                                bool on_branch) const {
   vector<string> names{add.new_column.Name().GetIdentifierName()};
   vector<LogicalType> types{add.new_column.Type()};
 
@@ -517,7 +506,9 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
                                 props);
   LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);
 
-  vector<string> expressions;
+  DataChunk constant;
+  ArrowArrayWrapper array;
+  const char *expression = nullptr;
   const bool has_default = add.new_column.HasDefaultValue();
   string default_sql;
   if (has_default) {
@@ -535,51 +526,30 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
     default_sql = add.new_column.DefaultValue().ToString();
 
     auto &bound_default = *bound_defaults[0];
-    if (types[0].id() == LogicalTypeId::BLOB) {
-      // Lance's DataFusion planner has no BLOB type. Fold the DuckDB
-      // default with the native binder/evaluator, then hand the exact
-      // bytes to the existing expression path as a hex literal. Only
-      // constant-foldable BLOB defaults are supported: URI ingestion is
-      // a DML value contract, not a stored default.
-      if (!bound_default.IsFoldable() || bound_default.IsVolatile()) {
-        throw NotImplementedException(
-            "ALTER TABLE ADD COLUMN BLOB DEFAULT only supports "
-            "constant-foldable values, not columns or volatile "
-            "functions");
-      }
-      Value default_value;
-      if (!ExpressionExecutor::TryEvaluateScalar(context, bound_default,
-                                                 default_value)) {
-        throw NotImplementedException(
-            "ALTER TABLE ADD COLUMN BLOB DEFAULT could not be folded to "
-            "a constant value");
-      }
-      if (default_value.IsNull()) {
-        expressions.push_back("NULL");
-      } else {
-        auto bytes = default_value.GetValueUnsafe<string_t>().GetString();
-        expressions.push_back("X'" + LanceHexEncode(bytes) + "'");
-      }
-    } else if (bound_default.IsFoldable()) {
-      // Arrow's permissive casts can silently produce NULL or truncate a
-      // fraction. Apply DuckDB's cast before starting the external mutation.
+    if (bound_default.IsFoldable() && !bound_default.IsVolatile()) {
+      // Preserve DuckDB's type and value. Re-parsing a literal in Lance can
+      // resolve it as a column name or give it different cast semantics.
       auto value = ExpressionExecutor::EvaluateScalar(context, bound_default);
-      if (value.IsNull()) {
-        expressions.push_back("NULL");
-      } else if (types[0].IsIntegral() ||
-                 types[0].id() == LogicalTypeId::BOOLEAN) {
-        expressions.push_back(value.ToString());
-      } else {
-        expressions.push_back(default_sql);
+      if (!value.IsNull()) {
+        constant.Initialize(context, types, 1);
+        constant.data[0].Append(value);
+        constant.CheckCardinality(1);
+        LanceValidateUhugeintValues(context, constant);
+        unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>>
+            extensions;
+        ArrowConverter::ToArrowArray(constant, &array.arrow_array, props,
+                                     extensions);
       }
+    } else if (on_branch) {
+      throw NotImplementedException(
+          "Lance branch ADD COLUMN requires a constant default");
+    } else if (types[0].id() == LogicalTypeId::BLOB) {
+      throw NotImplementedException("ALTER TABLE ADD COLUMN BLOB DEFAULT only "
+                                    "supports constant-foldable values");
     } else {
-      expressions.push_back(default_sql);
+      // Preserve the existing per-row expression path for nonconstant defaults.
+      expression = default_sql.c_str();
     }
-  }
-  vector<const char *> expr_ptrs;
-  expr_ptrs.reserve(expressions.size());
-  for (auto &e : expressions) {
-    expr_ptrs.push_back(e.c_str());
   }
   auto blob_flags = LanceBlobFlagsForTypes(types);
 
@@ -595,7 +565,8 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
 
   auto rc = lance_dataset_add_columns(
       dataset, &new_schema_root.arrow_schema,
-      expr_ptrs.empty() ? nullptr : expr_ptrs.data(), expr_ptrs.size(), 0,
+      array.arrow_array.release ? &array.arrow_array : nullptr,
+      expression ? &expression : nullptr, expression ? 1 : 0, 0,
       blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size());
   if (rc != 0) {
     throw IOException("Failed to add column to Lance dataset: " + display_uri +
@@ -644,7 +615,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
     switch (alter.alter_table_type) {
     case AlterTableType::ADD_COLUMN: {
       auto &add = info.Cast<AddColumnInfo>();
-      AddColumn(context, dataset.get(), display_uri, add);
+      AddColumn(context, dataset.get(), display_uri, add, false);
       break;
     }
     case AlterTableType::REMOVE_COLUMN: {

@@ -565,6 +565,16 @@ pub(super) fn parse_named_ref(reference: &str) -> FfiResult<Ref> {
     Ok(Ref::from((branch, version)))
 }
 
+/// Return the checked-out location for the local cleanup fence.
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_branch_uri(dataset: *mut c_void) -> *const c_char {
+    // SAFETY: The caller keeps the checked-out handle alive for the entire call.
+    match unsafe { dataset_handle(dataset) } {
+        Ok(handle) => super::util::to_c_string(handle.dataset.uri()).into_raw(),
+        Err(_) => ptr::null(),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_checkout_named_ref(
     dataset: *mut c_void,

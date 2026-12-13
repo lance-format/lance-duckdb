@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 use arrow::compute;
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Duration, Utc};
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, RemovalStats};
@@ -395,6 +395,7 @@ fn parse_arrow_schema(schema: *const c_void, what: &'static str) -> FfiResult<Ar
 pub unsafe extern "C" fn lance_dataset_add_columns(
     dataset: *mut c_void,
     new_columns_schema: *const c_void,
+    constant: *mut c_void,
     expressions: *const *const c_char,
     expressions_len: usize,
     batch_size: u32,
@@ -404,6 +405,7 @@ pub unsafe extern "C" fn lance_dataset_add_columns(
     match dataset_add_columns_inner(
         dataset,
         new_columns_schema,
+        constant,
         expressions,
         expressions_len,
         batch_size,
@@ -424,6 +426,7 @@ pub unsafe extern "C" fn lance_dataset_add_columns(
 fn dataset_add_columns_inner(
     dataset: *mut c_void,
     new_columns_schema: *const c_void,
+    constant: *mut c_void,
     expressions: *const *const c_char,
     expressions_len: usize,
     batch_size: u32,
@@ -463,6 +466,7 @@ fn dataset_add_columns_inner(
             .map(|flag| *flag != 0)
             .collect()
     };
+    let input_fields = output_schema.fields().clone();
     let output_schema = add_blob_v2_schema_fields(&ds, output_schema, &blob_flags)?;
 
     let batch_size = if batch_size == 0 {
@@ -471,6 +475,51 @@ fn dataset_add_columns_inner(
         Some(batch_size)
     };
 
+    if !constant.is_null() {
+        // The C++ binder exports one typed row. Import the array only. The
+        // schema and its stored-default metadata remain owned by the caller.
+        // SAFETY: constant is a live, writable ArrowArray matching input_fields.
+        let array = unsafe { arrow::ffi::FFI_ArrowArray::from_raw(constant.cast()) };
+        let data = unsafe {
+            arrow_array::ffi::from_ffi_and_data_type(array, DataType::Struct(input_fields))
+        }
+        .map_err(|err| {
+            FfiError::new(ErrorCode::InvalidArgument, format!("import default: {err}"))
+        })?;
+        let row = arrow_array::StructArray::from(data);
+        if row.len() != 1 || row.num_columns() != 1 || expressions_len != 0 {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "expected one constant default",
+            ));
+        }
+        let field = output_schema.field(0);
+        let value = if is_blob_v2_field(field) {
+            blob_v2_array_from_bytes(field.name(), row.column(0).as_ref())
+                .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err))?
+        } else {
+            row.column(0).clone()
+        };
+        let schema = output_schema.clone();
+        let transform = NewColumnTransform::BatchUDF(BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let indices = arrow_array::UInt32Array::from(vec![0; batch.num_rows()]);
+                let column = compute::take(value.as_ref(), &indices, None)?;
+                Ok(RecordBatch::try_new(schema.clone(), vec![column])?)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        });
+        // The backfill only needs the batch length, never a source column.
+        return match runtime::block_on(ds.add_columns(transform, Some(Vec::new()), batch_size)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(FfiError::new(
+                ErrorCode::DatasetAddColumns,
+                format!("dataset add_columns(default): {err}"),
+            )),
+            Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+        };
+    }
     if expressions_len == 0 {
         let transforms = NewColumnTransform::AllNulls(output_schema);
         match runtime::block_on(ds.add_columns(transforms, None, batch_size)) {
