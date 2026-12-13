@@ -614,10 +614,10 @@ public:
     if (!pin) {
       string uri;
       std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-          LanceOpenDatasetInNamespace(
-              context, endpoint, table_id, bearer_token, api_key, delimiter,
-              headers_tsv, uri, version,
-              reference ? reference->c_str() + 4 : nullptr),
+          LanceOpenDatasetInNamespace(context, endpoint, table_id, bearer_token,
+                                      api_key, delimiter, headers_tsv, uri,
+                                      version,
+                                      reference ? reference->c_str() : nullptr),
           lance_close_dataset);
       if (!dataset) {
         if (!uri.empty()) {
@@ -1012,6 +1012,58 @@ public:
       throw IOException(string("Failed to ") + (version ? "create" : "drop") +
                         " Lance tag" + LanceFormatErrorSuffix());
     }
+  }
+
+  void AddBranchColumn(ClientContext &context, const LanceTableEntry &table,
+                       const string &branch, AddColumnInfo &add) {
+    lock_guard<mutex> guard(table_lock);
+    auto current = tables.find(table.name);
+    if (current == tables.end() || current->second.get() != &table) {
+      throw TransactionException(
+          "Lance table changed concurrently; retry ADD COLUMN");
+    }
+    auto ticket = LanceAcquireWriteTicket(
+        context, LanceBuildDatasetCacheKeyForTable(context, table), true,
+        LanceFencePhysicalUriForTable(context, table));
+    const auto &cfg = table.NamespaceConfig();
+    string uri;
+    string reference = "branch:" + branch;
+    using Dataset = std::unique_ptr<void, decltype(&lance_close_dataset)>;
+    Dataset dataset(nullptr, lance_close_dataset);
+    if (directory_ns) {
+      if (ResolveSnapshotPath(cfg.root, false) != directory_ns->snapshot_root ||
+          FindDirectoryNamespaceTable(
+              *directory_ns, table.name.GetIdentifierName()) != cfg.table_id) {
+        throw CatalogException(
+            "Lance directory no longer matches the bound table");
+      }
+      Dataset source(LanceOpenDatasetForTable(context, table, uri),
+                     lance_close_dataset);
+      void *snapshot = nullptr;
+      if (source && lance_dataset_checkout_named_ref(
+                        source.get(), reference.c_str(), &snapshot) == 0) {
+        dataset.reset(snapshot);
+      }
+    } else {
+      dataset.reset(
+          LanceOpenDatasetForTable(context, table, uri, reference.c_str()));
+    }
+    if (!dataset) {
+      throw IOException("Failed to open Lance branch '%s'%s", branch,
+                        LanceFormatErrorSuffix());
+    }
+    auto live = LanceTableSchema::FromDataset(context, dataset.get());
+    if (live.columns.ColumnExists(add.new_column.Name())) {
+      if (add.if_column_not_exists) {
+        return;
+      }
+      throw CatalogException("Column '%s' already exists on branch '%s'",
+                             add.new_column.Name(), branch);
+    }
+    context.BlockingInterruptCheck();
+    // The catalog entry describes main. Never replace it with the branch
+    // schema.
+    table.AddColumn(context, dataset.get(), uri, add);
   }
 
   vector<string> CachedDatasetKeys(ClientContext &context) {
@@ -1588,8 +1640,7 @@ private:
             // reports an invalid selector.
           }
         }
-        if (version.IsValid() ||
-            (reference && StringUtil::StartsWith(*reference, "tag:"))) {
+        if (version.IsValid() || reference) {
           auto &context = *transaction.context;
           auto state =
               context.registered_state->GetOrCreate<LanceCatalogQueryState>(
@@ -1851,6 +1902,13 @@ void LanceTableEntry::MutateTag(ClientContext &context, const string &tag,
                                 const int64_t *version) const {
   auto &owner = dynamic_cast<LanceSchemaEntry &>(schema);
   owner.MutateTag(context, *this, tag, version);
+}
+
+void LanceTableEntry::AddBranchColumn(ClientContext &context,
+                                      const string &branch,
+                                      AddColumnInfo &add) const {
+  auto &owner = dynamic_cast<LanceSchemaEntry &>(schema);
+  owner.AddBranchColumn(context, *this, branch, add);
 }
 
 bool LanceTryReplaceStaleTableEntry(ClientContext &context,

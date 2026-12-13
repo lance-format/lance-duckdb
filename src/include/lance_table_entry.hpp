@@ -85,6 +85,10 @@ public:
                   CreateTableInfo &info, LanceNamespaceTableConfig config,
                   shared_ptr<LanceDatasetCacheEntry> historical = nullptr);
 
+  void AddBranchColumn(ClientContext &context, const string &branch,
+                       AddColumnInfo &add) const;
+  void AddColumn(ClientContext &context, void *dataset,
+                 const string &display_uri, AddColumnInfo &add) const;
   unique_ptr<CatalogEntry> AlterEntry(ClientContext &context,
                                       AlterInfo &info) override;
   void MutateTag(ClientContext &context, const string &tag,

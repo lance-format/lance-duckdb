@@ -503,6 +503,106 @@ LanceTableEntry::AtClause(ClientContext &context, const BoundAtClause &at,
   return entry;
 }
 
+void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
+                                const string &display_uri,
+                                AddColumnInfo &add) const {
+  vector<string> names{add.new_column.Name().GetIdentifierName()};
+  vector<LogicalType> types{add.new_column.Type()};
+
+  ArrowSchemaWrapper new_schema_root;
+  memset(&new_schema_root.arrow_schema, 0,
+         sizeof(new_schema_root.arrow_schema));
+  auto props = context.GetClientProperties();
+  ArrowConverter::ToArrowSchema(&new_schema_root.arrow_schema, types, names,
+                                props);
+  LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);
+
+  vector<string> expressions;
+  const bool has_default = add.new_column.HasDefaultValue();
+  string default_sql;
+  if (has_default) {
+    // DuckDB rebinds stored defaults for subsequent DML. Validate them
+    // before committing the external schema change.
+    auto default_binder = Binder::CreateBinder(context);
+    vector<unique_ptr<Expression>> bound_defaults;
+    default_binder->BindDefaultValue(add.new_column, bound_defaults,
+                                     catalog.GetName().GetIdentifierName(),
+                                     schema.GetSchemaPath());
+    if (bound_defaults.size() != 1 || !bound_defaults[0]) {
+      throw InternalException(
+          "DuckDB default binder returned an unexpected result");
+    }
+    default_sql = add.new_column.DefaultValue().ToString();
+
+    auto &bound_default = *bound_defaults[0];
+    if (types[0].id() == LogicalTypeId::BLOB) {
+      // Lance's DataFusion planner has no BLOB type. Fold the DuckDB
+      // default with the native binder/evaluator, then hand the exact
+      // bytes to the existing expression path as a hex literal. Only
+      // constant-foldable BLOB defaults are supported: URI ingestion is
+      // a DML value contract, not a stored default.
+      if (!bound_default.IsFoldable() || bound_default.IsVolatile()) {
+        throw NotImplementedException(
+            "ALTER TABLE ADD COLUMN BLOB DEFAULT only supports "
+            "constant-foldable values, not columns or volatile "
+            "functions");
+      }
+      Value default_value;
+      if (!ExpressionExecutor::TryEvaluateScalar(context, bound_default,
+                                                 default_value)) {
+        throw NotImplementedException(
+            "ALTER TABLE ADD COLUMN BLOB DEFAULT could not be folded to "
+            "a constant value");
+      }
+      if (default_value.IsNull()) {
+        expressions.push_back("NULL");
+      } else {
+        auto bytes = default_value.GetValueUnsafe<string_t>().GetString();
+        expressions.push_back("X'" + LanceHexEncode(bytes) + "'");
+      }
+    } else if (bound_default.IsFoldable()) {
+      // Arrow's permissive casts can silently produce NULL or truncate a
+      // fraction. Apply DuckDB's cast before starting the external mutation.
+      auto value = ExpressionExecutor::EvaluateScalar(context, bound_default);
+      if (value.IsNull()) {
+        expressions.push_back("NULL");
+      } else if (types[0].IsIntegral() ||
+                 types[0].id() == LogicalTypeId::BOOLEAN) {
+        expressions.push_back(value.ToString());
+      } else {
+        expressions.push_back(default_sql);
+      }
+    } else {
+      expressions.push_back(default_sql);
+    }
+  }
+  vector<const char *> expr_ptrs;
+  expr_ptrs.reserve(expressions.size());
+  for (auto &e : expressions) {
+    expr_ptrs.push_back(e.c_str());
+  }
+  auto blob_flags = LanceBlobFlagsForTypes(types);
+
+  // Publish the DuckDB default with the new field itself: the native schema
+  // change is the only commit, so no version ever exposes the column
+  // without its default. Keep the serialized metadata alive until the FFI
+  // call has imported it.
+  LanceArrowFieldMetadataOverride metadata_override;
+  if (has_default) {
+    metadata_override.Set(*new_schema_root.arrow_schema.children[0],
+                          "duckdb_default_expr", default_sql);
+  }
+
+  auto rc = lance_dataset_add_columns(
+      dataset, &new_schema_root.arrow_schema,
+      expr_ptrs.empty() ? nullptr : expr_ptrs.data(), expr_ptrs.size(), 0,
+      blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size());
+  if (rc != 0) {
+    throw IOException("Failed to add column to Lance dataset: " + display_uri +
+                      LanceFormatErrorSuffix());
+  }
+}
+
 unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
                                                      AlterInfo &info) {
   if (IsHistorical()) {
@@ -544,90 +644,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
     switch (alter.alter_table_type) {
     case AlterTableType::ADD_COLUMN: {
       auto &add = info.Cast<AddColumnInfo>();
-      vector<string> names{add.new_column.Name().GetIdentifierName()};
-      vector<LogicalType> types{add.new_column.Type()};
-
-      ArrowSchemaWrapper new_schema_root;
-      memset(&new_schema_root.arrow_schema, 0,
-             sizeof(new_schema_root.arrow_schema));
-      auto props = context.GetClientProperties();
-      ArrowConverter::ToArrowSchema(&new_schema_root.arrow_schema, types, names,
-                                    props);
-      LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);
-
-      vector<string> expressions;
-      const bool has_default = add.new_column.HasDefaultValue();
-      string default_sql;
-      if (has_default) {
-        // DuckDB rebinds stored defaults for subsequent DML. Validate them
-        // before committing the external schema change.
-        auto default_binder = Binder::CreateBinder(context);
-        vector<unique_ptr<Expression>> bound_defaults;
-        default_binder->BindDefaultValue(add.new_column, bound_defaults,
-                                         catalog.GetName().GetIdentifierName(),
-                                         schema.GetSchemaPath());
-        if (bound_defaults.size() != 1 || !bound_defaults[0]) {
-          throw InternalException(
-              "DuckDB default binder returned an unexpected result");
-        }
-        default_sql = add.new_column.DefaultValue().ToString();
-
-        if (types[0].id() == LogicalTypeId::BLOB) {
-          // Lance's DataFusion planner has no BLOB type. Fold the DuckDB
-          // default with the native binder/evaluator, then hand the exact
-          // bytes to the existing expression path as a hex literal. Only
-          // constant-foldable BLOB defaults are supported: URI ingestion is
-          // a DML value contract, not a stored default.
-          auto &bound_default = *bound_defaults[0];
-          if (!bound_default.IsFoldable() || bound_default.IsVolatile()) {
-            throw NotImplementedException(
-                "ALTER TABLE ADD COLUMN BLOB DEFAULT only supports "
-                "constant-foldable values, not columns or volatile "
-                "functions");
-          }
-          Value default_value;
-          if (!ExpressionExecutor::TryEvaluateScalar(context, bound_default,
-                                                     default_value)) {
-            throw NotImplementedException(
-                "ALTER TABLE ADD COLUMN BLOB DEFAULT could not be folded to "
-                "a constant value");
-          }
-          if (default_value.IsNull()) {
-            expressions.push_back("NULL");
-          } else {
-            auto bytes = default_value.GetValueUnsafe<string_t>().GetString();
-            expressions.push_back("X'" + LanceHexEncode(bytes) + "'");
-          }
-        } else {
-          expressions.push_back(default_sql);
-        }
-      }
-      vector<const char *> expr_ptrs;
-      expr_ptrs.reserve(expressions.size());
-      for (auto &e : expressions) {
-        expr_ptrs.push_back(e.c_str());
-      }
-      auto blob_flags = LanceBlobFlagsForTypes(types);
-
-      // Publish the DuckDB default with the new field itself: the native schema
-      // change is the only commit, so no version ever exposes the column
-      // without its default. Keep the serialized metadata alive until the FFI
-      // call has imported it.
-      LanceArrowFieldMetadataOverride metadata_override;
-      if (has_default) {
-        metadata_override.Set(*new_schema_root.arrow_schema.children[0],
-                              "duckdb_default_expr", default_sql);
-      }
-
-      auto rc = lance_dataset_add_columns(
-          dataset.get(), &new_schema_root.arrow_schema,
-          expr_ptrs.empty() ? nullptr : expr_ptrs.data(), expr_ptrs.size(), 0,
-          blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size());
-      if (rc != 0) {
-        throw IOException("Failed to add column to Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
-
+      AddColumn(context, dataset.get(), display_uri, add);
       break;
     }
     case AlterTableType::REMOVE_COLUMN: {

@@ -10,7 +10,9 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/binder.hpp"
 
@@ -527,7 +529,92 @@ static TableFunction LanceInternalShowAutoCleanupTableFunction() {
                        LanceShowAutoCleanupInitGlobal);
 }
 
+struct BranchAddColumnData final : public FunctionData {
+  LanceDatasetReference table;
+  idx_t oid;
+  string branch;
+  unique_ptr<AlterInfo> alter;
+
+  unique_ptr<FunctionData> Copy() const override {
+    auto copy = make_uniq<BranchAddColumnData>();
+    copy->table = table;
+    copy->oid = oid;
+    copy->branch = branch;
+    copy->alter = alter->Copy();
+    return std::move(copy);
+  }
+  bool Equals(const FunctionData &other_p) const override {
+    auto &other = other_p.Cast<BranchAddColumnData>();
+    return table == other.table && oid == other.oid && branch == other.branch &&
+           alter->ToString() == other.alter->ToString();
+  }
+};
+
+struct BranchAddColumnInfo final : public TableFunctionInfo {
+  BranchAddColumnData data;
+};
+
+static unique_ptr<FunctionData>
+BindBranchAddColumn(ClientContext &, TableFunctionBindInput &input,
+                    vector<LogicalType> &types, vector<Identifier> &names) {
+  types = {LogicalType::BOOLEAN};
+  names = {"Success"};
+  return input.info->Cast<BranchAddColumnInfo>().data.Copy();
+}
+
+static void ExecuteBranchAddColumn(ClientContext &context,
+                                   TableFunctionInput &input, DataChunk &) {
+  auto &state = input.global_state->Cast<LanceMaintenanceGlobalState>();
+  if (state.finished) {
+    return;
+  }
+  state.finished = true;
+  if (!context.transaction.IsAutoCommit() ||
+      !context.ActiveQueryIsLastStatement()) {
+    throw TransactionException(
+        "Lance branch ADD COLUMN requires a standalone autocommit statement");
+  }
+  auto &data = input.bind_data->Cast<BranchAddColumnData>();
+  auto target = data.table.Resolve(context);
+  if (target.table->oid != data.oid) {
+    throw TransactionException(
+        "Lance table changed concurrently; retry ADD COLUMN");
+  }
+  target.table->AddBranchColumn(context, data.branch,
+                                data.alter->Cast<AddColumnInfo>());
+}
+
+// Delegate the complete column definition to DuckDB. In particular, constraints
+// can expand to multiple statements that Lance cannot roll back as a unit.
+static unique_ptr<AlterInfo> ParseBranchAddColumn(ClientContext &context,
+                                                  LanceTableEntry &table,
+                                                  const string &action) {
+  Parser parser(context);
+  parser.ParseQuery("ALTER TABLE t " + action);
+  if (parser.statements.size() != 1 ||
+      parser.statements[0]->type != StatementType::ALTER_STATEMENT) {
+    throw BinderException("Lance ON BRANCH requires a single ADD COLUMN");
+  }
+  auto &alter = parser.statements[0]->Cast<AlterStatement>().info;
+  if (alter->type != AlterType::ALTER_TABLE ||
+      alter->Cast<AlterTableInfo>().alter_table_type !=
+          AlterTableType::ADD_COLUMN) {
+    throw BinderException("Lance ON BRANCH only supports ADD COLUMN");
+  }
+  auto &add = alter->Cast<AddColumnInfo>();
+  if (add.add_column_constraints.add_not_null ||
+      add.add_column_constraints.add_unique || add.new_column.Generated()) {
+    throw BinderException(
+        "Lance ON BRANCH does not support generated columns or constraints");
+  }
+  auto binder = Binder::CreateBinder(context);
+  binder->SetSearchPath(table.catalog, table.schema.GetSchemaPath());
+  binder->BindLogicalType(add.new_column.TypeMutable());
+  return std::move(alter);
+}
+
 enum class LanceMaintenanceStmtKind : uint8_t {
+  BRANCH_ADD_COLUMN = 0,
   COMPACT = 1,
   CLEANUP = 2,
   OPTIMIZE_INDEX = 3,
@@ -922,6 +1009,8 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
   bool target_is_path = false;
   string dataset_uri;
   string target_sql;
+  string branch;
+  string action;
   string options_json;
   string index_name;
 
@@ -932,6 +1021,8 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
     out->target_sql = target_sql;
+    out->branch = branch;
+    out->action = action;
     out->options_json = options_json;
     out->index_name = index_name;
     return std::move(out);
@@ -947,6 +1038,9 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
              Value(tag).ToSQLString();
     case LanceMaintenanceStmtKind::COMPACT:
       return "OPTIMIZE " + target_sql;
+    case LanceMaintenanceStmtKind::BRANCH_ADD_COLUMN:
+      return "ALTER TABLE " + target_sql + " ON BRANCH " +
+             Value(branch).ToSQLString() + " " + action;
     case LanceMaintenanceStmtKind::CLEANUP:
       return "VACUUM LANCE " + target_sql;
     case LanceMaintenanceStmtKind::OPTIMIZE_INDEX:
@@ -1181,6 +1275,29 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
       return ParserExtensionParseResult(std::move(out));
     }
 
+    if (ConsumeKeyword(rest, "on")) {
+      if (!ConsumeKeyword(rest, "branch")) {
+        return ParserExtensionParseResult();
+      }
+      if (target_is_path) {
+        return ParserExtensionParseResult(
+            "ON BRANCH requires an attached Lance table");
+      }
+      auto out = make_uniq<LanceMaintenanceParseData>(
+          LanceMaintenanceStmtKind::BRANCH_ADD_COLUMN);
+      out->target_sql = target_sql;
+      idx_t consumed;
+      if (!TryParseSqlStringLiteral(rest, out->branch, consumed) ||
+          out->branch.empty() || out->branch == "main" ||
+          out->branch.find(':') != string::npos ||
+          out->branch.find('\0') != string::npos) {
+        return ParserExtensionParseResult(
+            "expected a named branch without a version");
+      }
+      out->action = TrimCopy(rest.substr(consumed));
+      return ParserExtensionParseResult(std::move(out));
+    }
+
     if (ConsumeKeyword(rest, "set")) {
       if (!ConsumeKeyword(rest, "auto_cleanup")) {
         return ParserExtensionParseResult();
@@ -1299,6 +1416,29 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
     }
     auto &table = entry.Cast<TableCatalogEntry>();
     target = table.schema.GetQualifiedName(table.name).ToString();
+    if (parse_data->kind == LanceMaintenanceStmtKind::BRANCH_ADD_COLUMN) {
+      auto *lance_table = dynamic_cast<LanceTableEntry *>(&entry);
+      if (!lance_table || !lance_table->IsNamespaceBacked() ||
+          lance_table->IsHistorical()) {
+        throw BinderException("ON BRANCH requires an attached Lance table");
+      }
+      auto info = make_shared_ptr<BranchAddColumnInfo>();
+      info->data.table = {target, true};
+      info->data.oid = lance_table->oid;
+      info->data.branch = parse_data->branch;
+      info->data.alter =
+          ParseBranchAddColumn(context, *lance_table, parse_data->action);
+      StatementProperties properties;
+      properties.RegisterDBModify(entry.ParentCatalog(), context,
+                                  DatabaseModificationType::ALTER_TABLE);
+      result.modified_databases = std::move(properties.modified_databases);
+      result.function =
+          TableFunction("__lance_branch_add_column", {}, ExecuteBranchAddColumn,
+                        BindBranchAddColumn, LanceMaintenanceInitGlobal);
+      result.function.function_info = std::move(info);
+      result.function.verify_serialization = false;
+      return result;
+    }
   }
 
   switch (parse_data->kind) {

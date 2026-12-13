@@ -1,0 +1,84 @@
+# name: test/sql/branch_add_column.test
+# description: Branch schema changes require an explicit writable head and a single ADD COLUMN
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/branch_add' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t AS SELECT 11 AS id;
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'main' ADD COLUMN a INTEGER;
+----
+expected a named branch
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev:1' ADD COLUMN a INTEGER;
+----
+expected a named branch
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'missing' ADD COLUMN a INTEGER;
+----
+Failed to open Lance branch
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev' DROP COLUMN id;
+----
+only supports ADD COLUMN
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev' ADD COLUMN a INTEGER NOT NULL;
+----
+requires a single ADD COLUMN
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev' ADD COLUMN a INTEGER DEFAULT (id + 1);
+----
+requires a single ADD COLUMN
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev' ADD COLUMN a INTEGER;
+----
+requires a standalone autocommit
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE ns.t ON BRANCH 'dev' ADD COLUMN a INTEGER;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement error
+ALTER TABLE ns.t ADD COLUMN bad INTEGER DEFAULT 'oops';
+----
+Could not convert
+
+statement ok
+ALTER TABLE ns.t ADD COLUMN a INTEGER DEFAULT 42;
+
+query II
+SELECT * FROM ns.t;
+----
+11	42
+
+query I
+SELECT max(version) FROM lance_versions('ns.t');
+----
+2
+
+statement ok
+DETACH ns;

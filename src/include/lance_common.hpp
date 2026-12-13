@@ -107,7 +107,7 @@ void *LanceOpenDatasetInNamespace(
     ClientContext &context, const string &endpoint, const string &table_id,
     const string &bearer_token, const string &api_key, const string &delimiter,
     const string &headers_tsv, string &out_table_uri, optional_idx version = {},
-    const char *tag = nullptr);
+    const char *reference = nullptr, bool for_update = false);
 
 bool TryLanceNamespaceDescribeTable(
     ClientContext &context, const string &endpoint, const string &table_id,
@@ -146,7 +146,8 @@ void *LanceOpenDirectoryDataset(void *session, const string &root,
 
 void *LanceOpenDatasetForTable(ClientContext &context,
                                const LanceTableEntry &table,
-                               string &out_display_uri);
+                               string &out_display_uri,
+                               const char *write_branch = nullptr);
 
 // Opens the table's dataset pinned to `version`. Null when it cannot be opened;
 // details via LanceFormatErrorSuffix().

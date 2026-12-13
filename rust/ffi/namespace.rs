@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use arrow::ffi::FFI_ArrowSchema;
 use async_trait::async_trait;
 use lance::dataset::builder::DatasetBuilder;
-use lance::dataset::refs::Refs;
+use lance::dataset::refs::{Ref, Refs};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::session::Session;
 use lance_core::Error as LanceError;
@@ -185,6 +185,7 @@ enum NamespaceSnapshot {
         uri: String,
         record: DescribeTableVersionResponse,
         branch: Option<String>,
+        publish: Option<Mutex<Option<Vec<String>>>>,
     },
 }
 
@@ -279,11 +280,24 @@ impl LanceNamespace for DescribeObservingNamespace {
         &self,
         request: DescribeTableVersionRequest,
     ) -> lance_core::Result<DescribeTableVersionResponse> {
-        if let NamespaceSnapshot::Registered { record, branch, .. } = &self.snapshot {
+        if let NamespaceSnapshot::Registered {
+            record,
+            branch,
+            publish,
+            ..
+        } = &self.snapshot
+        {
             if request.version == Some(record.version.version) && request.branch == *branch {
                 // Load exactly the registration already selected for this bind. A
                 // second lookup could return staging and trigger write-side recovery.
                 return Ok(record.clone());
+            }
+            // A failed CREATE may be followed by native conflict recovery.
+            // A physical file alone cannot establish a successful publication.
+            if publish.is_some() {
+                return Err(LanceError::io(
+                    "cannot confirm branch publication outside the pinned version",
+                ));
             }
         }
         let requested = request.version;
@@ -331,6 +345,58 @@ impl LanceNamespace for DescribeObservingNamespace {
         &self,
         request: CreateTableVersionRequest,
     ) -> lance_core::Result<CreateTableVersionResponse> {
+        if let NamespaceSnapshot::Registered {
+            record,
+            branch,
+            publish,
+            ..
+        } = &self.snapshot
+        {
+            // Lance 15 can rebase Merge over transactions discovered in storage.
+            // Never promote such a version, or retry a lost race, on behalf of SQL.
+            let expected = publish.as_ref().and_then(|p| p.lock().unwrap().take());
+            if expected.is_none()
+                || request.id != expected
+                || request.branch != *branch
+                || record.version.version.checked_add(1) != Some(request.version)
+            {
+                return Err(LanceError::io("Lance branch changed during ADD COLUMN"));
+            }
+            let version = request.version;
+            let size = request.manifest_size;
+            let response = self.inner.create_table_version(request).await?;
+            let acknowledged = response
+                .version
+                .as_ref()
+                .ok_or_else(|| LanceError::io("missing branch version"))?;
+            let target =
+                RegisteredManifest::parse(acknowledged, version).map_err(LanceError::io)?;
+            if !target.is_final() || acknowledged.manifest_size.is_some_and(|s| Some(s) != size) {
+                return Err(LanceError::io("invalid branch publication response"));
+            }
+            let stored = self
+                .inner
+                .describe_table_version(DescribeTableVersionRequest {
+                    id: expected,
+                    branch: branch.clone(),
+                    version: Some(version),
+                    ..Default::default()
+                })
+                .await?;
+            let registered =
+                RegisteredManifest::parse(&stored.version, version).map_err(LanceError::io)?;
+            if registered.path != target.path
+                || stored
+                    .version
+                    .manifest_size
+                    .is_some_and(|s| Some(s) != size)
+            {
+                return Err(LanceError::io(
+                    "branch version does not match the published manifest",
+                ));
+            }
+            return Ok(response);
+        }
         let NamespaceSnapshot::Creating { publication, .. } = &self.snapshot else {
             return self.inner.create_table_version(request).await;
         };
@@ -1409,8 +1475,39 @@ async fn open_registered_version(
     version: i64,
     branch: Option<String>,
     allow_storage_fallback: bool,
+    branch_write: bool,
     session_ptr: *mut c_void,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
+    let latest = if version == 0 {
+        let response = namespace
+            .list_table_versions(ListTableVersionsRequest {
+                id: Some(table_id.clone()),
+                branch: branch.clone(),
+                descending: Some(true),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| {
+                FfiError::new(
+                    namespace_error_code(&err, ErrorCode::DatasetOpen),
+                    format!("namespace list_table_versions: {err}"),
+                )
+            })?;
+        Some(
+            response
+                .versions
+                .into_iter()
+                .next()
+                .filter(|v| v.version > 0)
+                .ok_or_else(|| {
+                    FfiError::new(ErrorCode::DatasetOpen, "branch has no registered head")
+                })?,
+        )
+    } else {
+        None
+    };
+    let version = latest.as_ref().map_or(version, |head| head.version);
     let record = namespace
         .describe_table_version(DescribeTableVersionRequest {
             id: Some(table_id.clone()),
@@ -1427,6 +1524,21 @@ async fn open_registered_version(
         })?;
     let registered = RegisteredManifest::parse(&record.version, version)
         .map_err(|message| FfiError::new(ErrorCode::DatasetOpen, message))?;
+    if let Some(head) = latest {
+        let listed = RegisteredManifest::parse(&head, version)
+            .map_err(|message| FfiError::new(ErrorCode::DatasetOpen, message))?;
+        if listed.path != registered.path
+            || listed
+                .size
+                .zip(registered.size)
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(FfiError::new(
+                ErrorCode::DatasetOpen,
+                "branch head changed during lookup",
+            ));
+        }
+    }
     if !registered.is_final() {
         // Older registries expose Lance staging names. Native recovery can
         // issue a COPY. Preserve their existing numeric storage-only read.
@@ -1435,15 +1547,21 @@ async fn open_registered_version(
         }
         return Err(FfiError::new(
             ErrorCode::DatasetOpen,
-            "tag registration points to a pending manifest",
+            if branch_write {
+                "branch registration points to a pending manifest"
+            } else {
+                "tag registration points to a pending manifest"
+            },
         ));
     }
+    let publish = branch_write.then(|| Mutex::new(Some(table_id.clone())));
     let (builder, binding) = describe_namespace_dataset(
         namespace,
         table_id,
         NamespaceSnapshot::Registered {
             uri: uri.clone(),
             record,
+            publish,
             branch: branch.clone(),
         },
     )
@@ -1602,11 +1720,12 @@ async fn open_namespace_version(
     session: Option<Arc<Session>>,
     session_ptr: *mut c_void,
     version: i64,
-    tag: Option<&str>,
+    reference: Option<Ref>,
+    for_update: bool,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
     let namespace = Arc::new(build_namespace(&connection));
     let table_id = connection.namespace_parts;
-    if version == 0 && tag.is_none() {
+    if version == 0 && reference.is_none() {
         let handle = load_dataset_from_namespace(namespace, table_id, session, session_ptr).await?;
         let uri = handle.dataset.uri().to_owned();
         return Ok((Some(handle), uri));
@@ -1625,7 +1744,8 @@ async fn open_namespace_version(
         table_id,
         discovery,
         version,
-        tag,
+        reference,
+        for_update,
         session,
         session_ptr,
     )
@@ -1638,7 +1758,8 @@ async fn open_discovered_snapshot(
     table_id: Vec<String>,
     discovery: DescribeTableResponse,
     version: i64,
-    tag: Option<&str>,
+    reference: Option<Ref>,
+    for_update: bool,
     session: Option<Arc<Session>>,
     session_ptr: *mut c_void,
 ) -> FfiResult<(Option<DatasetHandle>, String)> {
@@ -1649,8 +1770,38 @@ async fn open_discovered_snapshot(
             "missing namespace table URI",
         )
     });
+    if for_update && !managed {
+        return Err(FfiError::new(
+            ErrorCode::DatasetOpen,
+            "REST branch writes require managed versioning",
+        ));
+    }
     if managed {
         let uri = uri?;
+        if let Some(Ref::Version(branch, selected)) = reference {
+            if let Some(name) = &branch {
+                lance::dataset::refs::check_valid_branch(name)
+                    .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))?;
+            }
+            let selected = i64::try_from(selected.unwrap_or(0)).map_err(|_| {
+                FfiError::new(ErrorCode::InvalidArgument, "branch version out of range")
+            })?;
+            return open_registered_version(
+                namespace,
+                table_id,
+                uri,
+                selected,
+                branch,
+                false,
+                for_update,
+                session_ptr,
+            )
+            .await;
+        }
+        let tag = match &reference {
+            Some(Ref::Tag(name)) => Some(name.as_str()),
+            _ => None,
+        };
         let (branch, version) = if let Some(tag) = tag {
             let authority = ManagedTags::new(namespace.clone(), table_id.clone());
             match authority.resolve(tag).await? {
@@ -1680,11 +1831,12 @@ async fn open_discovered_snapshot(
             version,
             branch,
             tag.is_none(),
+            false,
             session_ptr,
         )
         .await;
     }
-    if let Some(tag) = tag {
+    if let Some(reference) = reference {
         let uri = uri?;
         let (builder, binding) = describe_namespace_dataset(
             namespace,
@@ -1698,17 +1850,14 @@ async fn open_discovered_snapshot(
         let handle = load_namespace_builder(builder, binding, session, session_ptr).await?;
         // An unmanaged namespace may expose a branch URI. Use its loaded
         // branch location to find the dataset root that owns the tag.
-        let snapshot = async {
-            let target = super::versions::resolve_tag(&handle.dataset, tag).await?;
-            handle.dataset.checkout_version(target).await
-        }
-        .await
-        .map_err(|err| {
-            FfiError::new(
-                ErrorCode::DatasetOpen,
-                format!("checkout dataset reference: {err}"),
-            )
-        })?;
+        let snapshot = super::dataset::checkout_named(&handle.dataset, reference)
+            .await
+            .map_err(|err| {
+                FfiError::new(
+                    ErrorCode::DatasetOpen,
+                    format!("checkout dataset reference: {err}"),
+                )
+            })?;
         return Ok((Some(handle.with_dataset(snapshot)), uri));
     }
     let (builder, binding) =
@@ -1747,10 +1896,11 @@ pub unsafe extern "C" fn lance_open_namespace_version(
     headers: *const c_char,
     session: *mut c_void,
     version: i64,
-    tag: *const c_char,
+    reference: *const c_char,
+    for_update: bool,
     out_uri: *mut *const c_char,
 ) -> *mut c_void {
-    if (version != 0 || !tag.is_null()) && out_uri.is_null() {
+    if (version != 0 || !reference.is_null()) && out_uri.is_null() {
         set_last_error(
             ErrorCode::InvalidArgument,
             "missing namespace version URI output",
@@ -1776,20 +1926,28 @@ pub unsafe extern "C" fn lance_open_namespace_version(
                 optional_session_handle(session)?,
             )
         };
-        // SAFETY: the optional tag is a live C string for the duration of this call.
-        let tag = if tag.is_null() {
+        // SAFETY: the optional reference remains live throughout this call.
+        let reference = if reference.is_null() {
             None
         } else {
-            Some(unsafe { cstr_to_str(tag, "tag")? })
+            Some(super::dataset::parse_named_ref(unsafe {
+                cstr_to_str(reference, "reference")?
+            })?)
         };
-        if tag.is_some() && version != 0 {
+        if for_update && !matches!(reference, Some(Ref::Version(Some(_), None))) {
             return Err(FfiError::new(
                 ErrorCode::InvalidArgument,
-                "expected either a tag or a numeric version",
+                "expected a named branch head",
+            ));
+        }
+        if reference.is_some() && version != 0 {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "expected either a reference or a numeric version",
             ));
         }
         runtime::block_on(open_namespace_version(
-            connection, handle, session, version, tag,
+            connection, handle, session, version, reference, for_update,
         ))
         .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
     })();
@@ -1833,6 +1991,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace(
             ptr::null_mut(),
             0,
             ptr::null(),
+            false,
             out_uri,
         )
     }
@@ -1861,6 +2020,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
             session,
             0,
             ptr::null(),
+            false,
             out_uri,
         )
     }

@@ -534,7 +534,7 @@ pub unsafe extern "C" fn lance_dataset_checkout_version(
     unsafe { checkout_ref(dataset, Ok(Ref::from(version)), out_dataset) }
 }
 
-fn parse_named_ref(reference: &str) -> FfiResult<Ref> {
+pub(super) fn parse_named_ref(reference: &str) -> FfiResult<Ref> {
     if let Some(tag) = reference.strip_prefix("tag:") {
         return Ok(Ref::from(tag));
     }
@@ -606,19 +606,7 @@ unsafe fn checkout_ref(
             return -1;
         }
     };
-    let checked_out = match runtime::block_on(async {
-        // Lance can retain a branch's manifests after deleting its ref, e.g.
-        // when a nested branch still uses the directory. The ref owns the name.
-        let reference = match &reference {
-            Ref::Tag(tag) => super::versions::resolve_tag(&handle.dataset, tag).await?,
-            Ref::Version(Some(branch), _) => {
-                handle.dataset.branches().get(branch).await?;
-                reference
-            }
-            _ => reference,
-        };
-        handle.dataset.checkout_version(reference).await
-    }) {
+    let checked_out = match runtime::block_on(checkout_named(&handle.dataset, reference)) {
         Ok(Ok(dataset)) => dataset,
         Ok(Err(err)) => {
             set_last_error(
@@ -639,6 +627,31 @@ unsafe fn checkout_ref(
     }
     clear_last_error();
     0
+}
+
+pub(super) async fn checkout_named(
+    dataset: &lance::Dataset,
+    reference: Ref,
+) -> lance::Result<lance::Dataset> {
+    match reference {
+        Ref::Tag(tag) => {
+            dataset
+                .checkout_version(super::versions::resolve_tag(dataset, &tag).await?)
+                .await
+        }
+        Ref::Version(Some(ref branch), _) => {
+            // A deleted branch may still have manifests, and case-insensitive
+            // filesystems can resolve a different spelling of the requested ref.
+            lance::dataset::refs::check_valid_branch(branch)?;
+            dataset.branches().get(branch).await?;
+            let snapshot = dataset.checkout_version(reference.clone()).await?;
+            if snapshot.manifest.branch.as_ref() != Some(branch) {
+                return Err(lance::Error::io("opened a different Lance branch"));
+            }
+            Ok(snapshot)
+        }
+        _ => dataset.checkout_version(reference).await,
+    }
 }
 
 /// Report whether the dataset manifest enables stable row ids.

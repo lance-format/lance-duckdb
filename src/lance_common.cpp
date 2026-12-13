@@ -506,12 +506,11 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
   return true;
 }
 
-void *
-LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
-                            const string &table_id, const string &bearer_token,
-                            const string &api_key, const string &delimiter,
-                            const string &headers_tsv, string &out_table_uri,
-                            optional_idx version, const char *tag) {
+void *LanceOpenDatasetInNamespace(
+    ClientContext &context, const string &endpoint, const string &table_id,
+    const string &bearer_token, const string &api_key, const string &delimiter,
+    const string &headers_tsv, string &out_table_uri, optional_idx version,
+    const char *reference, bool for_update) {
   out_table_uri.clear();
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -527,7 +526,7 @@ LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
             endpoint.c_str(), table_id.c_str(), bearer_ptr, api_key_ptr,
             delimiter_ptr, headers_ptr, session,
             version.IsValid() ? NumericCast<int64_t>(version.GetIndex()) : 0,
-            tag, &uri_ptr);
+            reference, for_update, &uri_ptr);
       });
   if (uri_ptr) {
     out_table_uri = uri_ptr;
@@ -672,7 +671,13 @@ void *LanceOpenDirectoryDataset(void *session, const string &root,
 
 void *LanceOpenDatasetForTable(ClientContext &context,
                                const LanceTableEntry &table,
-                               string &out_display_uri) {
+                               string &out_display_uri,
+                               const char *write_branch) {
+  if (write_branch &&
+      (!table.IsNamespaceBacked() || !table.NamespaceConfig().IsRest())) {
+    throw InternalException(
+        "Expected a REST namespace for a managed branch write");
+  }
   out_display_uri = table.DatasetUri();
   if (!table.IsNamespaceBacked()) {
     return LanceOpenDataset(context, table.DatasetUri());
@@ -703,7 +708,7 @@ void *LanceOpenDatasetForTable(ClientContext &context,
   string table_uri;
   auto *dataset = LanceOpenDatasetInNamespace(
       context, cfg.endpoint, cfg.table_id, bearer_token, api_key, cfg.delimiter,
-      cfg.headers_tsv, table_uri);
+      cfg.headers_tsv, table_uri, {}, write_branch, write_branch != nullptr);
   if (!table_uri.empty()) {
     out_display_uri = table_uri;
   } else {

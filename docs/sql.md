@@ -619,6 +619,28 @@ number can make a running query use the replacement's index and return rows
 that fail its filter. To publish a replacement while reads are active, use a
 distinct path and retain the original dataset.
 
+### Add a column on a branch
+
+```sql
+ALTER TABLE ns.main.my_table ON BRANCH 'dev' ADD COLUMN score INTEGER DEFAULT 42;
+SELECT score FROM ns.main.my_table AT (VERSION => 'branch:dev');
+```
+
+Use the exact name of an existing branch on a writable directory or managed
+REST attachment. Run one `ADD COLUMN` in autocommit mode. The statement opens
+the branch head at execution and checks `IF NOT EXISTS` against that schema.
+The new field and its default share a single branch commit. Main and earlier
+versions keep their original schemas. Use ordinary `ALTER TABLE` for main.
+Constraints and defaults requiring multiple DuckDB statements are unsupported.
+
+Managed REST reads of a branch head use `ListTableVersions` with the branch
+name. Both head and fixed reads open the manifest from `DescribeTableVersion`.
+Adding a column also needs `CreateTableVersion` on that branch, direct storage
+access and a Lance branch ref in storage. The service must conditionally
+publish the next branch version. SQL rejects a rebase onto a newer version.
+Coordinate branch deletion and recreation with active readers and writers.
+After an uncertain response, check the registered schema before retrying.
+
 ## Write datasets
 
 ### `COPY ... TO ... (FORMAT lance, ...)`

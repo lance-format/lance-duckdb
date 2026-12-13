@@ -162,8 +162,8 @@ void *lance_open_namespace_version(const char *endpoint, const char *table_id,
                                    const char *bearer_token,
                                    const char *api_key, const char *delimiter,
                                    const char *headers_tsv, void *session,
-                                   int64_t version, const char *tag,
-                                   const char **out_table_uri);
+                                   int64_t version, const char *reference,
+                                   bool for_update, const char **out_table_uri);
 int32_t lance_namespace_list_tags(const char *endpoint, const char *table_id,
                                   const char *bearer_token, const char *api_key,
                                   const char *delimiter,
