@@ -96,5 +96,42 @@ SELECT * FROM ns.constants;
 ----
 99	42	0.5
 
+# Legacy fragments need physical nulls even for a constant NULL default.
+statement ok
+COPY (SELECT i AS id FROM range(7,10) t(i)) TO '{TEST_DIR}/branch_add/legacy.lance'
+  (FORMAT lance, data_storage_version 'legacy');
+
+statement ok
+ALTER TABLE ns.legacy ADD COLUMN payload BLOB DEFAULT NULL;
+
+statement error
+ALTER TABLE ns.legacy ADD COLUMN extra INTEGER;
+----
+cannot preserve NULL
+
+statement error
+ALTER TABLE ns.legacy ADD COLUMN extra INTEGER DEFAULT NULL;
+----
+cannot preserve NULL
+
+statement error
+ALTER TABLE ns.legacy ADD COLUMN extra VARCHAR DEFAULT '';
+----
+legacy ADD COLUMN does not support
+
+statement ok
+ALTER TABLE ns.legacy ADD COLUMN extra INTEGER DEFAULT 42;
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/branch_add' AS ns (TYPE LANCE);
+
+query III
+SELECT sum(id), count(payload), sum(extra) FROM ns.legacy;
+----
+24	0	126
+
 statement ok
 DETACH ns;

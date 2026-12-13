@@ -635,11 +635,17 @@ Use a constant default that DuckDB can evaluate in a single ADD COLUMN.
 DuckDB casts it to the column type before Lance backfills existing rows.
 Constraints and volatile defaults are unsupported.
 
+On legacy (0.1) files, only string and binary columns support a null backfill.
+Use a non-null default for other types. Legacy files treat empty strings and
+empty binary values as null, so ADD COLUMN rejects these defaults and nested
+defaults on this format.
+
 Managed REST reads of a branch head use `ListTableVersions` with the branch
 name. Both head and fixed reads open the manifest from `DescribeTableVersion`.
-Adding a column also needs `CreateTableVersion` on that branch, direct storage
-access and a Lance branch ref in storage. The service must conditionally
-publish the next branch version. SQL rejects a rebase onto a newer version.
+Lance 15 also reads the branch identity from storage, so both reads and
+writes require a storage ref and access to the data. Adding a column requires
+`CreateTableVersion` on that branch. The service must conditionally publish
+the next branch version. SQL rejects a rebase onto a newer version.
 Coordinate branch deletion and recreation with active readers and writers.
 After an uncertain response, check the registered schema before retrying.
 

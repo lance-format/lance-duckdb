@@ -475,7 +475,8 @@ fn dataset_add_columns_inner(
         Some(batch_size)
     };
 
-    if !constant.is_null() {
+    let legacy = super::dataset::is_legacy_storage(&ds);
+    let value = if !constant.is_null() {
         // The C++ binder exports one typed row. Import the array only. The
         // schema and its stored-default metadata remain owned by the caller.
         // SAFETY: constant is a live, writable ArrowArray matching input_fields.
@@ -493,12 +494,48 @@ fn dataset_add_columns_inner(
                 "expected one constant default",
             ));
         }
+        let value = row.column(0);
+        if legacy {
+            use arrow_array::cast::AsArray;
+            // Legacy variable-width fields use zero length to represent NULL.
+            // Nested values can lose child validity in the same way.
+            let lossy = match value.data_type() {
+                DataType::Utf8 => value.as_string::<i32>().value(0).is_empty(),
+                DataType::LargeUtf8 => value.as_string::<i64>().value(0).is_empty(),
+                DataType::Binary => value.as_binary::<i32>().value(0).is_empty(),
+                DataType::LargeBinary => value.as_binary::<i64>().value(0).is_empty(),
+                other => other.is_nested(),
+            };
+            if lossy {
+                return Err(FfiError::new(ErrorCode::InvalidArgument,
+                    "legacy ADD COLUMN does not support empty string, empty binary or nested defaults"));
+            }
+        }
+        Some(value.clone())
+    } else if expressions_len == 0 && legacy {
+        // V1 cannot synthesize missing fields. Only materialize typed nulls
+        // that round-trip. For instance, legacy integer nulls read back as 0.
+        let ty = output_schema.field(0).data_type();
+        if !matches!(
+            ty,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+        ) {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                format!("legacy ADD COLUMN cannot preserve NULL for {ty}"),
+            ));
+        }
+        Some(arrow_array::new_null_array(ty, 1))
+    } else {
+        None
+    };
+    if let Some(value) = value {
         let field = output_schema.field(0);
         let value = if is_blob_v2_field(field) {
-            blob_v2_array_from_bytes(field.name(), row.column(0).as_ref())
+            blob_v2_array_from_bytes(field.name(), value.as_ref())
                 .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err))?
         } else {
-            row.column(0).clone()
+            value
         };
         let schema = output_schema.clone();
         let transform = NewColumnTransform::BatchUDF(BatchUDF {

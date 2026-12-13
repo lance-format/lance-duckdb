@@ -37,12 +37,16 @@ const LEGACY_FILE_FORMAT_VERSION: &str = "0.1";
 /// Whether Lance can scan physical row ranges (`FragmentSlice`) of this
 /// dataset's fragments. Lance rejects them on legacy (V1) storage.
 pub(super) fn supports_fragment_slices(dataset: &lance::Dataset) -> bool {
+    !is_legacy_storage(dataset)
+}
+
+pub(super) fn is_legacy_storage(dataset: &lance::Dataset) -> bool {
     dataset
         .manifest
         .data_storage_format
         .lance_file_format()
         .to_manifest_string()
-        != LEGACY_FILE_FORMAT_VERSION
+        == LEGACY_FILE_FORMAT_VERSION
 }
 
 #[repr(C)]

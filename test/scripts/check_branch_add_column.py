@@ -176,7 +176,10 @@ def main():
                     versions["dev"] = 3
                     fails(f"SELECT score FROM {branch}", "score")
                     versions["dev"] = 4
+                    # Lance also checks the physical branch identity when loading a
+                    # registered manifest. Never fall back to another branch.
                     (table / "_refs/branches/dev.json").unlink()
+                    fails(f"SELECT id FROM {branch}", "branch dev does not exist")
                     fails(f"{alter} orphan INTEGER", "Lance branch")
                     managed = False
                     fails(f"{alter} unmanaged INTEGER", "require managed versioning")
