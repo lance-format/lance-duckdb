@@ -634,7 +634,10 @@ versions keep their original schemas. Use ordinary `ALTER TABLE` for main.
 Use a constant default that DuckDB can evaluate in a single ADD COLUMN.
 DuckDB casts it to the column type before Lance backfills existing rows.
 Constraints, collations, explicit compression and volatile defaults are
-unsupported.
+unsupported. Choose a column type that round-trips with the current Arrow
+settings. For example, a conversion from TIMETZ to TIME would lose the offset
+and is rejected before any files are written. Set `arrow_lossless_conversion`
+to `true` to keep TIMETZ as a DuckDB Arrow extension type.
 
 On legacy (0.1) files, only string and binary columns support a null backfill.
 Use a non-null default for other types. Legacy files treat empty strings and

@@ -67,6 +67,11 @@ ALTER TABLE ns.t ADD COLUMN bad INTEGER DEFAULT 'oops';
 ----
 Could not convert
 
+statement error
+ALTER TABLE ns.t ADD COLUMN tz TIMETZ DEFAULT '02:30:00+04'::TIMETZ;
+----
+cannot preserve type
+
 statement ok
 ALTER TABLE ns.t ADD COLUMN a INTEGER DEFAULT 42;
 

@@ -139,6 +139,8 @@ def main():
                         alter = f"ALTER TABLE {name} ON BRANCH 'dev' ADD COLUMN"
                         assert sql(f"SELECT id FROM {branch}", 1) == [99]
                         fails(f"ALTER TABLE {name} ON BRANCH 'DEV' ADD COLUMN bad INT", "Failed to open Lance branch")
+                        fails(f"{alter} bad TIMETZ DEFAULT '02:30:00+04'::TIMETZ", "cannot preserve type")
+                        fails(f"{alter} bad STRUCT(t TIMETZ[])", "cannot preserve type")
                         fails(f"{alter} bad VARCHAR COLLATE nocase DEFAULT 'Hello'", "does not support COLLATE")
                         fails(f"{alter} bad INT USING COMPRESSION UNCOMPRESSED", "USING COMPRESSION")
                         fails(f"{alter} bad INTEGER DEFAULT 'oops'", "Could not convert")
@@ -159,6 +161,15 @@ def main():
                     sql("""ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN "42" INTEGER DEFAULT 99""")
                     sql("ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN exact INTEGER DEFAULT 42")
                     assert sql("""SELECT "42", exact FROM dir.main.local AT (VERSION => 'branch:dev')""", 2) == [99, 42]
+                    sql("SET arrow_lossless_conversion = true")
+                    sql("ALTER TABLE dir.main.local ON BRANCH 'dev' ADD COLUMN tz TIMETZ DEFAULT '02:30:00+04'::TIMETZ")
+                    assert sql(
+                        "SELECT typeof(tz) = 'TIME WITH TIME ZONE', tz::VARCHAR LIKE '%+04%' "
+                        "FROM dir.main.local AT (VERSION => 'branch:dev')",
+                        2,
+                        reader,
+                    ) == [1, 1]
+                    sql("RESET arrow_lossless_conversion")
                     assert writes == [("dev", 4)], writes
                     assert b"duckdb_default_expr" in manifest("dev", 4).read_bytes()
                     reject = True

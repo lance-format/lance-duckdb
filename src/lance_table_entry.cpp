@@ -505,6 +505,18 @@ void LanceTableEntry::AddColumn(ClientContext &context, void *dataset,
   ArrowConverter::ToArrowSchema(&new_schema_root.arrow_schema, types, names,
                                 props);
   LanceNormalizeArrowListFieldNames(&new_schema_root.arrow_schema);
+  // Round-trip the schema before exporting a value. For instance, DuckDB's
+  // default Arrow conversion loses TIMETZ offsets, even inside a list.
+  if (on_branch || add.new_column.HasDefaultValue()) {
+    ArrowTableSchema imported;
+    ArrowTableFunction::PopulateArrowTableSchema(context, imported,
+                                                 new_schema_root.arrow_schema);
+    if (imported.GetTypes() != types) {
+      throw NotImplementedException("Lance ADD COLUMN cannot preserve type %s "
+                                    "with the current Arrow settings",
+                                    types[0].ToString());
+    }
+  }
 
   DataChunk constant;
   ArrowArrayWrapper array;
