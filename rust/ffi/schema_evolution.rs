@@ -435,6 +435,18 @@ fn dataset_add_columns_inner(
 ) -> FfiResult<()> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let mut ds = (*handle.dataset).clone();
+    let add_error = |kind: &str, err: lance::Error| {
+        let detail = handle
+            .branch_publication
+            .as_ref()
+            .and_then(|p| p.rejection.get())
+            .cloned()
+            .unwrap_or_else(|| err.to_string());
+        FfiError::new(
+            ErrorCode::DatasetAddColumns,
+            format!("dataset add_columns({kind}): {detail}"),
+        )
+    };
 
     let output_schema = parse_arrow_schema(new_columns_schema, "new_columns_schema")?;
     super::write::reject_variable_width_fixed_size_list(output_schema.fields())
@@ -572,10 +584,7 @@ fn dataset_add_columns_inner(
         // The backfill only needs the batch length, never a source column.
         return match runtime::block_on(ds.add_columns(transform, Some(Vec::new()), batch_size)) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(FfiError::new(
-                ErrorCode::DatasetAddColumns,
-                format!("dataset add_columns(default): {err}"),
-            )),
+            Ok(Err(err)) => Err(add_error("default", err)),
             Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
         };
     }
@@ -583,10 +592,7 @@ fn dataset_add_columns_inner(
         let transforms = NewColumnTransform::AllNulls(output_schema);
         match runtime::block_on(ds.add_columns(transforms, None, batch_size)) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(FfiError::new(
-                ErrorCode::DatasetAddColumns,
-                format!("dataset add_columns(all_nulls): {err}"),
-            )),
+            Ok(Err(err)) => Err(add_error("all_nulls", err)),
             Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
         }
     } else {
@@ -708,10 +714,7 @@ fn dataset_add_columns_inner(
         );
         match runtime::block_on(ds.add_columns(transforms, read_columns, batch_size)) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(FfiError::new(
-                ErrorCode::DatasetAddColumns,
-                format!("dataset add_columns(sql): {err}"),
-            )),
+            Ok(Err(err)) => Err(add_error("sql", err)),
             Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
         }
     }

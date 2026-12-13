@@ -9,6 +9,7 @@ use lance_core::cache::CacheBackend;
 use crate::datafusion_stream::DataFusionStream;
 use crate::scanner::{LanceStream, LanceTakeStream};
 
+use super::namespace::BranchPublication;
 use super::namespace_tags::ManagedTags;
 use super::projection;
 use super::source_resolver::SourceResolutionState;
@@ -27,6 +28,7 @@ pub(crate) struct SessionHandle {
 
 pub(crate) struct DatasetHandle {
     pub(crate) dataset: Arc<Dataset>,
+    pub(super) branch_publication: Option<Arc<BranchPublication>>,
     pub(super) managed_tags: Option<ManagedTags>,
     pub(crate) read_schema: SchemaHandle,
     pub(crate) base_projection: Arc<[String]>,
@@ -41,6 +43,7 @@ impl DatasetHandle {
         let fts_projection = projection::build_fts_projection(&base_projection);
         Self {
             dataset,
+            branch_publication: None,
             managed_tags: None,
             read_schema,
             base_projection,

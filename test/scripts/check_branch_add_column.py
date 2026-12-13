@@ -59,7 +59,10 @@ def main():
         check_cleanup_first(args.library, root)
         versions = {None: 3, "dev": 3}
         writes = []
-        reject = False
+        publish_error = None
+        heads = []
+        lookups = []
+        advance = False
         managed = True
 
         def manifest(branch, version):
@@ -73,6 +76,7 @@ def main():
         def respond(path, query, body):
             if path.endswith("/namespace/db/table/list"):
                 return 200, {"tables": ["t"]}
+            path = path.replace("/db.t/", "/db$t/").replace("/db$u/", "/db$t/")
             if "/db$t/" not in path:
                 return 404, {"code": 4, "error": "table not found"}
             op = path.split("/db$t/", 1)[1]
@@ -83,18 +87,29 @@ def main():
             if op == "version/list":
                 branch = query.get("branch", [None])[0]
                 head = versions.get(branch)
+                if branch == "dev":
+                    heads.append(head)
+                    if advance:
+                        versions[branch] = 4
                 return 200, {"versions": [record(branch, head)] if head else []}
             if op == "version/describe":
+                lookups.append((branch, version))
                 if version > versions.get(branch, 0):
                     return 404, {"code": 11, "error": "version not registered"}
                 return 200, {"version": record(branch, version)}
             if op == "version/create":
                 writes.append((branch, version))
-                if reject or branch != "dev" or version != versions["dev"] + 1:
+                if publish_error == "unknown":
+                    return 500, {"code": 18, "error": "service failure"}
+                if publish_error == "reject" or branch != "dev" or version != versions["dev"] + 1:
                     return 403, {"code": 15, "error": "publication rejected"}
                 staged = Path("/") / body["manifest_path"]
                 staged.replace(manifest(branch, version))
+                if publish_error == "storage_only":
+                    return 500, {"code": 18, "error": "registration failed"}
                 versions[branch] = version
+                if publish_error == "lost_ack":
+                    return 500, {"code": 18, "error": "response lost after commit"}
                 return 200, {"version": record(branch, version)}
             return 501, {"code": 18, "error": f"unexpected operation {op}"}
 
@@ -131,6 +146,7 @@ def main():
                         except RuntimeError as err:
                             if message not in str(err):
                                 raise
+                            return str(err)
                         else:
                             raise AssertionError(statement)
 
@@ -176,23 +192,57 @@ def main():
                     sql("RESET arrow_lossless_conversion")
                     assert writes == [("dev", 4)], writes
                     assert b"duckdb_default_expr" in manifest("dev", 4).read_bytes()
-                    reject = True
-                    fails(f"{alter} rejected INTEGER", "Failed to add column")
-                    assert writes == [("dev", 4), ("dev", 5)], writes
+                    endpoint = f"http://127.0.0.1:{server.server_port}"
+                    sql(f"ATTACH 'db' AS dotted (TYPE LANCE, ENDPOINT '{endpoint}', DELIMITER '.')")
+                    sql(f"ATTACH 'db' AS other (TYPE LANCE, ENDPOINT '{endpoint}', BEARER_TOKEN 'other')")
+                    # Publish v4 between binds. Both encodings of the same table
+                    # share a pin, while a different credential gets its own head.
+                    advance = True
+                    for second, expected in (("dotted.main.t", [3]), ("other.main.t", [3, 4]), ("ns.main.u", [3, 4])):
+                        versions["dev"] = 3
+                        heads.clear()
+                        join = (
+                            "ns.main.t a AT (VERSION => 'branch:dev') CROSS JOIN "
+                            f"{second} b AT (VERSION => 'branch:dev')"
+                        )
+                        same_schema = sql(f"SELECT typeof(a) = typeof(b) FROM {join}", 1)
+                        assert same_schema == [int(len(expected) == 1)], (same_schema, heads)
+                        assert heads == expected, heads
+                        assert sql(f"SELECT score FROM {branch}", 1) == [42]
+                    advance = False
+                    publish_error = "reject"
+                    diagnostic = fails(f"{alter} rejected INTEGER", "publication rejected")
+                    assert "unknown" not in diagnostic.lower(), diagnostic
+                    lookups.clear()
+                    publish_error = "unknown"
+                    fails(f"{alter} uncertain INTEGER DEFAULT 7", "unknown")
+                    assert ("dev", 5) in lookups, lookups
+                    assert writes == [("dev", 4), ("dev", 5), ("dev", 5)], writes
                     assert not manifest("dev", 5).exists()
                     assert sql(f"SELECT id, score FROM {branch}", 2) == [99, 42]
+                    # Even this transaction's own physical manifest is not proof
+                    # of publication without a matching catalog registration.
+                    publish_error = "storage_only"
+                    fails(f"{alter} hidden INTEGER", "unknown")
+                    assert versions["dev"] == 4 and manifest("dev", 5).exists()
+                    fails(f"SELECT hidden FROM {branch}", "hidden")
+                    manifest("dev", 5).unlink()
+                    publish_error = "lost_ack"
+                    sql(f"{alter} recovered INTEGER DEFAULT 8")
+                    assert sql(f"SELECT recovered FROM {branch}", 1, reader) == [8]
+                    assert writes == [("dev", 4)] + [("dev", 5)] * 4, writes
                     # Native conflict resolution permits Merge over UpdateConfig.
-                    # Do not rebase a managed schema change onto an unregistered v5.
+                    # Do not rebase a managed schema change onto an unregistered v6.
                     sql(f"ALTER TABLE '{table}/tree/dev' SET AUTO_CLEANUP WITH (interval=1000, older_than='45d')")
-                    assert manifest("dev", 5).exists()
-                    reject = False
+                    assert manifest("dev", 6).exists()
+                    publish_error = None
                     fails(f"{alter} leaked INTEGER", "Failed to add column")
-                    assert writes == [("dev", 4), ("dev", 5)], writes
-                    assert not manifest("dev", 6).exists()
+                    assert len(writes) == 5, writes
+                    assert not manifest("dev", 7).exists()
                     # A readable physical v4 cannot override a catalog pinned to v3.
                     versions["dev"] = 3
                     fails(f"SELECT score FROM {branch}", "score")
-                    versions["dev"] = 4
+                    versions["dev"] = 5
                     # Lance also checks the physical branch identity when loading a
                     # registered manifest. Never fall back to another branch.
                     (table / "_refs/branches/dev.json").unlink()
@@ -200,7 +250,7 @@ def main():
                     fails(f"{alter} orphan INTEGER", "Lance branch")
                     managed = False
                     fails(f"{alter} unmanaged INTEGER", "require managed versioning")
-                    assert len(writes) == 2 and not manifest(None, 4).exists()
+                    assert len(writes) == 5 and not manifest(None, 4).exists()
             finally:
                 server.shutdown()
                 thread.join()

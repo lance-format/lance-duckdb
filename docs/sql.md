@@ -647,13 +647,18 @@ empty binary values as null, so ADD COLUMN rejects these defaults and nested
 defaults on this format.
 
 Managed REST reads of a branch head use `ListTableVersions` with the branch
-name. Both head and fixed reads open the manifest from `DescribeTableVersion`.
+name. Aliases with the same endpoint, table ID and request headers share
+one head per statement, even with different namespace delimiters. Both
+head and fixed reads open the manifest from `DescribeTableVersion`.
 Lance 15 also reads the branch identity from storage, so both reads and
 writes require a storage ref and access to the data. Adding a column requires
 `CreateTableVersion` on that branch. The service must conditionally publish
 the next branch version. SQL rejects a rebase onto a newer version.
 Coordinate branch deletion and recreation with active readers and writers.
-After an uncertain response, check the registered schema before retrying.
+SQL reports a permission rejection with the service diagnostic. If the
+response is lost, Lance checks the transaction at the registered target
+version. If the outcome remains unknown, check the registered schema
+before retrying.
 
 ## Write datasets
 

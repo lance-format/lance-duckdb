@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::ffi::FFI_ArrowSchema;
 use async_trait::async_trait;
@@ -169,6 +169,16 @@ pub(super) enum InitialPublication {
     Failed(String),
 }
 
+/// The external manifest handler turns every failed put into a conflict.
+/// Keep the original rejection on this write handle while Lance verifies
+/// ambiguous outcomes against the transaction in the registered manifest.
+#[derive(Debug)]
+pub(super) struct BranchPublication {
+    id: Vec<String>,
+    attempted: OnceLock<()>,
+    pub(super) rejection: OnceLock<String>,
+}
+
 #[derive(Debug)]
 enum NamespaceSnapshot {
     Latest,
@@ -185,7 +195,7 @@ enum NamespaceSnapshot {
         uri: String,
         record: DescribeTableVersionResponse,
         branch: Option<String>,
-        publish: Option<Mutex<Option<Vec<String>>>>,
+        publish: Option<Arc<BranchPublication>>,
     },
 }
 
@@ -292,12 +302,33 @@ impl LanceNamespace for DescribeObservingNamespace {
                 // second lookup could return staging and trigger write-side recovery.
                 return Ok(record.clone());
             }
-            // A failed CREATE may be followed by native conflict recovery.
-            // A physical file alone cannot establish a successful publication.
-            if publish.is_some() {
-                return Err(LanceError::io(
-                    "cannot confirm branch publication outside the pinned version",
-                ));
+            if let Some(publish) = publish {
+                let version = request
+                    .version
+                    .ok_or_else(|| LanceError::io("missing branch version"))?;
+                if publish.attempted.get().is_none()
+                    || request.id.as_ref() != Some(&publish.id)
+                    || request.branch != *branch
+                    || record.version.version.checked_add(1) != Some(version)
+                {
+                    return Err(LanceError::io("cannot verify an unrelated branch version"));
+                }
+                // A namespace NotFound would let the external manifest handler
+                // fall back to a physical file that was never registered.
+                let target = self
+                    .inner
+                    .describe_table_version(request)
+                    .await
+                    .map_err(|err| {
+                        LanceError::io(format!("cannot confirm branch registration: {err}"))
+                    })?;
+                if !RegisteredManifest::parse(&target.version, version)
+                    .map_err(LanceError::io)?
+                    .is_final()
+                {
+                    return Err(LanceError::io("pending branch manifest"));
+                }
+                return Ok(target);
             }
         }
         let requested = request.version;
@@ -354,17 +385,37 @@ impl LanceNamespace for DescribeObservingNamespace {
         {
             // Lance 15 can rebase Merge over transactions discovered in storage.
             // Never promote such a version, or retry a lost race, on behalf of SQL.
-            let expected = publish.as_ref().and_then(|p| p.lock().unwrap().take());
-            if expected.is_none()
-                || request.id != expected
+            let publish = publish
+                .as_ref()
+                .ok_or_else(|| LanceError::io("read-only registered version"))?;
+            if request.id.as_ref() != Some(&publish.id)
                 || request.branch != *branch
                 || record.version.version.checked_add(1) != Some(request.version)
+                || publish.attempted.set(()).is_err()
             {
                 return Err(LanceError::io("Lance branch changed during ADD COLUMN"));
             }
             let version = request.version;
             let size = request.manifest_size;
-            let response = self.inner.create_table_version(request).await?;
+            let response = self
+                .inner
+                .create_table_version(request)
+                .await
+                .inspect_err(|err| {
+                    if let Some(
+                        rejection @ (NamespaceError::PermissionDenied { .. }
+                        | NamespaceError::Unauthenticated { .. }
+                        | NamespaceError::Unsupported { .. }
+                        | NamespaceError::InvalidInput { .. }
+                        | NamespaceError::InvalidTableState { .. }
+                        | NamespaceError::TableSchemaValidationError { .. }
+                        | NamespaceError::TableNotFound { .. }
+                        | NamespaceError::TableBranchNotFound { .. }),
+                    ) = downcast_namespace_error(err)
+                    {
+                        let _ = publish.rejection.set(rejection.to_string());
+                    }
+                })?;
             let acknowledged = response
                 .version
                 .as_ref()
@@ -377,7 +428,7 @@ impl LanceNamespace for DescribeObservingNamespace {
             let stored = self
                 .inner
                 .describe_table_version(DescribeTableVersionRequest {
-                    id: expected,
+                    id: Some(publish.id.clone()),
                     branch: branch.clone(),
                     version: Some(version),
                     ..Default::default()
@@ -1450,14 +1501,10 @@ pub unsafe extern "C" fn lance_namespace_request_identity(
             connection.api_key.as_deref(),
             connection.headers_tsv.as_deref(),
         );
-        serde_json::to_vec(&(
-            route,
-            connection.delimiter,
-            connection.namespace_parts,
-            headers,
-        ))
-        .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-        .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))
+        // The delimiter only encodes the table ID on the wire.
+        serde_json::to_vec(&(route, connection.namespace_parts, headers))
+            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .map_err(|err| FfiError::new(ErrorCode::InvalidArgument, err.to_string()))
     });
     match result {
         Ok(identity) => to_c_string(identity).into_raw(),
@@ -1554,14 +1601,20 @@ async fn open_registered_version(
             },
         ));
     }
-    let publish = branch_write.then(|| Mutex::new(Some(table_id.clone())));
+    let publish = branch_write.then(|| {
+        Arc::new(BranchPublication {
+            id: table_id.clone(),
+            attempted: OnceLock::new(),
+            rejection: OnceLock::new(),
+        })
+    });
     let (builder, binding) = describe_namespace_dataset(
         namespace,
         table_id,
         NamespaceSnapshot::Registered {
             uri: uri.clone(),
             record,
-            publish,
+            publish: publish.clone(),
             branch: branch.clone(),
         },
     )
@@ -1573,7 +1626,9 @@ async fn open_registered_version(
         Some(branch) => builder.with_branch(branch, Some(version as u64)),
         None => builder.with_version(version as u64),
     };
-    let handle = load_namespace_builder(builder, binding, snapshot_session, session_ptr).await?;
+    let mut handle =
+        load_namespace_builder(builder, binding, snapshot_session, session_ptr).await?;
+    handle.branch_publication = publish;
     let location = handle.dataset.manifest_location();
     if handle.dataset.version_id() != version as u64
         || handle.dataset.manifest.branch != branch
