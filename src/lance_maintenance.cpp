@@ -94,60 +94,65 @@ LanceMaintenanceInitGlobal(ClientContext &, TableFunctionInitInput &) {
   return make_uniq<LanceMaintenanceGlobalState>();
 }
 
-struct LanceTagBindData final : public FunctionData {
-  LanceTagBindData(LanceDatasetReference table_p, idx_t oid_p, string tag_p,
-                   Value version_p)
-      : table(std::move(table_p)), oid(oid_p), tag(std::move(tag_p)),
-        version(std::move(version_p)) {}
+struct LanceRefBindData final : public FunctionData {
   LanceDatasetReference table;
   idx_t oid;
-  string tag;
-  Value version;
+  string rest_table_id;
+  LanceRefChange change;
 
   unique_ptr<FunctionData> Copy() const override {
-    return make_uniq<LanceTagBindData>(table, oid, tag, version);
+    return make_uniq<LanceRefBindData>(*this);
   }
   bool Equals(const FunctionData &other_p) const override {
-    auto &other = other_p.Cast<LanceTagBindData>();
-    return table == other.table && oid == other.oid && tag == other.tag &&
-           Value::NotDistinctFrom(version, other.version);
+    auto &other = other_p.Cast<LanceRefBindData>();
+    return table == other.table && oid == other.oid &&
+           rest_table_id == other.rest_table_id && change == other.change;
   }
 };
 
-static unique_ptr<FunctionData> LanceTagBind(ClientContext &,
+// Carry the typed ALTER target directly from the parser extension to the
+// binder. Prepared statements retain neither credentials nor catalog pointers.
+struct LanceRefInfo final : public TableFunctionInfo {
+  LanceRefBindData data;
+};
+
+static unique_ptr<FunctionData> LanceRefBind(ClientContext &,
                                              TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types,
                                              vector<Identifier> &names) {
   return_types = {LogicalType::BOOLEAN};
   names = {"Success"};
-  return make_uniq<LanceTagBindData>(
-      LanceDatasetReference{input.inputs[0].GetValue<string>(), true},
-      input.inputs[1].GetValue<uint64_t>(), input.inputs[2].GetValue<string>(),
-      input.inputs[3]);
+  return input.info->Cast<LanceRefInfo>().data.Copy();
 }
 
-static void LanceTagExecute(ClientContext &context, TableFunctionInput &input,
+static void LanceRefExecute(ClientContext &context, TableFunctionInput &input,
                             DataChunk &) {
   auto &state = input.global_state->Cast<LanceMaintenanceGlobalState>();
   if (state.finished) {
     return;
   }
   state.finished = true;
+  auto &data = input.bind_data->Cast<LanceRefBindData>();
   if (!context.transaction.IsAutoCommit()) {
-    throw TransactionException("Lance tag changes require autocommit");
+    throw TransactionException("Lance %s changes require autocommit",
+                               data.change.Kind());
   }
-  auto &data = input.bind_data->Cast<LanceTagBindData>();
-  auto target = data.table.Resolve(context);
-  if (target.table->oid != data.oid) {
+  auto target = ResolveLanceRefTarget(context, Value(data.table.identifier),
+                                      LanceResolvePolicy::STRICT, true);
+  auto &table = *target.table;
+  if (!table.IsNamespaceBacked() ||
+      (table.NamespaceConfig().IsRest()
+           ? table.ParentCatalog().GetOid() != data.oid ||
+                 table.NamespaceConfig().table_id != data.rest_table_id
+           : !data.rest_table_id.empty() || table.oid != data.oid)) {
     throw TransactionException(
-        "Lance table changed concurrently; retry tag operation");
+        "Lance table changed concurrently; retry %s operation",
+        data.change.Kind());
   }
-  if (data.version.IsNull()) {
-    target.table->MutateTag(context, data.tag, nullptr);
-  } else {
-    auto version = data.version.GetValue<int64_t>();
-    target.table->MutateTag(context, data.tag, &version);
-  }
+  auto ticket = LanceAcquireWriteTicket(
+      context, LanceBuildDatasetCacheKeyForTable(context, table), true,
+      LanceFencePhysicalUriForResolved(context, target));
+  table.MutateRef(context, data.change);
 }
 
 static unique_ptr<FunctionData>
@@ -534,8 +539,7 @@ enum class LanceMaintenanceStmtKind : uint8_t {
   SET_AUTO_CLEANUP = 4,
   UNSET_AUTO_CLEANUP = 5,
   SHOW_AUTO_CLEANUP = 6,
-  CREATE_TAG,
-  DROP_TAG,
+  CHANGE_REF,
 };
 
 static bool IsSpace(char c) {
@@ -917,8 +921,7 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
       : kind(kind_p) {}
 
   LanceMaintenanceStmtKind kind;
-  string tag;
-  int64_t tag_version = 0;
+  LanceRefChange change;
   bool target_is_path = false;
   string dataset_uri;
   string target_sql;
@@ -927,8 +930,7 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
 
   unique_ptr<ParserExtensionParseData> Copy() const override {
     auto out = make_uniq<LanceMaintenanceParseData>(kind);
-    out->tag = tag;
-    out->tag_version = tag_version;
+    out->change = change;
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
     out->target_sql = target_sql;
@@ -939,12 +941,19 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
 
   string ToString() const override {
     switch (kind) {
-    case LanceMaintenanceStmtKind::CREATE_TAG:
-      return "ALTER TABLE " + target_sql + " CREATE TAG " +
-             Value(tag).ToSQLString() + " AT VERSION " + to_string(tag_version);
-    case LanceMaintenanceStmtKind::DROP_TAG:
-      return "ALTER TABLE " + target_sql + " DROP TAG " +
-             Value(tag).ToSQLString();
+    case LanceMaintenanceStmtKind::CHANGE_REF: {
+      auto sql = "ALTER TABLE " + target_sql +
+                 (change.create ? " CREATE " : " DROP ") +
+                 (change.branch ? "BRANCH " : "TAG ") +
+                 Value(change.name).ToSQLString();
+      if (!change.from_branch.empty()) {
+        sql += " FROM BRANCH " + Value(change.from_branch).ToSQLString();
+      }
+      if (change.version) {
+        sql += " AT VERSION " + to_string(change.version);
+      }
+      return sql;
+    }
     case LanceMaintenanceStmtKind::COMPACT:
       return "OPTIMIZE " + target_sql;
     case LanceMaintenanceStmtKind::CLEANUP:
@@ -1147,36 +1156,52 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
       return ParserExtensionParseResult(parse_error);
     }
 
-    bool create_tag = ConsumeKeyword(rest, "create");
-    if (create_tag || ConsumeKeyword(rest, "drop")) {
-      if (!ConsumeKeyword(rest, "tag")) {
+    bool create = ConsumeKeyword(rest, "create");
+    if (create || ConsumeKeyword(rest, "drop")) {
+      auto branch = ConsumeKeyword(rest, "branch");
+      if (!branch && !ConsumeKeyword(rest, "tag")) {
         return ParserExtensionParseResult();
       }
       if (target_is_path) {
         return ParserExtensionParseResult(
-            "tag changes require an attached Lance table");
+            "reference changes require an attached Lance table");
       }
       auto out = make_uniq<LanceMaintenanceParseData>(
-          create_tag ? LanceMaintenanceStmtKind::CREATE_TAG
-                     : LanceMaintenanceStmtKind::DROP_TAG);
+          LanceMaintenanceStmtKind::CHANGE_REF);
       out->target_sql = target_sql;
-      idx_t consumed;
-      if (!TryParseSqlStringLiteral(rest, out->tag, consumed) ||
-          out->tag.empty() || out->tag.find('\0') != string::npos) {
-        return ParserExtensionParseResult(
-            "expected a non-empty tag name as a string literal");
+      auto &change = out->change;
+      change.create = create;
+      change.branch = branch;
+      auto parse_name = [&](string &name) {
+        idx_t consumed;
+        if (!TryParseSqlStringLiteral(rest, name, consumed) || name.empty() ||
+            name.find('\0') != string::npos) {
+          return false;
+        }
+        rest = TrimCopy(rest.substr(consumed));
+        return true;
+      };
+      if (!parse_name(change.name)) {
+        return ParserExtensionParseResult(string("expected a non-empty ") +
+                                          change.Kind() +
+                                          " name as a string literal");
       }
-      rest = TrimCopy(rest.substr(consumed));
-      if (create_tag) {
+      if (branch && create && ConsumeKeyword(rest, "from") &&
+          (!ConsumeKeyword(rest, "branch") ||
+           !parse_name(change.from_branch))) {
+        return ParserExtensionParseResult(
+            "expected FROM BRANCH followed by a branch name");
+      }
+      if (create && (!branch || !rest.empty())) {
         if (!ConsumeKeyword(rest, "at") || !ConsumeKeyword(rest, "version") ||
-            !TryParseIntegerLiteral(rest, out->tag_version) ||
-            out->tag_version <= 0) {
+            !TryParseIntegerLiteral(rest, change.version) ||
+            change.version <= 0) {
           return ParserExtensionParseResult(
-              "CREATE TAG requires AT VERSION followed by a positive integer");
+              "expected AT VERSION followed by a positive integer");
         }
       } else if (!rest.empty()) {
         return ParserExtensionParseResult(
-            "unexpected trailing tokens after DROP TAG");
+            "unexpected trailing tokens after DROP TAG or DROP BRANCH");
       }
       return ParserExtensionParseResult(std::move(out));
     }
@@ -1266,37 +1291,38 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
       throw ParserException(error);
     }
     Binder::BindSchemaOrCatalog(context, qname);
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
-    if (parse_data->kind == LanceMaintenanceStmtKind::CREATE_TAG ||
-        parse_data->kind == LanceMaintenanceStmtKind::DROP_TAG) {
-      auto *table = dynamic_cast<LanceTableEntry *>(&entry);
-      if (!table) {
-        throw BinderException("Tag changes require an attached Lance table");
+    if (parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF) {
+      auto resolved = ResolveLanceRefTarget(context, Value(qname.ToString()),
+                                            LanceResolvePolicy::STRICT, true);
+      auto &table = *resolved.table;
+      if (!table.IsNamespaceBacked()) {
+        throw BinderException(
+            "Reference changes require an attached Lance table");
       }
-      if (!table->IsNamespaceBacked() ||
-          !table->NamespaceConfig().IsDirectory()) {
+      const auto &cfg = table.NamespaceConfig();
+      if (!parse_data->change.branch && cfg.IsRest()) {
         throw NotImplementedException(
             "Tag changes require a directory-attached Lance table");
       }
-      target = table->schema.GetQualifiedName(table->name).ToString();
       StatementProperties properties;
-      properties.RegisterDBModify(entry.ParentCatalog(), context,
+      properties.RegisterDBModify(table.ParentCatalog(), context,
                                   DatabaseModificationType::ALTER_TABLE);
       result.modified_databases = std::move(properties.modified_databases);
-      // Bind the write directly so only the ALTER statement can execute it.
-      result.function = TableFunction(
-          "__lance_mutate_tag",
-          {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::VARCHAR,
-           LogicalType::BIGINT},
-          LanceTagExecute, LanceTagBind, LanceMaintenanceInitGlobal);
+      auto info = make_shared_ptr<LanceRefInfo>();
+      info->data.table = resolved.Reference();
+      info->data.change = parse_data->change;
+      info->data.oid =
+          cfg.IsRest() ? table.ParentCatalog().GetOid() : table.oid;
+      if (cfg.IsRest()) {
+        info->data.rest_table_id = cfg.table_id;
+      }
+      result.function = TableFunction("__lance_mutate_ref", {}, LanceRefExecute,
+                                      LanceRefBind, LanceMaintenanceInitGlobal);
+      result.function.function_info = std::move(info);
       result.function.verify_serialization = false;
-      result.parameters = {
-          Value(target), Value::UBIGINT(entry.oid), Value(parse_data->tag),
-          parse_data->kind == LanceMaintenanceStmtKind::CREATE_TAG
-              ? Value::BIGINT(parse_data->tag_version)
-              : Value(LogicalType::BIGINT)};
       return result;
     }
+    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     auto &table = entry.Cast<TableCatalogEntry>();
     target = table.schema.GetQualifiedName(table.name).ToString();
   }

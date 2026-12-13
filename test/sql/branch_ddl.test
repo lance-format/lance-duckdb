@@ -1,0 +1,102 @@
+# name: test/sql/branch_ddl.test
+# description: Fork and retire branches on a directory attachment
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main."sales.q1" AS SELECT 11 AS id;
+
+statement ok
+INSERT INTO ns.main."sales.q1" VALUES (22);
+
+statement ok
+ALTER TABLE ns."sales.q1" CREATE BRANCH 'old' AT VERSION 1;
+
+statement ok
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'latest';
+
+statement ok
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'exp/test' FROM BRANCH 'old';
+
+query III reader
+SELECT (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:old')),
+       (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:latest')),
+       (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:exp/test'));
+----
+11	33	11
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'old';
+----
+already exists
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'old';
+----
+referenced
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'OLD';
+----
+Table branch not found
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'invalid' AT VERSION 0;
+----
+positive integer
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'main';
+----
+reserved
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'latest';
+----
+autocommit
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'blocked';
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+query TT
+SELECT branch, parent_branch FROM lance_branches('ns.main."sales.q1"') ORDER BY branch;
+----
+exp/test	old
+latest	NULL
+old	NULL
+
+statement ok
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'exp/test';
+
+statement ok
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'old';
+
+statement error reader
+SELECT * FROM ns.main."sales.q1" AT (VERSION => 'branch:old');
+----
+does not exist
+
+query III
+SELECT (SELECT sum(id) FROM ns.main."sales.q1"),
+       (SELECT max(version) FROM lance_versions('ns.main."sales.q1"')),
+       (SELECT count(*) FROM lance_branches('ns.main."sales.q1"'));
+----
+33	2	1

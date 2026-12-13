@@ -1057,7 +1057,7 @@ pub unsafe extern "C" fn lance_namespace_describe_table(
 }
 
 #[repr(C)]
-pub struct LanceNamespaceCreateTarget {
+pub struct LanceNamespaceTableTarget {
     endpoint: *const c_char,
     table_id: *const c_char,
     bearer_token: *const c_char,
@@ -1108,10 +1108,10 @@ pub(super) struct DeclaredTable {
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 }
 
-impl LanceNamespaceCreateTarget {
-    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
-        // The writer's FFI call owns the input strings until declaration returns.
-        let connection = unsafe {
+impl LanceNamespaceTableTarget {
+    unsafe fn connection(&self) -> FfiResult<NamespaceConnection> {
+        // SAFETY: the caller keeps the target's C strings live throughout the call.
+        unsafe {
             parse_namespace_connection(
                 self.endpoint,
                 self.table_id,
@@ -1119,8 +1119,13 @@ impl LanceNamespaceCreateTarget {
                 self.api_key,
                 self.delimiter,
                 self.headers_tsv,
-            )?
-        };
+            )
+        }
+    }
+
+    pub(super) fn declare(&self) -> FfiResult<DeclaredTable> {
+        // SAFETY: the writer keeps its target live until declaration returns.
+        let connection = unsafe { self.connection()? };
         let namespace: Arc<dyn LanceNamespace> = Arc::new(build_namespace(&connection));
         let table_id = connection.namespace_parts;
         let response = runtime::block_on(namespace.declare_table(DeclareTableRequest {
@@ -1533,6 +1538,36 @@ async fn physical_tag_refs(
         },
     );
     Ok(Some((store, refs)))
+}
+
+/// # Safety
+/// The target, change and their strings must remain valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn lance_namespace_mutate_branch(
+    target: *const LanceNamespaceTableTarget,
+    change: *const super::branches::LanceBranchChange,
+) -> i32 {
+    super::branches::branch_status((|| {
+        // SAFETY: the caller keeps the target and its strings alive.
+        let connection = unsafe {
+            target
+                .as_ref()
+                .ok_or_else(|| FfiError::new(ErrorCode::InvalidArgument, "null branch target"))?
+                .connection()?
+        };
+        let namespace = build_namespace(&connection);
+        let id = connection.namespace_parts;
+        let table = runtime::block_on(snapshot_discovery(&namespace, &id))
+            .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))??;
+        if table.managed_versioning != Some(true) {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "Branch changes require a managed REST or directory-attached Lance table",
+            ));
+        }
+        // SAFETY: the change is borrowed for this synchronous call.
+        unsafe { super::branches::mutate_branch(&namespace, id, change) }
+    })())
 }
 
 /// List the authorized tags of a managed REST table without opening its HEAD.

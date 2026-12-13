@@ -376,6 +376,36 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace_with_session(
     }
 }
 
+/// # Safety
+/// The table, change and all option strings must remain live for this call.
+/// Both option arrays must contain `options_len` elements.
+#[no_mangle]
+pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
+    root: *const c_char,
+    table_name: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    change: *const super::branches::LanceBranchChange,
+) -> i32 {
+    super::branches::branch_status((|| {
+        // SAFETY: the caller keeps both NUL-terminated strings valid.
+        let root = unsafe { cstr_to_str(root, "root")? };
+        let table = unsafe { cstr_to_str(table_name, "table_name")? };
+        let options = parse_storage_options(option_keys, option_values, options_len)?;
+        let namespace = runtime::block_on(
+            DirectoryNamespaceBuilder::new(root)
+                .manifest_enabled(false)
+                .storage_options(options)
+                .build(),
+        )
+        .map_err(|e| FfiError::new(ErrorCode::Runtime, e.to_string()))?
+        .map_err(|e| FfiError::new(ErrorCode::DatasetOpen, e.to_string()))?;
+        // SAFETY: the change is borrowed for this synchronous call.
+        unsafe { super::branches::mutate_branch(&namespace, vec![table.to_owned()], change) }
+    })())
+}
+
 fn dir_namespace_drop_table_inner(
     root: *const c_char,
     table_name: *const c_char,

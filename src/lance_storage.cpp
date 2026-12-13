@@ -283,7 +283,8 @@ static bool FindRestNamespaceTableId(const string &namespace_id,
                                      const string &table_name,
                                      const string &delimiter,
                                      const vector<string> &listed_names,
-                                     string &out_table_id) {
+                                     string &out_table_id,
+                                     string *out_name = nullptr) {
   out_table_id = AppendRestNamespaceId(namespace_id, table_name, delimiter);
   const string *matched = nullptr;
   for (const auto &name : listed_names) {
@@ -301,6 +302,9 @@ static bool FindRestNamespaceTableId(const string &namespace_id,
     return false;
   }
   out_table_id = AppendRestNamespaceId(namespace_id, *matched, delimiter);
+  if (out_name) {
+    *out_name = *matched;
+  }
   return true;
 }
 
@@ -642,6 +646,31 @@ public:
                               std::move(pin));
   }
 
+  int32_t MutateBranch(ClientContext &context, const string &table_id,
+                       const LanceBranchChange &change) {
+    string token, key;
+    ResolveAuth(context, token, key);
+    LanceNamespaceTableTarget target{endpoint.c_str(),  table_id.c_str(),
+                                     token.c_str(),     key.c_str(),
+                                     delimiter.c_str(), headers_tsv.c_str()};
+    context.BlockingInterruptCheck();
+    return lance_namespace_mutate_branch(&target, &change);
+  }
+
+  unique_ptr<CatalogEntry> RefMutationEntry(ClientContext &context,
+                                            const Identifier &name) {
+    string token, key;
+    ResolveAuth(context, token, key);
+    auto listed = ListRestNamespaceTables(endpoint, namespace_id, token, key,
+                                          delimiter, headers_tsv);
+    string id, spelling;
+    if (!FindRestNamespaceTableId(namespace_id, name.GetIdentifierName(),
+                                  delimiter, listed, id, &spelling)) {
+      return nullptr;
+    }
+    return MakeNamespaceEntry(spelling, id, LanceTableSchema());
+  }
+
   vector<Identifier> GetDefaultEntries(ClientContext &context) override {
     string bearer_token;
     string api_key;
@@ -918,17 +947,25 @@ private:
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
-static thread_local const ClientContext *metadata_lookup_context = nullptr;
+struct LanceRefLookup {
+  const ClientContext *context = nullptr;
+  bool for_mutation = false;
+};
+static thread_local LanceRefLookup ref_lookup;
 
-LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
+LanceResolvedDataset ResolveLanceRefTarget(ClientContext &context,
                                            const Value &input,
-                                           LanceResolvePolicy policy) {
+                                           LanceResolvePolicy policy,
+                                           bool for_mutation) {
   struct Restore {
-    const ClientContext *previous;
-    ~Restore() { metadata_lookup_context = previous; }
-  } restore{metadata_lookup_context};
-  metadata_lookup_context = &context;
-  return ResolveLanceDataset(context, input, policy, "lance_tags");
+    LanceRefLookup previous;
+    ~Restore() { ref_lookup = previous; }
+  } restore{ref_lookup};
+  ref_lookup = {&context, for_mutation};
+  return ResolveLanceDataset(
+      context, input, policy,
+      for_mutation ? "Reference changes require an attached Lance table"
+                   : "lance_tags");
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -981,22 +1018,52 @@ public:
     return rest_ns.get();
   }
 
-  void MutateTag(ClientContext &context, const LanceTableEntry &table,
-                 const string &tag, const int64_t *version) {
+  void MutateRef(ClientContext &context, const LanceTableEntry &table,
+                 const LanceRefChange &change) {
     lock_guard<mutex> guard(table_lock);
     LanceInterruptScope interrupt_scope(context);
+    const auto &id = table.NamespaceConfig().table_id;
+    LanceBranchChange branch{change.name.c_str(), change.create,
+                             change.from_branch.c_str(), change.version};
+    if (rest_ns) {
+      auto &generator = static_cast<LanceRestNamespaceDefaultGenerator &>(
+          *table_default_generator);
+      if (generator.MutateBranch(context, id, branch) != 0) {
+        context.BlockingInterruptCheck();
+        throw IOException("Failed to %s Lance branch '%s'%s",
+                          change.create ? "create" : "drop", change.name,
+                          LanceFormatErrorSuffix());
+      }
+      return;
+    }
     auto current = tables.find(table.name);
     if (current == tables.end() || current->second.get() != &table) {
       throw TransactionException(
-          "Lance table changed concurrently; retry tag operation");
+          "Lance table changed concurrently; retry %s operation",
+          change.Kind());
     }
     // A second physical table differing only in case can appear after binding.
     auto physical = FindDirectoryNamespaceTable(*directory_ns,
                                                 table.name.GetIdentifierName());
-    if (physical != table.NamespaceConfig().table_id) {
+    if (physical != id) {
       throw CatalogException("Lance directory listing does not match the "
                              "bound table '%s'",
-                             table.NamespaceConfig().table_id);
+                             id);
+    }
+    if (change.branch) {
+      vector<const char *> keys, values;
+      BuildStorageOptionPointerArrays(
+          directory_ns->option_keys, directory_ns->option_values, keys, values);
+      context.BlockingInterruptCheck();
+      if (lance_dir_namespace_mutate_branch(
+              directory_ns->root.c_str(), id.c_str(), keys.data(),
+              values.data(), keys.size(), &branch) != 0) {
+        context.BlockingInterruptCheck();
+        throw IOException("Failed to %s Lance branch '%s'%s",
+                          change.create ? "create" : "drop", change.name,
+                          LanceFormatErrorSuffix());
+      }
+      return;
     }
     string uri;
     std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
@@ -1007,10 +1074,13 @@ public:
                         LanceFormatErrorSuffix());
     }
     context.BlockingInterruptCheck();
-    if (lance_dataset_mutate_tag(dataset.get(), tag.c_str(), version) != 0) {
+    if (lance_dataset_mutate_tag(dataset.get(), change.name.c_str(),
+                                 change.create ? &change.version : nullptr) !=
+        0) {
       context.BlockingInterruptCheck();
-      throw IOException(string("Failed to ") + (version ? "create" : "drop") +
-                        " Lance tag" + LanceFormatErrorSuffix());
+      throw IOException(string("Failed to ") +
+                        (change.create ? "create" : "drop") + " Lance tag" +
+                        LanceFormatErrorSuffix());
     }
   }
 
@@ -1279,7 +1349,7 @@ public:
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
     string dataset_path;
     string bearer_token, api_key, table_id_for_ops;
-    LanceNamespaceCreateTarget create_target{};
+    LanceNamespaceTableTarget create_target{};
     vector<string> option_keys;
     vector<string> option_values;
     // For REST namespaces the ticket is taken before any DROP/declaration and
@@ -1564,10 +1634,15 @@ private:
       } else if (known != historical_names.end()) {
         backend_name = known->second;
       }
-      if (metadata_lookup_context == transaction.context.get() && !at_clause) {
-        auto entry = table_default_generator->CreateDefaultEntry(
-            *transaction.context, backend_name, nullptr);
-        if (!entry &&
+      if (ref_lookup.context == transaction.context.get() && !at_clause) {
+        auto &generator = static_cast<LanceRestNamespaceDefaultGenerator &>(
+            *table_default_generator);
+        auto entry =
+            ref_lookup.for_mutation
+                ? generator.RefMutationEntry(*transaction.context, name)
+                : generator.CreateDefaultEntry(*transaction.context,
+                                               backend_name, nullptr);
+        if (!ref_lookup.for_mutation && !entry &&
             backend_name.GetIdentifierName() != name.GetIdentifierName()) {
           entry = table_default_generator->CreateDefaultEntry(
               *transaction.context, name, nullptr);
@@ -1847,10 +1922,10 @@ private:
   identifier_map_t<string> names;
 };
 
-void LanceTableEntry::MutateTag(ClientContext &context, const string &tag,
-                                const int64_t *version) const {
+void LanceTableEntry::MutateRef(ClientContext &context,
+                                const LanceRefChange &change) const {
   auto &owner = dynamic_cast<LanceSchemaEntry &>(schema);
-  owner.MutateTag(context, *this, tag, version);
+  owner.MutateRef(context, *this, change);
 }
 
 bool LanceTryReplaceStaleTableEntry(ClientContext &context,
@@ -2286,7 +2361,7 @@ public:
             }
           }
 
-          LanceNamespaceCreateTarget create_target{
+          LanceNamespaceTableTarget create_target{
               state->endpoint.c_str(),  state->table_id.c_str(),
               bearer_token.c_str(),     api_key.c_str(),
               state->delimiter.c_str(), state->headers_tsv.c_str()};

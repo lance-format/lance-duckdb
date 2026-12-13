@@ -33,7 +33,7 @@ use super::blob::{
     plan_blob_conversions, BlobColumnConversion, BlobColumnTarget, BlobWriteContext, IngestWindow,
     SourceOptionsMap,
 };
-use super::namespace::{InitialPublication, LanceNamespaceCreateTarget};
+use super::namespace::{InitialPublication, LanceNamespaceTableTarget};
 use super::session::record_commit;
 use super::stored_type::{cast_to_stored, needs_stored_cast, stored_field};
 use super::util::{
@@ -1206,7 +1206,7 @@ fn spawn_writer_thread(
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_open_writer_with_storage_options(
-    namespace_target: *const LanceNamespaceCreateTarget,
+    namespace_target: *const LanceNamespaceTableTarget,
     path: *const c_char,
     mode: *const c_char,
     option_keys: *const *const c_char,
@@ -1333,7 +1333,7 @@ fn parse_data_storage_version_arg(
 #[allow(clippy::too_many_arguments)]
 fn open_writer_inner(
     kind: WriterKind,
-    namespace_target: Option<&LanceNamespaceCreateTarget>,
+    namespace_target: Option<&LanceNamespaceTableTarget>,
     dataset: *mut c_void,
     path: *const c_char,
     mode: *const c_char,

@@ -160,7 +160,7 @@ LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
                   LanceVersionListKind kind, const char *fn_name) {
   auto target =
       kind == LanceVersionListKind::TAGS
-          ? ResolveLanceTagTarget(context, input.inputs[0],
+          ? ResolveLanceRefTarget(context, input.inputs[0],
                                   LanceResolvePolicy::FALLBACK_TO_PATH)
           : ResolveLanceDataset(context, input.inputs[0],
                                 LanceResolvePolicy::FALLBACK_TO_PATH, fn_name);
@@ -222,7 +222,7 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   LanceInterruptScope interrupt_scope(context);
   auto &ref = bind_data.dataset_ref;
   auto target = bind_data.kind == LanceVersionListKind::TAGS && ref.is_table
-                    ? ResolveLanceTagTarget(context, Value(ref.identifier),
+                    ? ResolveLanceRefTarget(context, Value(ref.identifier),
                                             LanceResolvePolicy::STRICT)
                     : ref.Resolve(context);
   auto state = make_uniq<LanceVersionsGlobalState>();
