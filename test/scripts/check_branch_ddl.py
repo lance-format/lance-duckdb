@@ -1,4 +1,4 @@
-"""A relative directory attachment must not redirect branch DDL after chdir."""
+"""Branch DDL must not move to another table on the search path."""
 
 import argparse
 import os
@@ -14,6 +14,16 @@ def main():
     with binding_connections(parser.parse_args().library) as (sql, _, _), tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         original = Path.cwd()
+
+        def reject_changes(message):
+            for action in ("DROP BRANCH 'victim'", "CREATE BRANCH 'mine'"):
+                try:
+                    sql(f"ALTER TABLE t {action}")
+                except RuntimeError as err:
+                    assert message in str(err), err
+                else:
+                    raise AssertionError(action)
+
         try:
             for name, marker in (("first", 11), ("second", 91)):
                 directory = root / name / "data"
@@ -29,13 +39,27 @@ def main():
             (root / "empty" / "data").mkdir(parents=True)
             for cwd in ("second", "empty"):
                 os.chdir(root / cwd)
-                for action in ("DROP BRANCH 'victim'", "CREATE BRANCH 'mine'"):
-                    try:
-                        sql(f"ALTER TABLE t {action}")
-                    except RuntimeError as err:
-                        assert "attachment changed location" in str(err), err
-                    else:
-                        raise AssertionError(action)
+                reject_changes("attachment changed location")
+
+            # The first attachment lists t but cannot open it on a cold lookup.
+            os.chdir(root / "first")
+            sql("ATTACH './data' AS cold (TYPE lance)")
+            sql("SET search_path = 'cold.main,second_ns.main'")
+            manifest = next(Path("data/t.lance/_versions").glob("*.manifest"))
+            original_manifest = manifest.read_bytes()
+            try:
+                manifest.write_bytes(b"unreadable")
+                reject_changes("Failed to open Lance directory table")
+            finally:
+                manifest.write_bytes(original_manifest)
+
+            # A genuine miss still allows DuckDB to resolve the next table.
+            sql(f"ATTACH '{root / 'empty' / 'data'}' AS missing (TYPE lance)")
+            sql("SET search_path = 'missing.main,second_ns.main'")
+            sql("ALTER TABLE t CREATE BRANCH 'fallback'")
+            assert sql("SELECT id FROM second_ns.t AT (VERSION => 'branch:fallback')", 1) == [91]
+            sql("ALTER TABLE t DROP BRANCH 'fallback'")
+
             for name, marker in (("first", 11), ("second", 91)):
                 assert sql(f"SELECT id FROM {name}_ns.main.t AT (VERSION => 'branch:victim')", 1) == [marker]
                 assert sql(f"SELECT count(*) FROM lance_branches('{name}_ns.main.t')", 1) == [1]

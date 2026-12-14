@@ -1598,7 +1598,9 @@ private:
     // Relative directory attachments keep their spelling for catalog output.
     // Never let a change of working directory redirect a reference lookup or
     // silently select a different table later in the search path.
-    if (directory_ns && branch_lookup_context == transaction.context.get()) {
+    const bool branch_lookup =
+        directory_ns && branch_lookup_context == transaction.context.get();
+    if (branch_lookup) {
       CheckBranchRoot();
     }
     auto at_clause = lookup_info.GetAtClause();
@@ -1714,6 +1716,13 @@ private:
             *transaction.context, name);
       }
       if (!entry) {
+        // A directory match already won the search path. Treating an open
+        // failure as a miss could alter a different table with the same name.
+        if (branch_lookup) {
+          throw IOException("Failed to open Lance directory table '%s'%s",
+                            backend_name.GetIdentifierName(),
+                            LanceFormatErrorSuffix());
+        }
         return nullptr;
       }
       found = tables.emplace(name, shared_ptr<CatalogEntry>(std::move(entry)))
