@@ -919,16 +919,30 @@ private:
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
 static thread_local const ClientContext *metadata_lookup_context = nullptr;
+static thread_local const ClientContext *branch_lookup_context = nullptr;
+
+struct ScopedLanceLookup {
+  ScopedLanceLookup(const ClientContext *&slot, ClientContext &context)
+      : slot(slot), previous(slot) {
+    slot = &context;
+  }
+  ~ScopedLanceLookup() { slot = previous; }
+  const ClientContext *&slot;
+  const ClientContext *previous;
+};
 
 LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
                                            const Value &input,
                                            LanceResolvePolicy policy) {
-  struct Restore {
-    const ClientContext *previous;
-    ~Restore() { metadata_lookup_context = previous; }
-  } restore{metadata_lookup_context};
-  metadata_lookup_context = &context;
+  ScopedLanceLookup lookup(metadata_lookup_context, context);
   return ResolveLanceDataset(context, input, policy, "lance_tags");
+}
+
+CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
+                                      const QualifiedName &name) {
+  ScopedLanceLookup lookup(branch_lookup_context, context);
+  ScopedLanceLookup metadata(metadata_lookup_context, context);
+  return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -981,22 +995,46 @@ public:
     return rest_ns.get();
   }
 
-  void MutateTag(ClientContext &context, const LanceTableEntry &table,
-                 const string &tag, const int64_t *version) {
+  void MutateRef(ClientContext &context, const LanceTableEntry &table,
+                 const LanceRefChange &change) {
     lock_guard<mutex> guard(table_lock);
     LanceInterruptScope interrupt_scope(context);
     auto current = tables.find(table.name);
     if (current == tables.end() || current->second.get() != &table) {
       throw TransactionException(
-          "Lance table changed concurrently; retry tag operation");
+          "Lance table changed concurrently; retry %s operation",
+          change.Kind());
     }
     // A second physical table differing only in case can appear after binding.
-    auto physical = FindDirectoryNamespaceTable(*directory_ns,
-                                                table.name.GetIdentifierName());
-    if (physical != table.NamespaceConfig().table_id) {
+    const auto &id = table.NamespaceConfig().table_id;
+    auto ns = *directory_ns;
+    if (change.branch) {
+      CheckBranchRoot();
+      ns.root = ns.snapshot_root;
+    }
+    auto physical =
+        FindDirectoryNamespaceTable(ns, table.name.GetIdentifierName());
+    if (physical != id) {
       throw CatalogException("Lance directory listing does not match the "
                              "bound table '%s'",
-                             table.NamespaceConfig().table_id);
+                             id);
+    }
+    if (change.branch) {
+      LanceBranchChange branch{change.name.c_str(), change.create,
+                               change.from_branch.c_str(), change.version};
+      vector<const char *> keys, values;
+      BuildStorageOptionPointerArrays(
+          directory_ns->option_keys, directory_ns->option_values, keys, values);
+      context.BlockingInterruptCheck();
+      if (lance_dir_namespace_mutate_branch(ns.root.c_str(), id.c_str(),
+                                            keys.data(), values.data(),
+                                            keys.size(), &branch) != 0) {
+        context.BlockingInterruptCheck();
+        throw IOException("Failed to %s Lance branch '%s'%s",
+                          change.create ? "create" : "drop", change.name,
+                          LanceFormatErrorSuffix());
+      }
+      return;
     }
     string uri;
     std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
@@ -1007,10 +1045,13 @@ public:
                         LanceFormatErrorSuffix());
     }
     context.BlockingInterruptCheck();
-    if (lance_dataset_mutate_tag(dataset.get(), tag.c_str(), version) != 0) {
+    if (lance_dataset_mutate_tag(dataset.get(), change.name.c_str(),
+                                 change.create ? &change.version : nullptr) !=
+        0) {
       context.BlockingInterruptCheck();
-      throw IOException(string("Failed to ") + (version ? "create" : "drop") +
-                        " Lance tag" + LanceFormatErrorSuffix());
+      throw IOException(string("Failed to ") +
+                        (change.create ? "create" : "drop") + " Lance tag" +
+                        LanceFormatErrorSuffix());
     }
   }
 
@@ -1472,6 +1513,13 @@ public:
   }
 
 private:
+  void CheckBranchRoot() const {
+    if (ResolveSnapshotPath(directory_ns->root, false) !=
+        directory_ns->snapshot_root) {
+      throw CatalogException("Lance directory attachment changed location");
+    }
+  }
+
   optional_ptr<CatalogEntry>
   LookupDirectoryVersion(ClientContext &context, const Identifier &name,
                          const BoundAtClause &at,
@@ -1546,6 +1594,14 @@ private:
       // Native dependency commit checks have no query context. Keep cached
       // tables visible without opening datasets or resolving credentials.
       return found == tables.end() ? nullptr : found->second.get();
+    }
+    // Relative directory attachments keep their spelling for catalog output.
+    // Never let a change of working directory redirect a reference lookup or
+    // silently select a different table later in the search path.
+    const bool branch_lookup =
+        directory_ns && branch_lookup_context == transaction.context.get();
+    if (branch_lookup) {
+      CheckBranchRoot();
     }
     auto at_clause = lookup_info.GetAtClause();
     if (directory_ns && at_clause &&
@@ -1660,6 +1716,13 @@ private:
             *transaction.context, name);
       }
       if (!entry) {
+        // A directory match already won the search path. Treating an open
+        // failure as a miss could alter a different table with the same name.
+        if (branch_lookup) {
+          throw IOException("Failed to open Lance directory table '%s'%s",
+                            backend_name.GetIdentifierName(),
+                            LanceFormatErrorSuffix());
+        }
         return nullptr;
       }
       found = tables.emplace(name, shared_ptr<CatalogEntry>(std::move(entry)))
@@ -1847,10 +1910,10 @@ private:
   identifier_map_t<string> names;
 };
 
-void LanceTableEntry::MutateTag(ClientContext &context, const string &tag,
-                                const int64_t *version) const {
+void LanceTableEntry::MutateRef(ClientContext &context,
+                                const LanceRefChange &change) const {
   auto &owner = dynamic_cast<LanceSchemaEntry &>(schema);
-  owner.MutateTag(context, *this, tag, version);
+  owner.MutateRef(context, *this, change);
 }
 
 bool LanceTryReplaceStaleTableEntry(ClientContext &context,

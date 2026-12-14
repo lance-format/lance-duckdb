@@ -88,6 +88,7 @@ def main() -> None:
         move_on_marker = False
         moves: list[str] = []
         tag_requests: list[str] = []
+        branch_requests: list[str] = []
         historical = Path(tmp) / "historical.lance"
         shutil.copytree(REPO_ROOT / "test/data/branch_tag_fixture.lance", historical)
         min((historical / "_versions").glob("*.manifest")).write_bytes(b"bad\n")
@@ -282,6 +283,9 @@ def main() -> None:
                 elif "/tags/" in path:
                     tag_requests.append(path)
                     response = {}
+                elif "/branches/" in path:
+                    branch_requests.append(path)
+                    response = {"branches": {}}
                 else:
                     status = 404
                     response = {"message": "Unhandled fixture route", "path": path}
@@ -582,6 +586,15 @@ def main() -> None:
 
             # The registry's v3 is outside the directory, whose latest version is v2.
             registry_off.unlink()
+            # REST attachments still list storage refs. Branch DDL must never
+            # reach the service or mutate the backing dataset directly.
+            for table in ("t", "authority"):
+                for operation in ("CREATE BRANCH 'new'", "DROP BRANCH 'dev'"):
+                    describes.clear()
+                    duckdb(attach + f"ALTER TABLE ns.main.{table} {operation};", expected_error="directory-attached")
+            duckdb(attach + "SELECT branch FROM lance_branches('ns.main.authority');", "dev")
+            if branch_requests:
+                raise RuntimeError(f"Unexpected REST branch calls: {branch_requests}")
             version_lookups.clear()
             duckdb(attach + "SELECT id FROM ns.main.authority AT (VERSION => 2);", "2")
             managed_flip = True

@@ -1335,6 +1335,35 @@ version are registered. Namespace permission errors propagate to the query.
 Dataset paths, directory attachments and unmanaged REST tables read physical
 tags directly.
 
+### Create and drop branches
+
+Use a writable directory attachment in autocommit mode. REST attachments
+do not support branch DDL. For a relative directory, keep the working
+directory fixed so the attachment still resolves to the same location.
+
+```sql
+ALTER TABLE ns.main.my_table CREATE BRANCH 'dev' AT VERSION 7;
+ALTER TABLE ns.main.my_table CREATE BRANCH 'experiment' FROM BRANCH 'dev';
+SELECT * FROM ns.main.my_table AT (VERSION => 'branch:experiment');
+SELECT * FROM lance_branches('ns.main.my_table');
+ALTER TABLE ns.main.my_table DROP BRANCH 'experiment';
+ALTER TABLE ns.main.my_table DROP BRANCH 'dev';
+```
+
+Omit `FROM BRANCH` to fork from main. Omit `AT VERSION` to fork from the
+source head at execution. Use exact branch names and positive versions.
+Creating a branch requires a new name. Neither operation changes the main
+version or selects a branch for later statements.
+
+Dropping a branch can remove its entire history. Lance rejects deletion of
+a branch with dependent branches or tags. Coordinate changes with cleanup,
+table replacement and other clients. Finish reads and writes before dropping
+or reusing a name, including case variants on case-insensitive filesystems.
+If creation fails, a reservation can remain. If cleanup fails during deletion,
+the ref may already be gone. Inspect the namespace before retrying.
+
+### Create and drop tags
+
 On a writable directory attachment, use `ALTER TABLE` to tag a committed
 version or drop a tag. Both statements require autocommit.
 

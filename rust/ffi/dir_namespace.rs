@@ -4,9 +4,12 @@ use std::ptr;
 use std::sync::{Arc, LazyLock};
 
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::refs::check_valid_branch;
 use lance_core::Error as LanceError;
 use lance_io::object_store::{uri_to_url, ObjectStoreRegistry};
-use lance_namespace::models::{DropTableRequest, ListTablesRequest};
+use lance_namespace::models::{
+    CreateTableBranchRequest, DeleteTableBranchRequest, DropTableRequest, ListTablesRequest,
+};
 use lance_namespace::LanceNamespace;
 use lance_namespace_impls::DirectoryNamespaceBuilder;
 
@@ -372,6 +375,96 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace_with_session(
         Err(err) => {
             set_last_error(err.code, err.message);
             ptr::null_mut()
+        }
+    }
+}
+
+#[repr(C)]
+pub struct LanceBranchChange {
+    name: *const c_char,
+    create: bool,
+    from_branch: *const c_char,
+    from_version: i64,
+}
+
+/// # Safety
+/// The caller keeps the change and all NUL-terminated strings live for the
+/// call. Both option arrays must contain `options_len` elements.
+#[no_mangle]
+pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
+    root: *const c_char,
+    table_name: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    change: *const LanceBranchChange,
+) -> i32 {
+    let result = (|| {
+        let branch_error =
+            |err: LanceError| FfiError::new(ErrorCode::DatasetVersions, err.to_string());
+        let runtime_error =
+            |err: std::io::Error| FfiError::new(ErrorCode::Runtime, err.to_string());
+        // SAFETY: the caller owns the request and its strings until we return.
+        let (root, table, change, name, parent) = unsafe {
+            let change = change.as_ref().ok_or_else(|| {
+                FfiError::new(ErrorCode::InvalidArgument, "missing branch change")
+            })?;
+            (
+                cstr_to_str(root, "root")?,
+                cstr_to_str(table_name, "table_name")?,
+                change,
+                cstr_to_str(change.name, "branch")?,
+                cstr_to_str(change.from_branch, "source branch")?,
+            )
+        };
+        let parent = super::versions::branch_of(Some(parent));
+        check_valid_branch(name).map_err(branch_error)?;
+        if let Some(source) = parent {
+            check_valid_branch(source).map_err(branch_error)?;
+        }
+        let options = parse_storage_options(option_keys, option_values, options_len)?;
+        let namespace = runtime::block_on(
+            DirectoryNamespaceBuilder::new(root)
+                .manifest_enabled(false)
+                .storage_options(options)
+                .build(),
+        )
+        .map_err(runtime_error)?
+        .map_err(branch_error)?;
+        let id = Some(vec![table.to_owned()]);
+        // Cancelling a future cannot undo a dispatched write. Keep the schema
+        // lock and write ticket until Lance returns.
+        let rt = runtime::runtime().map_err(runtime_error)?;
+        if runtime::interrupt_hook().is_some_and(|hook| hook.interrupted()) {
+            return Err(FfiError::new(ErrorCode::Runtime, "interrupted"));
+        }
+        if change.create {
+            rt.block_on(namespace.create_table_branch(CreateTableBranchRequest {
+                id,
+                name: name.to_owned(),
+                from_branch: parent.map(str::to_owned),
+                from_version: (change.from_version != 0).then_some(change.from_version),
+                ..Default::default()
+            }))
+            .map_err(branch_error)?;
+        } else {
+            rt.block_on(namespace.delete_table_branch(DeleteTableBranchRequest {
+                id,
+                name: name.to_owned(),
+                ..Default::default()
+            }))
+            .map_err(branch_error)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
         }
     }
 }

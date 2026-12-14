@@ -81,6 +81,9 @@ jobs:
       - name: Check managed REST tag reads
         run: python3 test/scripts/check_managed_tags.py --library build/release/src/libduckdb.so
 
+      - name: Check directory branch DDL
+        run: python3 test/scripts/check_branch_ddl.py --library build/release/src/libduckdb.so
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:

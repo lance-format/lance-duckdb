@@ -105,6 +105,18 @@ int32_t lance_dir_namespace_drop_table(const char *root, const char *table_name,
                                        const char **option_keys,
                                        const char **option_values,
                                        size_t options_len);
+struct LanceBranchChange {
+  const char *name;
+  bool create;
+  const char *from_branch;
+  int64_t from_version;
+};
+int32_t lance_dir_namespace_mutate_branch(const char *root,
+                                          const char *table_name,
+                                          const char **option_keys,
+                                          const char **option_values,
+                                          size_t options_len,
+                                          const LanceBranchChange *change);
 void *lance_open_dataset_in_dir_namespace(
     const char *root, const char *table_name, const char **option_keys,
     const char **option_values, size_t options_len, const char **out_table_uri);

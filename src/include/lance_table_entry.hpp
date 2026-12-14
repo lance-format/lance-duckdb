@@ -74,6 +74,21 @@ struct LanceNamespaceTableConfig {
   bool IsRest() const { return kind == LanceNamespaceKind::Rest; }
 };
 
+struct LanceRefChange {
+  bool branch = false;
+  bool create = false;
+  string name;
+  string from_branch;
+  int64_t version = 0;
+
+  const char *Kind() const { return branch ? "branch" : "tag"; }
+  bool operator==(const LanceRefChange &other) const {
+    return branch == other.branch && create == other.create &&
+           name == other.name && from_branch == other.from_branch &&
+           version == other.version;
+  }
+};
+
 // LanceTableEntry represents a Lance dataset as a DuckDB base table entry.
 // It supports scanning via a Lance-backed table scan function and appending via
 // DuckDB's INSERT planning path (implemented at the catalog level).
@@ -87,8 +102,7 @@ public:
 
   unique_ptr<CatalogEntry> AlterEntry(ClientContext &context,
                                       AlterInfo &info) override;
-  void MutateTag(ClientContext &context, const string &tag,
-                 const int64_t *version) const;
+  void MutateRef(ClientContext &context, const LanceRefChange &change) const;
   // Rebuild metadata without changing storage. Executing queries retain their
   // previous generation until QueryEnd; prepared statements rebind on EXECUTE.
   unique_ptr<CatalogEntry> Rebuild(ClientContext &context,

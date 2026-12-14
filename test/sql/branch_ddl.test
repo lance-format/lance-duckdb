@@ -1,0 +1,125 @@
+# name: test/sql/branch_ddl.test
+# description: Fork and retire branches on a directory attachment
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main."sales.q1" AS SELECT 11 AS id;
+
+statement ok
+INSERT INTO ns.main."sales.q1" VALUES (22);
+
+statement ok
+ALTER TABLE ns."sales.q1" CREATE BRANCH 'old' AT VERSION 1;
+
+statement ok
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'latest';
+
+statement ok
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'exp/test' FROM BRANCH 'old' AT VERSION 1;
+
+query III reader
+SELECT (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:old')),
+       (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:latest')),
+       (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:exp/test'));
+----
+11	33	11
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'old';
+----
+already exists
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'old';
+----
+referenced
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'OLD';
+----
+Table branch not found
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'invalid' AT VERSION 0;
+----
+positive integer
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'main';
+----
+reserved
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'latest';
+----
+autocommit
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'blocked';
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+query TT
+SELECT branch, parent_branch FROM lance_branches('ns.main."sales.q1"') ORDER BY branch;
+----
+exp/test	old
+latest	NULL
+old	NULL
+
+statement ok
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'exp/test';
+
+statement ok
+ALTER TABLE ns.main."sales.q1" DROP BRANCH 'old';
+
+statement error reader
+SELECT * FROM ns.main."sales.q1" AT (VERSION => 'branch:old');
+----
+does not exist
+
+query III
+SELECT (SELECT sum(id) FROM ns.main."sales.q1"),
+       (SELECT max(version) FROM lance_versions('ns.main."sales.q1"')),
+       (SELECT count(*) FROM lance_branches('ns.main."sales.q1"'));
+----
+33	2	1
+
+# A cached entry must not hide a second physical table differing only in case.
+statement ok
+ATTACH 'shared-memory://branch-ddl/root' AS case_ns (TYPE LANCE);
+
+statement ok
+COPY (SELECT 1 AS id) TO 'shared-memory://branch-ddl/root/Sales.lance' (FORMAT lance);
+
+statement ok
+ALTER TABLE case_ns.main.Sales CREATE BRANCH 'original';
+
+statement ok
+COPY (SELECT 2 AS id) TO 'shared-memory://branch-ddl/root/sales.lance' (FORMAT lance);
+
+statement error
+ALTER TABLE case_ns.main.sales DROP BRANCH 'original';
+----
+Ambiguous Lance directory table names
+
+query T
+SELECT branch FROM lance_branches('shared-memory://branch-ddl/root/Sales.lance');
+----
+original
