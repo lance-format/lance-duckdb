@@ -1,4 +1,4 @@
-"""Branch DDL must not move to another table on the search path."""
+"""Branch DDL must use the selected table and parent branch."""
 
 import argparse
 import os
@@ -63,6 +63,16 @@ def main():
             for name, marker in (("first", 11), ("second", 91)):
                 assert sql(f"SELECT id FROM {name}_ns.main.t AT (VERSION => 'branch:victim')", 1) == [marker]
                 assert sql(f"SELECT count(*) FROM lance_branches('{name}_ns.main.t')", 1) == [1]
+
+            # Creating from a known parent must not read an unrelated branch.
+            broken = root / "first/data/t.lance/_refs/branches/unrelated.json"
+            broken.write_bytes(b"unreadable")
+            sql("ALTER TABLE first_ns.t CREATE BRANCH 'child' FROM BRANCH 'victim'")
+            broken.unlink()
+            assert sql(
+                "SELECT count(*) FROM lance_branches('first_ns.t') WHERE branch = 'child' AND parent_branch = 'victim'",
+                1,
+            ) == [1]
         finally:
             os.chdir(original)
 

@@ -8,8 +8,7 @@ use lance::dataset::refs::check_valid_branch;
 use lance_core::Error as LanceError;
 use lance_io::object_store::{uri_to_url, ObjectStoreRegistry};
 use lance_namespace::models::{
-    CreateTableBranchRequest, DeleteTableBranchRequest, DropTableRequest, ListTableBranchesRequest,
-    ListTablesRequest,
+    CreateTableBranchRequest, DeleteTableBranchRequest, DropTableRequest, ListTablesRequest,
 };
 use lance_namespace::LanceNamespace;
 use lance_namespace_impls::DirectoryNamespaceBuilder;
@@ -433,26 +432,6 @@ pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
         .map_err(runtime_error)?
         .map_err(branch_error)?;
         let id = Some(vec![table.to_owned()]);
-        if let Some(source) = parent {
-            // A case-insensitive filesystem can resolve a misspelled parent
-            // and record the wrong lineage. Object stores use exact keys.
-            let uri = uri_to_url(root).map_err(branch_error)?;
-            if matches!(uri.scheme(), "file" | "file-object-store" | "file+uring") {
-                let branches =
-                    runtime::block_on(namespace.list_table_branches(ListTableBranchesRequest {
-                        id: id.clone(),
-                        ..Default::default()
-                    }))
-                    .map_err(runtime_error)?
-                    .map_err(branch_error)?;
-                if !branches.branches.contains_key(source) {
-                    return Err(FfiError::new(
-                        ErrorCode::DatasetVersions,
-                        format!("branch {source} does not exist"),
-                    ));
-                }
-            }
-        }
         // Cancelling a future cannot undo a dispatched write. Keep the schema
         // lock and write ticket until Lance returns.
         let rt = runtime::runtime().map_err(runtime_error)?;

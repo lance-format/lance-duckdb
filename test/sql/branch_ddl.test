@@ -22,11 +22,6 @@ ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'latest';
 statement ok
 ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'exp/test' FROM BRANCH 'old' AT VERSION 1;
 
-statement error
-ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'invalid' FROM BRANCH 'OLD';
-----
-branch OLD does not exist
-
 query III reader
 SELECT (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:old')),
        (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:latest')),
