@@ -642,29 +642,6 @@ public:
                               std::move(pin));
   }
 
-  int32_t MutateBranch(ClientContext &context, const LanceTableEntry &table,
-                       const LanceBranchChange &change) {
-    string token, key;
-    ResolveAuth(context, token, key);
-    // Listing verifies the selected table. Using it for discovery would
-    // change which catalog wins a case-sensitive search-path lookup.
-    auto listed = ListRestNamespaceTables(endpoint, namespace_id, token, key,
-                                          delimiter, headers_tsv);
-    string table_id;
-    if (!FindRestNamespaceTableId(namespace_id, table.name.GetIdentifierName(),
-                                  delimiter, listed, table_id) ||
-        table_id != table.NamespaceConfig().table_id) {
-      throw CatalogException(
-          "Lance REST listing does not match the bound table '%s'",
-          table.NamespaceConfig().table_id);
-    }
-    LanceNamespaceTableTarget target{endpoint.c_str(),  table_id.c_str(),
-                                     token.c_str(),     key.c_str(),
-                                     delimiter.c_str(), headers_tsv.c_str()};
-    context.BlockingInterruptCheck();
-    return lance_namespace_mutate_branch(&target, &change);
-  }
-
   vector<Identifier> GetDefaultEntries(ClientContext &context) override {
     string bearer_token;
     string api_key;
@@ -942,20 +919,30 @@ private:
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
 static thread_local const ClientContext *metadata_lookup_context = nullptr;
+static thread_local const ClientContext *branch_lookup_context = nullptr;
 
-LanceResolvedDataset ResolveLanceRefTarget(ClientContext &context,
+struct ScopedLanceLookup {
+  ScopedLanceLookup(const ClientContext *&slot, ClientContext &context)
+      : slot(slot), previous(slot) {
+    slot = &context;
+  }
+  ~ScopedLanceLookup() { slot = previous; }
+  const ClientContext *&slot;
+  const ClientContext *previous;
+};
+
+LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
                                            const Value &input,
-                                           LanceResolvePolicy policy,
-                                           bool for_mutation) {
-  struct Restore {
-    const ClientContext *previous;
-    ~Restore() { metadata_lookup_context = previous; }
-  } restore{metadata_lookup_context};
-  metadata_lookup_context = &context;
-  return ResolveLanceDataset(
-      context, input, policy,
-      for_mutation ? "Reference changes require an attached Lance table"
-                   : "lance_tags");
+                                           LanceResolvePolicy policy) {
+  ScopedLanceLookup lookup(metadata_lookup_context, context);
+  return ResolveLanceDataset(context, input, policy, "lance_tags");
+}
+
+CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
+                                      const QualifiedName &name) {
+  ScopedLanceLookup lookup(branch_lookup_context, context);
+  ScopedLanceLookup metadata(metadata_lookup_context, context);
+  return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -1012,20 +999,6 @@ public:
                  const LanceRefChange &change) {
     lock_guard<mutex> guard(table_lock);
     LanceInterruptScope interrupt_scope(context);
-    const auto &id = table.NamespaceConfig().table_id;
-    LanceBranchChange branch{change.name.c_str(), change.create,
-                             change.from_branch.c_str(), change.version};
-    if (rest_ns) {
-      auto &generator = static_cast<LanceRestNamespaceDefaultGenerator &>(
-          *table_default_generator);
-      if (generator.MutateBranch(context, table, branch) != 0) {
-        context.BlockingInterruptCheck();
-        throw IOException("Failed to %s Lance branch '%s'%s",
-                          change.create ? "create" : "drop", change.name,
-                          LanceFormatErrorSuffix());
-      }
-      return;
-    }
     auto current = tables.find(table.name);
     if (current == tables.end() || current->second.get() != &table) {
       throw TransactionException(
@@ -1033,8 +1006,12 @@ public:
           change.Kind());
     }
     // A second physical table differing only in case can appear after binding.
+    const auto &id = table.NamespaceConfig().table_id;
     auto ns = *directory_ns;
-    ns.root = ns.snapshot_root;
+    if (change.branch) {
+      CheckBranchRoot();
+      ns.root = ns.snapshot_root;
+    }
     auto physical =
         FindDirectoryNamespaceTable(ns, table.name.GetIdentifierName());
     if (physical != id) {
@@ -1043,6 +1020,8 @@ public:
                              id);
     }
     if (change.branch) {
+      LanceBranchChange branch{change.name.c_str(), change.create,
+                               change.from_branch.c_str(), change.version};
       vector<const char *> keys, values;
       BuildStorageOptionPointerArrays(
           directory_ns->option_keys, directory_ns->option_values, keys, values);
@@ -1341,7 +1320,7 @@ public:
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
     string dataset_path;
     string bearer_token, api_key, table_id_for_ops;
-    LanceNamespaceTableTarget create_target{};
+    LanceNamespaceCreateTarget create_target{};
     vector<string> option_keys;
     vector<string> option_values;
     // For REST namespaces the ticket is taken before any DROP/declaration and
@@ -1534,6 +1513,13 @@ public:
   }
 
 private:
+  void CheckBranchRoot() const {
+    if (ResolveSnapshotPath(directory_ns->root, false) !=
+        directory_ns->snapshot_root) {
+      throw CatalogException("Lance directory attachment changed location");
+    }
+  }
+
   optional_ptr<CatalogEntry>
   LookupDirectoryVersion(ClientContext &context, const Identifier &name,
                          const BoundAtClause &at,
@@ -1612,10 +1598,8 @@ private:
     // Relative directory attachments keep their spelling for catalog output.
     // Never let a change of working directory redirect a reference lookup or
     // silently select a different table later in the search path.
-    if (directory_ns && metadata_lookup_context == transaction.context.get() &&
-        ResolveSnapshotPath(directory_ns->root, false) !=
-            directory_ns->snapshot_root) {
-      throw CatalogException("Lance directory attachment changed location");
+    if (directory_ns && branch_lookup_context == transaction.context.get()) {
+      CheckBranchRoot();
     }
     auto at_clause = lookup_info.GetAtClause();
     if (directory_ns && at_clause &&
@@ -2356,7 +2340,7 @@ public:
             }
           }
 
-          LanceNamespaceTableTarget create_target{
+          LanceNamespaceCreateTarget create_target{
               state->endpoint.c_str(),  state->table_id.c_str(),
               bearer_token.c_str(),     api_key.c_str(),
               state->delimiter.c_str(), state->headers_tsv.c_str()};

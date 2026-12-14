@@ -90,7 +90,12 @@ vector<vector<Value>> LanceTagRows(LanceStringList &tags) {
 // fields separate avoids escaping metadata values and nested branch names.
 constexpr idx_t BRANCH_FIELDS_PER_ROW = 6;
 
-vector<vector<Value>> LanceBranchRows(LanceStringList &branches) {
+vector<vector<Value>> LanceBranchRows(void *dataset) {
+  LanceStringList branches = {};
+  if (lance_dataset_list_branches(dataset, &branches) != 0) {
+    throw IOException(string("Failed to read Lance branches") +
+                      LanceFormatErrorSuffix());
+  }
   auto fields = LanceConsumeStringList(branches);
   vector<vector<Value>> rows;
   idx_t pos = 0;
@@ -154,8 +159,8 @@ LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
                   vector<LogicalType> &return_types, vector<Identifier> &names,
                   LanceVersionListKind kind, const char *fn_name) {
   auto target =
-      kind != LanceVersionListKind::VERSIONS
-          ? ResolveLanceRefTarget(context, input.inputs[0],
+      kind == LanceVersionListKind::TAGS
+          ? ResolveLanceTagTarget(context, input.inputs[0],
                                   LanceResolvePolicy::FALLBACK_TO_PATH)
           : ResolveLanceDataset(context, input.inputs[0],
                                 LanceResolvePolicy::FALLBACK_TO_PATH, fn_name);
@@ -216,19 +221,18 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceVersionsBindData>();
   LanceInterruptScope interrupt_scope(context);
   auto &ref = bind_data.dataset_ref;
-  const bool is_ref = bind_data.kind != LanceVersionListKind::VERSIONS;
-  const bool branches = bind_data.kind == LanceVersionListKind::BRANCHES;
-  auto target = is_ref && ref.is_table
-                    ? ResolveLanceRefTarget(context, Value(ref.identifier),
+  auto target = bind_data.kind == LanceVersionListKind::TAGS && ref.is_table
+                    ? ResolveLanceTagTarget(context, Value(ref.identifier),
                                             LanceResolvePolicy::STRICT)
                     : ref.Resolve(context);
   auto state = make_uniq<LanceVersionsGlobalState>();
-  LanceStringList refs = {};
-  if (is_ref && target.table && target.table->IsNamespaceBacked() &&
+  LanceStringList tags = {};
+  if (bind_data.kind == LanceVersionListKind::TAGS && target.table &&
+      target.table->IsNamespaceBacked() &&
       target.table->NamespaceConfig().IsRest() &&
-      TryLanceListManagedTableRefs(context, target.table->NamespaceConfig(),
-                                   branches, refs)) {
-    state->rows = branches ? LanceBranchRows(refs) : LanceTagRows(refs);
+      TryLanceListManagedTableTags(context, target.table->NamespaceConfig(),
+                                   tags)) {
+    state->rows = LanceTagRows(tags);
     return std::move(state);
   }
   string display_uri;
@@ -238,17 +242,13 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
   }
-  if (branches) {
-    if (lance_dataset_list_branches(dataset.get(), &refs) != 0) {
-      throw IOException("Failed to read Lance branches" +
-                        LanceFormatErrorSuffix());
-    }
-    state->rows = LanceBranchRows(refs);
+  if (bind_data.kind == LanceVersionListKind::BRANCHES) {
+    state->rows = LanceBranchRows(dataset.get());
   } else if (bind_data.kind == LanceVersionListKind::TAGS) {
-    if (lance_dataset_list_tags(dataset.get(), &refs) != 0) {
+    if (lance_dataset_list_tags(dataset.get(), &tags) != 0) {
       throw IOException("Failed to read Lance tags" + LanceFormatErrorSuffix());
     }
-    state->rows = LanceTagRows(refs);
+    state->rows = LanceTagRows(tags);
   } else {
     const auto &columns = input.column_ids;
     auto requested = [&](VersionColumn column) {

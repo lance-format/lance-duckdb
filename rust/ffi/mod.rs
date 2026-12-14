@@ -1,7 +1,6 @@
 mod arrow_export;
 mod blob;
 mod blob_range;
-mod branches;
 mod dataset;
 mod delete;
 mod dir_namespace;

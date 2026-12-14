@@ -20,7 +20,12 @@ statement ok
 ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'latest';
 
 statement ok
-ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'exp/test' FROM BRANCH 'old';
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'exp/test' FROM BRANCH 'old' AT VERSION 1;
+
+statement error
+ALTER TABLE ns.main."sales.q1" CREATE BRANCH 'invalid' FROM BRANCH 'OLD';
+----
+branch OLD does not exist
 
 query III reader
 SELECT (SELECT sum(id) FROM ns.main."sales.q1" AT (VERSION => 'branch:old')),
@@ -100,3 +105,26 @@ SELECT (SELECT sum(id) FROM ns.main."sales.q1"),
        (SELECT count(*) FROM lance_branches('ns.main."sales.q1"'));
 ----
 33	2	1
+
+# A cached entry must not hide a second physical table differing only in case.
+statement ok
+ATTACH 'shared-memory://branch-ddl/root' AS case_ns (TYPE LANCE);
+
+statement ok
+COPY (SELECT 1 AS id) TO 'shared-memory://branch-ddl/root/Sales.lance' (FORMAT lance);
+
+statement ok
+ALTER TABLE case_ns.main.Sales CREATE BRANCH 'original';
+
+statement ok
+COPY (SELECT 2 AS id) TO 'shared-memory://branch-ddl/root/sales.lance' (FORMAT lance);
+
+statement error
+ALTER TABLE case_ns.main.sales DROP BRANCH 'original';
+----
+Ambiguous Lance directory table names
+
+query T
+SELECT branch FROM lance_branches('shared-memory://branch-ddl/root/Sales.lance');
+----
+original

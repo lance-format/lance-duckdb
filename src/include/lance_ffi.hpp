@@ -105,6 +105,18 @@ int32_t lance_dir_namespace_drop_table(const char *root, const char *table_name,
                                        const char **option_keys,
                                        const char **option_values,
                                        size_t options_len);
+struct LanceBranchChange {
+  const char *name;
+  bool create;
+  const char *from_branch;
+  int64_t from_version;
+};
+int32_t lance_dir_namespace_mutate_branch(const char *root,
+                                          const char *table_name,
+                                          const char **option_keys,
+                                          const char **option_values,
+                                          size_t options_len,
+                                          const LanceBranchChange *change);
 void *lance_open_dataset_in_dir_namespace(
     const char *root, const char *table_name, const char **option_keys,
     const char **option_values, size_t options_len, const char **out_table_uri);
@@ -360,7 +372,7 @@ void *lance_create_dataset_take_stream_unfiltered(void *dataset,
                                                   const char **columns,
                                                   size_t columns_len);
 
-struct LanceNamespaceTableTarget {
+struct LanceNamespaceCreateTarget {
   const char *endpoint;
   const char *table_id;
   const char *bearer_token;
@@ -369,26 +381,8 @@ struct LanceNamespaceTableTarget {
   const char *headers_tsv;
 };
 
-struct LanceBranchChange {
-  const char *name;
-  bool create;
-  const char *from_branch;
-  int64_t from_version;
-};
-
-int32_t lance_namespace_list_branches(const LanceNamespaceTableTarget *target,
-                                      LanceStringList *out);
-int32_t lance_namespace_mutate_branch(const LanceNamespaceTableTarget *target,
-                                      const LanceBranchChange *change);
-int32_t lance_dir_namespace_mutate_branch(const char *root,
-                                          const char *table_name,
-                                          const char **option_keys,
-                                          const char **option_values,
-                                          size_t options_len,
-                                          const LanceBranchChange *change);
-
 void *lance_open_writer_with_storage_options(
-    const LanceNamespaceTableTarget *namespace_target, const char *path,
+    const LanceNamespaceCreateTarget *namespace_target, const char *path,
     const char *mode, const char **option_keys, const char **option_values,
     size_t options_len, uint64_t max_rows_per_file, uint64_t max_rows_per_group,
     uint64_t max_bytes_per_file, const char *data_storage_version,

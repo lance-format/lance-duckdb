@@ -16,12 +16,14 @@ enum class LanceResolvePolicy : uint8_t {
 
 enum class LanceVersionScope : uint8_t { DIRECTORY, ALL_NAMESPACES };
 
-// Reference DDL and tag discovery needs DuckDB's table identity and attachment,
-// while its result schema is independent of the underlying dataset.
-LanceResolvedDataset ResolveLanceRefTarget(ClientContext &context,
+CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
+                                      const QualifiedName &name);
+
+// Tag discovery needs DuckDB's table identity and attachment, while its result
+// schema is independent of the underlying dataset.
+LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
                                            const Value &input,
-                                           LanceResolvePolicy policy,
-                                           bool for_mutation = false);
+                                           LanceResolvePolicy policy);
 
 // Bind data retains identity, not catalog entry pointers or credentials.
 struct LanceDatasetReference {

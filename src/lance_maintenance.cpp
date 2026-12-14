@@ -97,7 +97,6 @@ LanceMaintenanceInitGlobal(ClientContext &, TableFunctionInitInput &) {
 struct LanceRefBindData final : public FunctionData {
   LanceDatasetReference table;
   idx_t oid;
-  string rest_table_id;
   LanceRefChange change;
 
   unique_ptr<FunctionData> Copy() const override {
@@ -105,8 +104,7 @@ struct LanceRefBindData final : public FunctionData {
   }
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceRefBindData>();
-    return table == other.table && oid == other.oid &&
-           rest_table_id == other.rest_table_id && change == other.change;
+    return table == other.table && oid == other.oid && change == other.change;
   }
 };
 
@@ -137,21 +135,20 @@ static void LanceRefExecute(ClientContext &context, TableFunctionInput &input,
     throw TransactionException("Lance %s changes require autocommit",
                                data.change.Kind());
   }
-  auto target = ResolveLanceRefTarget(context, Value(data.table.identifier),
-                                      LanceResolvePolicy::STRICT, true);
+  auto target = data.table.Resolve(context);
   auto &table = *target.table;
-  if (!table.IsNamespaceBacked() ||
-      (table.NamespaceConfig().IsRest()
-           ? table.ParentCatalog().GetOid() != data.oid ||
-                 table.NamespaceConfig().table_id != data.rest_table_id
-           : !data.rest_table_id.empty() || table.oid != data.oid)) {
+  if (table.oid != data.oid || !table.IsNamespaceBacked() ||
+      !table.NamespaceConfig().IsDirectory()) {
     throw TransactionException(
         "Lance table changed concurrently; retry %s operation",
         data.change.Kind());
   }
-  auto ticket = LanceAcquireWriteTicket(
-      context, LanceBuildDatasetCacheKeyForTable(context, table), true,
-      LanceFencePhysicalUriForResolved(context, target));
+  LanceWriteTicketPtr ticket;
+  if (data.change.branch) {
+    ticket = LanceAcquireWriteTicket(
+        context, LanceBuildDatasetCacheKeyForTable(context, table), true,
+        LanceFencePhysicalUriForResolved(context, target));
+  }
   table.MutateRef(context, data.change);
 }
 
@@ -1291,38 +1288,37 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
       throw ParserException(error);
     }
     Binder::BindSchemaOrCatalog(context, qname);
+    auto &entry =
+        parse_data->change.branch
+            ? LookupLanceBranchTarget(context, qname)
+            : Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     if (parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF) {
-      auto resolved = ResolveLanceRefTarget(context, Value(qname.ToString()),
-                                            LanceResolvePolicy::STRICT, true);
-      auto &table = *resolved.table;
-      if (!table.IsNamespaceBacked()) {
-        throw BinderException(
-            "Reference changes require an attached Lance table");
+      auto *table = dynamic_cast<LanceTableEntry *>(&entry);
+      const auto *kind = parse_data->change.branch ? "Branch" : "Tag";
+      if (!table) {
+        throw BinderException("%s changes require an attached Lance table",
+                              kind);
       }
-      const auto &cfg = table.NamespaceConfig();
-      if (!parse_data->change.branch && cfg.IsRest()) {
+      if (!table->IsNamespaceBacked() ||
+          !table->NamespaceConfig().IsDirectory()) {
         throw NotImplementedException(
-            "Tag changes require a directory-attached Lance table");
+            "%s changes require a directory-attached Lance table", kind);
       }
       StatementProperties properties;
-      properties.RegisterDBModify(table.ParentCatalog(), context,
+      properties.RegisterDBModify(entry.ParentCatalog(), context,
                                   DatabaseModificationType::ALTER_TABLE);
       result.modified_databases = std::move(properties.modified_databases);
       auto info = make_shared_ptr<LanceRefInfo>();
-      info->data.table = resolved.Reference();
+      info->data.table = {
+          table->schema.GetQualifiedName(table->name).ToString(), true};
       info->data.change = parse_data->change;
-      info->data.oid =
-          cfg.IsRest() ? table.ParentCatalog().GetOid() : table.oid;
-      if (cfg.IsRest()) {
-        info->data.rest_table_id = cfg.table_id;
-      }
+      info->data.oid = entry.oid;
       result.function = TableFunction("__lance_mutate_ref", {}, LanceRefExecute,
                                       LanceRefBind, LanceMaintenanceInitGlobal);
       result.function.function_info = std::move(info);
       result.function.verify_serialization = false;
       return result;
     }
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     auto &table = entry.Cast<TableCatalogEntry>();
     target = table.schema.GetQualifiedName(table.name).ToString();
   }

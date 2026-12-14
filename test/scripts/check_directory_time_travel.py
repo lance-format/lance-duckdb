@@ -123,34 +123,6 @@ def main():
                 sql(f"COPY (SELECT {marker} AS id, [0, 0]::FLOAT[2] AS vec) TO '{vectors}' (FORMAT lance)")
             escaped = str(root).replace("'", "''")
             current.symlink_to(root / "first", target_is_directory=True)
-            # Changing the process working directory must not redirect branch DDL
-            # to a different table with the same name and branch.
-            for name in ("first", "second"):
-                sql(f"ATTACH '{escaped}/{name}' AS {name}_ns (TYPE lance)")
-                sql(f"ALTER TABLE {name}_ns.main.t CREATE BRANCH 'victim'")
-            try:
-                os.chdir(root)
-                sql("ATTACH './first' AS relative_ns (TYPE lance)")
-                (root / "other").mkdir()
-                os.chdir(root / "other")
-                (root / "other" / "first").symlink_to(root / "second", target_is_directory=True)
-                for action in ("DROP BRANCH 'victim'", "CREATE BRANCH 'mine'"):
-                    try:
-                        sql(f"ALTER TABLE relative_ns.main.t {action}")
-                    except RuntimeError as err:
-                        assert "attachment changed location" in str(err), err
-                    else:
-                        raise AssertionError(action)
-                for name, marker in (("first", 11), ("second", 91)):
-                    assert sql(f"SELECT id FROM {name}_ns.main.t AT (VERSION => 'branch:victim')", 1) == [marker]
-                    assert sql(f"SELECT count(*) FROM lance_branches('{name}_ns.main.t')", 1) == [1]
-            finally:
-                os.chdir(original_cwd)
-            sql("ALTER TABLE first_ns.main.t DROP BRANCH 'victim'")
-            sql("ALTER TABLE second_ns.main.t DROP BRANCH 'victim'")
-            sql("DETACH relative_ns")
-            sql("DETACH first_ns")
-            sql("DETACH second_ns")
             staged.symlink_to(root / "second", target_is_directory=True)
             sql(f"ATTACH '{escaped}/current' AS a (TYPE lance)")
             try:

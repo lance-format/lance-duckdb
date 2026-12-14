@@ -397,36 +397,23 @@ fn dataset_list_branches_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {
 
     let mut out = Vec::new();
     for (name, contents) in branches {
-        push_branch_fields(
-            &mut out,
-            name,
-            contents.parent_branch,
-            contents.parent_version,
-            contents.create_at.saturating_mul(1_000_000),
-            contents.manifest_size,
-            contents.metadata,
+        // BTreeMap gives a stable order for both the row stream and MAP values.
+        let metadata: BTreeMap<_, _> = contents.metadata.iter().collect();
+        out.push(name);
+        out.push(
+            branch_of(contents.parent_branch.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
         );
+        out.push(contents.parent_version.to_string());
+        // `create_at` is a Unix timestamp in seconds; the SQL surface uses micros.
+        out.push(contents.create_at.saturating_mul(1_000_000).to_string());
+        out.push(contents.manifest_size.to_string());
+        out.push(metadata.len().to_string());
+        for (key, value) in metadata {
+            out.push(key.to_string());
+            out.push(value.to_string());
+        }
     }
     Ok(out)
-}
-
-pub(super) fn push_branch_fields(
-    out: &mut Vec<String>,
-    name: String,
-    parent: Option<String>,
-    parent_version: impl ToString,
-    created_micros: impl ToString,
-    manifest_size: impl ToString,
-    metadata: HashMap<String, String>,
-) {
-    out.push(name);
-    out.push(branch_of(parent.as_deref()).unwrap_or_default().to_owned());
-    out.push(parent_version.to_string());
-    out.push(created_micros.to_string());
-    out.push(manifest_size.to_string());
-    out.push(metadata.len().to_string());
-    for (key, value) in BTreeMap::from_iter(metadata) {
-        out.push(key);
-        out.push(value);
-    }
 }

@@ -622,29 +622,13 @@ BuildNamespaceAuthOverrideOptions(const string &bearer_token_override,
   return options;
 }
 
-bool TryLanceListManagedTableRefs(ClientContext &context,
+bool TryLanceListManagedTableTags(ClientContext &context,
                                   const LanceNamespaceTableConfig &config,
-                                  bool branches, LanceStringList &refs) {
+                                  LanceStringList &tags) {
   auto overrides = BuildNamespaceAuthOverrideOptions(
       config.bearer_token_override, config.api_key_override);
   string token, key;
   ResolveLanceNamespaceAuth(context, config.endpoint, overrides, token, key);
-  if (branches) {
-    LanceNamespaceTableTarget target{
-        config.endpoint.c_str(),
-        config.table_id.c_str(),
-        token.empty() ? nullptr : token.c_str(),
-        key.empty() ? nullptr : key.c_str(),
-        config.delimiter.c_str(),
-        config.headers_tsv.empty() ? nullptr : config.headers_tsv.c_str()};
-    auto rc = lance_namespace_list_branches(&target, &refs);
-    if (rc < 0) {
-      throw IOException(
-          "Failed to list branches for Lance namespace table %s%s",
-          config.table_id, LanceFormatErrorSuffix());
-    }
-    return rc == 0;
-  }
   std::unique_ptr<void, decltype(&lance_close_session)> session(
       LanceCreateSourceSession(context, LanceCreateSourceResolver(context)),
       lance_close_session);
@@ -653,7 +637,7 @@ bool TryLanceListManagedTableRefs(ClientContext &context,
       token.empty() ? nullptr : token.c_str(),
       key.empty() ? nullptr : key.c_str(), config.delimiter.c_str(),
       config.headers_tsv.empty() ? nullptr : config.headers_tsv.c_str(),
-      session.get(), &refs);
+      session.get(), &tags);
   if (rc < 0) {
     throw IOException("Failed to list tags for Lance namespace table %s%s",
                       config.table_id, LanceFormatErrorSuffix());
