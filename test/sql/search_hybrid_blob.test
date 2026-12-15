@@ -1,0 +1,68 @@
+# name: test/sql/search_hybrid_blob.test
+# description: Hybrid search materializes Blob v2 payloads in final rank order on demand
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.media WITH (enable_stable_row_ids=true) AS
+SELECT i AS id, [i, 0]::FLOAT[2] AS vec, 'orchid' AS body,
+       CASE WHEN i = 0 THEN lance_blob_ref('file://{TEMP_DIR_ABSOLUTE}/late.bin', 0, 2)
+            WHEN i % 7 = 0 THEN NULL::BLOB
+            ELSE i::VARCHAR::BLOB END AS payload
+FROM range(65) r(i);
+
+statement ok
+INSERT INTO ns.main.media
+SELECT i, [i, 0]::FLOAT[2], 'orchid',
+       CASE WHEN i % 7 = 0 THEN NULL::BLOB ELSE i::VARCHAR::BLOB END
+FROM range(65, 129) r(i);
+
+statement ok
+CREATE INDEX media_text ON ns.main.media (body) USING INVERTED;
+
+statement ok
+CREATE VIEW hits AS
+SELECT id, payload, _rowid AS rid, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('ns.main.media', 'vec', [128,0]::FLOAT[2],
+                         'body', 'orchid', k=129, use_index=false, alpha=1);
+
+# The lowest ranked reference is missing. Stopping early must not read it.
+query IIT
+SELECT id, rid, payload::VARCHAR FROM hits LIMIT 1;
+----
+128	128	128
+
+statement ok
+CREATE TEMP TABLE scores AS SELECT * EXCLUDE (payload) FROM hits;
+
+statement error
+SELECT sum(octet_length(payload)) FROM hits;
+----
+late.bin
+
+statement ok
+COPY (SELECT 'ok'::BLOB) TO '{TEST_DIR}/late.bin' (FORMAT BLOB);
+
+query III
+SELECT count(*), count(*) FILTER (WHERE payload IS DISTINCT FROM
+       CASE WHEN id = 0 THEN 'ok'::BLOB WHEN id % 7 = 0 THEN NULL::BLOB ELSE id::VARCHAR::BLOB END),
+       count(*) FILTER (WHERE id <> rid)
+FROM hits JOIN scores USING (id, rid, _distance, _score, _hybrid_score);
+----
+129	0	0
+
+# A residual filter can discard several entire batches.
+query IT
+SELECT id, payload::VARCHAR FROM hits WHERE id < 3 LIMIT 1;
+----
+2	2
+
+query I
+SELECT count(payload) FROM lance_hybrid_search('ns.main.media', 'vec', [128,0]::FLOAT[2],
+    'body', 'orchid', k=129, use_index=false, prefilter=true) WHERE id = -1;
+----
+0

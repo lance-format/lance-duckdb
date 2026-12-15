@@ -60,6 +60,7 @@ pub(crate) enum StreamHandle {
     Lance(LanceStream),
     Take(LanceTakeStream),
     DataFusion(DataFusionStream),
+    HybridBlob(super::search::HybridBlobStream),
     Batches(std::vec::IntoIter<RecordBatch>),
 }
 
@@ -69,6 +70,7 @@ impl StreamHandle {
             StreamHandle::Lance(stream) => stream.next().map_err(anyhow::Error::new),
             StreamHandle::Take(stream) => stream.next().map_err(anyhow::Error::new),
             StreamHandle::DataFusion(stream) => stream.next().map_err(anyhow::Error::new),
+            StreamHandle::HybridBlob(stream) => stream.next_batch(),
             StreamHandle::Batches(iter) => Ok(iter.next()),
         }
     }
