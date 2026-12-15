@@ -1,0 +1,51 @@
+# name: test/sql/dml_partial_commit.test
+# description: A later commit conflict does not skip cache invalidation for earlier writes
+# group: [sql]
+
+require lance
+
+statement ok con1
+ATTACH '{TEST_DIR}/partial_commit' AS tx1 (TYPE LANCE);
+
+statement ok con2
+ATTACH '{TEST_DIR}/partial_commit' AS tx2 (TYPE LANCE);
+
+statement ok con1
+CREATE TABLE tx1.main.a AS SELECT 1 AS id;
+
+statement ok con1
+CREATE TABLE tx1.main.b AS SELECT 1 AS id;
+
+# Warm A so a missed invalidation would force a version check on its next read.
+statement ok con1
+SELECT id FROM tx1.main.a;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO tx1.main.a VALUES (2);
+
+statement ok con1
+UPDATE tx1.main.b SET id = 2;
+
+# Publish a competing rewrite of B before con1 reaches COMMIT.
+statement ok con2
+UPDATE tx2.main.b SET id = 3;
+
+statement error con1
+COMMIT;
+----
+Retryable commit conflict
+
+# Checking rows alone would miss the bug: a stale hit refreshes on revalidation.
+query II con1
+EXPLAIN ANALYZE SELECT * FROM tx1.main.a;
+----
+analyzed_plan	<REGEX>:[\s\S]*Lance Dataset Cache: [^\n]*misses=1 revalidations=0[\s\S]*
+
+statement ok con1
+DETACH tx1;
+
+statement ok con2
+DETACH tx2;

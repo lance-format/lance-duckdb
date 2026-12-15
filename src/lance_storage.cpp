@@ -2839,16 +2839,11 @@ public:
                          "Failed to commit Lance transaction for '" +
                              pending.path + "'" + LanceFormatErrorSuffix());
       }
+      // A later commit failure cannot roll back this published write.
+      LanceInvalidateDatasetCache(context, pending.cache_key);
     }
 
-    auto result =
-        DuckTransactionManager::CommitTransaction(context, transaction_p);
-    if (!result.HasError() && !appends.empty()) {
-      for (auto &pending : appends) {
-        LanceInvalidateDatasetCache(context, pending.cache_key);
-      }
-    }
-    return result;
+    return DuckTransactionManager::CommitTransaction(context, transaction_p);
   }
 
   void RollbackTransaction(Transaction &transaction_p) override {
