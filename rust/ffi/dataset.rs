@@ -398,6 +398,33 @@ impl<'a> DirectoryManifestReader<'a> {
     }
 }
 
+/// Match the same attached locations as Dataset::versions. A missing version
+/// is an empty result, while a listed but unreadable manifest is an error.
+pub(super) async fn version_timestamps(
+    dataset: &lance::Dataset,
+    version: u64,
+) -> lance::Result<Vec<(u64, Option<chrono::DateTime<chrono::Utc>>)>> {
+    let reader = DirectoryManifestReader {
+        dataset,
+        store: dataset.object_store(None).await?,
+        handler: dataset.commit_handler(),
+    };
+    let mut locations =
+        reader
+            .handler
+            .list_manifest_locations(dataset.refs.base(), &reader.store, false);
+    let mut rows = Vec::new();
+    while let Some(location) = locations.try_next().await? {
+        if location.version == version {
+            rows.push((
+                version,
+                Some(reader.timestamp_at(version, &location).await?),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// Manifests read concurrently per step of the newest-first timestamp scan.
 const TIMESTAMP_SCAN_CHUNK: usize = 16;
 
