@@ -16,6 +16,7 @@
 #include "lance_table_entry.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace duckdb {
 
@@ -140,6 +141,7 @@ struct LanceVersionsBindData final : public FunctionData {
   LanceVersionListKind kind;
   idx_t recent_count = 0;
   uint64_t requested_version = 0;
+  bool has_offset = false;
 
   unique_ptr<FunctionData> Copy() const override {
     return make_uniq<LanceVersionsBindData>(*this);
@@ -149,6 +151,7 @@ struct LanceVersionsBindData final : public FunctionData {
     auto &other = other_p.Cast<LanceVersionsBindData>();
     return dataset_ref == other.dataset_ref && kind == other.kind &&
            recent_count == other.recent_count &&
+           has_offset == other.has_offset &&
            requested_version == other.requested_version;
   }
 };
@@ -298,11 +301,14 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     };
     const bool rest = target.table && target.table->IsNamespaceBacked() &&
                       target.table->NamespaceConfig().IsRest();
+    // Keep the existing zero-offset hint on REST tables.
+    const auto recent_count =
+        rest && bind_data.has_offset ? 0 : bind_data.recent_count;
     LanceStringList versions = {};
     if (lance_dataset_list_versions(
             dataset.get(), requested(VERSION_TIMESTAMP),
             requested(VERSION_TAGS), requested(VERSION_TIMESTAMP_NS),
-            bind_data.recent_count, rest ? 0 : bind_data.requested_version,
+            recent_count, rest ? 0 : bind_data.requested_version,
             &versions) != 0) {
       throw IOException("Failed to read Lance versions" +
                         LanceFormatErrorSuffix());
@@ -345,9 +351,11 @@ void LanceVersionsFunc(ClientContext &, TableFunctionInput &data,
 
 void LancePushdownVersionHistoryTopN(LogicalTopN &top) {
   if (top.orders.size() != 1 || top.orders[0].type != OrderType::DESCENDING ||
-      top.offset != 0) {
+      top.limit == 0 ||
+      top.offset > std::numeric_limits<idx_t>::max() - top.limit) {
     return;
   }
+  const bool has_offset = top.offset != 0;
   const Expression *key = top.orders[0].expression.get();
   auto *node = top.children[0].get();
   while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -356,9 +364,14 @@ void LancePushdownVersionHistoryTopN(LogicalTopN &top) {
       return;
     }
     auto &ref = key->Cast<BoundColumnRefExpression>();
+    // Preserve the first-page fast path. For later pages, pruning older
+    // rows must not hide errors from projections evaluated below TopN.
     if (ref.Depth() != 0 || ref.Binding().table_index != project.table_index ||
         std::any_of(project.expressions.begin(), project.expressions.end(),
-                    [](const auto &expr) { return expr->IsVolatile(); })) {
+                    [has_offset](const auto &expr) {
+                      return expr->IsVolatile() ||
+                             (has_offset && expr->CanThrow());
+                    })) {
       return;
     }
     key = &project.GetExpression(ref.Binding());
@@ -377,8 +390,10 @@ void LancePushdownVersionHistoryTopN(LogicalTopN &top) {
       get.GetColumnIndex(ref.Binding()).GetPrimaryIndex() != VERSION_ID) {
     return;
   }
-  // DuckDB keeps the TopN and enforces the output order.
-  get.bind_data->Cast<LanceVersionsBindData>().recent_count = top.limit;
+  // DuckDB still orders the prefix and skips the offset itself.
+  auto &bind_data = get.bind_data->Cast<LanceVersionsBindData>();
+  bind_data.recent_count = top.limit + top.offset;
+  bind_data.has_offset = has_offset;
   // Rebinding the original SQL arguments would discard this optimizer hint.
   get.function.verify_serialization = false;
 }

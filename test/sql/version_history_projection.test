@@ -169,6 +169,18 @@ FROM lance_versions('ns.main.m') WHERE 2 = version AND len(tags) = 0;
 ----
 2	true	true
 
+# The second page needs v3 and v2. The third reaches the damaged v1.
+query II
+SELECT version AS v, timestamp_ns = getvariable('second_commit')
+FROM lance_versions('ns.main.m') ORDER BY v DESC LIMIT 1 OFFSET 1;
+----
+2	true
+
+statement error
+SELECT timestamp FROM lance_versions('{TEST_DIR}/m.lance') ORDER BY version DESC LIMIT 1 OFFSET 2;
+----
+Failed to read Lance versions
+
 statement ok
 RESET debug_verify_serializer;
 
@@ -222,6 +234,20 @@ INSERT INTO ns.main.sparse VALUES (2);
 statement ok
 INSERT INTO ns.main.sparse VALUES (3);
 
+# Pruning below a filter would discard the second matching version.
+query II
+SELECT version, timestamp IS NOT NULL FROM lance_versions('ns.main.sparse')
+WHERE version < 3 ORDER BY version DESC LIMIT 1 OFFSET 1;
+----
+1	true
+
+# A projection below TopN can still fail on an older row.
+statement error
+SELECT timestamp, CAST(CASE WHEN version = 1 THEN 'invalid' ELSE '0' END AS INTEGER)
+FROM lance_versions('ns.main.sparse') ORDER BY version DESC LIMIT 1 OFFSET 1;
+----
+Conversion Error
+
 statement ok
 VACUUM LANCE ns.main.sparse WITH (versions = [2]);
 
@@ -230,6 +256,16 @@ SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.sparse') O
 ----
 3	true
 1	true
+
+query II
+SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.sparse')
+ORDER BY version DESC LIMIT 1 OFFSET 1;
+----
+1	true
+
+query I
+SELECT timestamp_ns FROM lance_versions('ns.main.sparse') ORDER BY version DESC LIMIT 1 OFFSET 2;
+----
 
 query I
 SELECT count(timestamp_ns) FROM lance_versions('ns.main.sparse') WHERE version = 2;
