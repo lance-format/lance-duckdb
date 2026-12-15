@@ -220,6 +220,7 @@ pub unsafe extern "C" fn lance_dataset_list_versions(
     include_tags: bool,
     include_timestamp_ns: bool,
     recent_count: u64,
+    requested_version: u64,
     out: *mut LanceStringList,
 ) -> i32 {
     let rows = dataset_list_versions_inner(
@@ -228,6 +229,7 @@ pub unsafe extern "C" fn lance_dataset_list_versions(
         include_tags,
         include_timestamp_ns,
         recent_count,
+        requested_version,
     );
     unsafe { export_string_list(rows, out) }
 }
@@ -256,12 +258,16 @@ fn dataset_list_versions_inner(
     include_tags: bool,
     include_timestamp_ns: bool,
     recent_count: u64,
+    requested_version: u64,
 ) -> FfiResult<Vec<String>> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let ds = (*handle.dataset).clone();
 
     let versions: Vec<_> = match runtime::block_on(async {
         if include_timestamp || include_timestamp_ns {
+            if requested_version > 0 {
+                return super::dataset::version_timestamps(&ds, requested_version).await;
+            }
             let versions = if recent_count > 0 {
                 let limit = usize::try_from(recent_count).unwrap_or(usize::MAX);
                 ds.versions_with_options(0, Some(limit), true).await?

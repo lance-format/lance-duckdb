@@ -158,6 +158,48 @@ Failed to read Lance versions
 statement ok
 INSERT INTO ns.main.m VALUES (3);
 
+# Only the requested timestamp needs to be decoded. v1 is still corrupt.
+statement ok
+SET debug_verify_serializer = true;
+
+query III
+SELECT version, epoch_us(timestamp) = epoch_ns(getvariable('second_commit')) // 1000,
+       epoch_ns(timestamp_ns) = epoch_ns(getvariable('second_commit'))
+FROM lance_versions('ns.main.m') WHERE 2 = version AND len(tags) = 0;
+----
+2	true	true
+
+statement ok
+RESET debug_verify_serializer;
+
+statement ok
+PREPARE commit_time AS SELECT version, timestamp_ns IS NOT NULL
+FROM lance_versions('{TEST_DIR}/m.lance') WHERE version = $1;
+
+query II
+EXECUTE commit_time(2);
+----
+2	true
+
+query II
+EXECUTE commit_time(99);
+----
+
+query II
+EXECUTE commit_time(3);
+----
+3	true
+
+statement error
+EXECUTE commit_time(1);
+----
+Failed to read Lance versions
+
+statement error
+SELECT timestamp FROM lance_versions('ns.main.m') WHERE version = 2 OR version = 1;
+----
+Failed to read Lance versions
+
 query I
 SELECT id FROM ns.main.m AT (TIMESTAMP => getvariable('second_commit')) ORDER BY id;
 ----
@@ -188,3 +230,14 @@ SELECT version, timestamp_ns IS NOT NULL FROM lance_versions('ns.main.sparse') O
 ----
 3	true
 1	true
+
+query I
+SELECT count(timestamp_ns) FROM lance_versions('ns.main.sparse') WHERE version = 2;
+----
+0
+
+query III
+SELECT version, timestamp IS NOT NULL, ordinality
+FROM lance_versions('ns.main.sparse') WITH ORDINALITY WHERE version = 3;
+----
+3	true	2

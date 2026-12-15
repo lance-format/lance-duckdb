@@ -299,6 +299,7 @@ int32_t lance_dataset_list_versions(void *dataset, bool include_timestamp,
                                     bool include_tags,
                                     bool include_timestamp_ns,
                                     uint64_t recent_count,
+                                    uint64_t requested_version,
                                     LanceStringList *out);
 int32_t lance_dataset_list_tags(void *dataset, LanceStringList *out);
 // Branches are returned as a positional string stream: six fields per branch

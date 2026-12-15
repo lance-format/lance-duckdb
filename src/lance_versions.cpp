@@ -3,6 +3,8 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
@@ -137,6 +139,7 @@ struct LanceVersionsBindData final : public FunctionData {
   LanceDatasetReference dataset_ref;
   LanceVersionListKind kind;
   idx_t recent_count = 0;
+  uint64_t requested_version = 0;
 
   unique_ptr<FunctionData> Copy() const override {
     return make_uniq<LanceVersionsBindData>(*this);
@@ -145,9 +148,48 @@ struct LanceVersionsBindData final : public FunctionData {
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceVersionsBindData>();
     return dataset_ref == other.dataset_ref && kind == other.kind &&
-           recent_count == other.recent_count;
+           recent_count == other.recent_count &&
+           requested_version == other.requested_version;
   }
 };
+
+void LanceVersionsPushdownFilter(ClientContext &, LogicalGet &get,
+                                 FunctionData *bind_data,
+                                 vector<unique_ptr<Expression>> &filters) {
+  if (!bind_data || get.extra_info.sample_options ||
+      get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+    return;
+  }
+  for (const auto &filter : filters) {
+    if (filter->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+        !BoundComparisonExpression::IsComparison(*filter)) {
+      continue;
+    }
+    auto &cmp = filter->Cast<BoundFunctionExpression>();
+    auto *column = &BoundComparisonExpression::Left(cmp);
+    auto *constant = &BoundComparisonExpression::Right(cmp);
+    if (column->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+      std::swap(column, constant);
+    }
+    if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+      continue;
+    }
+    auto &ref = column->Cast<BoundColumnRefExpression>();
+    auto &value = constant->Cast<BoundConstantExpression>().GetValue();
+    if (ref.Depth() != 0 || ref.Binding().table_index != get.table_index ||
+        get.GetColumnIndex(ref.Binding()).GetPrimaryIndex() != VERSION_ID ||
+        value.IsNull() || value.type().id() != LogicalTypeId::BIGINT ||
+        value.GetValue<int64_t>() <= 0) {
+      continue;
+    }
+    // Keep all predicates in DuckDB. This only narrows manifest reads.
+    bind_data->Cast<LanceVersionsBindData>().requested_version =
+        value.GetValue<int64_t>();
+    get.function.verify_serialization = false;
+    return;
+  }
+}
 
 struct LanceVersionsGlobalState final : public GlobalTableFunctionState {
   vector<vector<Value>> rows;
@@ -254,11 +296,14 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     auto requested = [&](VersionColumn column) {
       return std::find(columns.begin(), columns.end(), column) != columns.end();
     };
+    const bool rest = target.table && target.table->IsNamespaceBacked() &&
+                      target.table->NamespaceConfig().IsRest();
     LanceStringList versions = {};
-    if (lance_dataset_list_versions(dataset.get(), requested(VERSION_TIMESTAMP),
-                                    requested(VERSION_TAGS),
-                                    requested(VERSION_TIMESTAMP_NS),
-                                    bind_data.recent_count, &versions) != 0) {
+    if (lance_dataset_list_versions(
+            dataset.get(), requested(VERSION_TIMESTAMP),
+            requested(VERSION_TAGS), requested(VERSION_TIMESTAMP_NS),
+            bind_data.recent_count, rest ? 0 : bind_data.requested_version,
+            &versions) != 0) {
       throw IOException("Failed to read Lance versions" +
                         LanceFormatErrorSuffix());
     }
@@ -343,6 +388,7 @@ void RegisterLanceVersions(ExtensionLoader &loader) {
                          LanceVersionsFunc, LanceListVersionsBind,
                          LanceVersionsInitGlobal);
   versions.projection_pushdown = true;
+  versions.pushdown_complex_filter = LanceVersionsPushdownFilter;
   versions.get_virtual_columns = LanceVersionsVirtualColumns;
   loader.RegisterFunction(versions);
   loader.RegisterFunction(TableFunction("lance_tags", {LogicalType::VARCHAR},
