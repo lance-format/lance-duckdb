@@ -1115,9 +1115,11 @@ pub struct LanceNamedFieldStats {
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_list_named_field_stats(
     dataset: *mut c_void,
+    paths: *const *const c_char,
+    paths_len: usize,
     out_len: *mut usize,
 ) -> *mut LanceNamedFieldStats {
-    match dataset_list_named_field_stats_inner(dataset, out_len) {
+    match dataset_list_named_field_stats_inner(dataset, paths, paths_len, out_len) {
         Ok(ptr) => {
             clear_last_error();
             ptr
@@ -1131,6 +1133,8 @@ pub unsafe extern "C" fn lance_dataset_list_named_field_stats(
 
 fn dataset_list_named_field_stats_inner(
     dataset: *mut c_void,
+    paths: *const *const c_char,
+    paths_len: usize,
     out_len: *mut usize,
 ) -> FfiResult<*mut LanceNamedFieldStats> {
     if out_len.is_null() {
@@ -1140,29 +1144,38 @@ fn dataset_list_named_field_stats_inner(
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let stats = fetch_data_stats!(handle);
 
-    // Build field_id → name map from lance schema.
-    let lance_schema = handle.dataset.schema();
-    let mut id_to_name: HashMap<i32, String> = HashMap::new();
-    fn collect_field_names(
-        fields: &[lance_core::datatypes::Field],
-        map: &mut HashMap<i32, String>,
-    ) {
-        for f in fields {
-            map.insert(f.id, f.name.clone());
-            collect_field_names(&f.children, map);
-        }
-    }
-    collect_field_names(&lance_schema.fields, &mut id_to_name);
-
-    let out: Vec<LanceNamedFieldStats> = stats
+    // Lance accounts bytes by field ID. Sum only the requested descendants
+    // of each root, even when unrelated roots have identically named children.
+    let paths = unsafe { super::util::optional_cstr_array(paths, paths_len, "paths")? };
+    let projected;
+    let schema = if paths.is_empty() {
+        handle.dataset.schema()
+    } else {
+        projected = handle
+            .dataset
+            .schema()
+            .project_preserve_system_columns(&paths)
+            .map_err(|err| FfiError::new(ErrorCode::DatasetCalculateDataStats, err.to_string()))?;
+        &projected
+    };
+    let bytes: HashMap<_, _> = stats
         .fields
         .into_iter()
-        .filter_map(|field| {
-            let name = id_to_name.get(&(field.id as i32))?;
-            Some(LanceNamedFieldStats {
-                name: super::util::to_c_string(name).into_raw(),
-                bytes_on_disk: field.bytes_on_disk,
-            })
+        .map(|field| (field.id as i32, field.bytes_on_disk))
+        .collect();
+    fn field_bytes(field: &lance_core::datatypes::Field, bytes: &HashMap<i32, u64>) -> u64 {
+        field.children.iter().fold(
+            bytes.get(&field.id).copied().unwrap_or(0),
+            |total, child| total.saturating_add(field_bytes(child, bytes)),
+        )
+    }
+    let out: Vec<LanceNamedFieldStats> = schema
+        .fields
+        .iter()
+        .filter(|field| bytes.contains_key(&field.id))
+        .map(|field| LanceNamedFieldStats {
+            name: super::util::to_c_string(&field.name).into_raw(),
+            bytes_on_disk: field_bytes(field, &bytes),
         })
         .collect();
 

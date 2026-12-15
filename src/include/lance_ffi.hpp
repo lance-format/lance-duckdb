@@ -343,6 +343,8 @@ typedef struct LanceNamedFieldStats {
 } LanceNamedFieldStats;
 
 LanceNamedFieldStats *lance_dataset_list_named_field_stats(void *dataset,
+                                                           const char **paths,
+                                                           size_t paths_len,
                                                            size_t *out_len);
 void lance_free_named_field_stats_list(LanceNamedFieldStats *ptr, size_t len);
 // `slice_rows` < 0 scans the whole fragment; otherwise only the physical rows
