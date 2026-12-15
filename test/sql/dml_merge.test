@@ -255,5 +255,39 @@ SELECT id, tags FROM merge_ns.main.merge_lists ORDER BY id;
 3	[]
 4	NULL
 
+# Compaction moves both matched rows away from their stable row IDs.
+statement ok
+CREATE TABLE merge_ns.main.merge_stable WITH (enable_stable_row_ids=true) AS
+SELECT i AS id, i AS v FROM range(3) r(i);
+
+statement ok
+INSERT INTO merge_ns.main.merge_stable VALUES (3, 3), (4, 4);
+
+statement ok
+DELETE FROM merge_ns.main.merge_stable WHERE id = 1;
+
+statement ok
+OPTIMIZE merge_ns.main.merge_stable WITH (target_rows_per_fragment=32, materialize_deletions=true);
+
+query I
+SELECT count(*) FROM merge_ns.main.merge_stable WHERE id IN (3, 4) AND _rowaddr <> _rowid;
+----
+2
+
+query I
+MERGE INTO merge_ns.main.merge_stable AS t
+USING (VALUES (3), (4)) AS s(id) ON t.id = s.id
+WHEN MATCHED AND s.id = 3 THEN DELETE
+WHEN MATCHED THEN UPDATE SET v = 40;
+----
+2
+
+query III
+SELECT id, v, _rowid FROM merge_ns.main.merge_stable ORDER BY id;
+----
+0	0	0
+2	2	2
+4	40	4
+
 statement ok
 DETACH merge_ns;

@@ -15,15 +15,14 @@ use arrow_array::types::{Int64Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray};
 use arrow_buffer::NullBufferBuilder;
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema as ArrowSchema};
-use lance::dataset::rowids::load_row_id_sequence;
+use lance::dataset::rowids::get_row_id_index;
 use lance::dataset::transaction::{Operation, Transaction, UpdateMode};
 use lance_arrow::json::{has_json_fields, lance_json_to_arrow_json};
 use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
 use lance_core::datatypes::BLOB_V2_LOGICAL_TYPE;
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::deletion::DeletionVector;
 use lance_table::format::Fragment;
-use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex};
+use lance_table::rowids::RowIdIndex;
 use lance_table::transaction::UpdatedFragmentOffsets;
 use roaring::RoaringBitmap;
 use roaring::RoaringTreemap;
@@ -42,39 +41,36 @@ use super::util::{
 };
 use super::write::UncommittedTransaction;
 
-pub(super) async fn build_row_id_index(dataset: &lance::Dataset) -> Result<RowIdIndex, String> {
-    if !dataset.manifest.uses_stable_row_ids() {
-        return Err("row id index requested for dataset without stable row ids".to_string());
-    }
-
-    let fragments = dataset.get_fragments();
-
-    let mut indices = Vec::with_capacity(dataset.manifest.fragments.len());
-    for fragment in dataset.manifest.fragments.iter() {
-        // Lance owns the row id layout (inline bytes or a spilled column).
-        let sequence = load_row_id_sequence(dataset, fragment)
-            .await
-            .map_err(|e| e.to_string())?;
-        let deletion_vector = fragments
-            .iter()
-            .find(|f| f.id() as u32 == fragment.id as u32)
-            .ok_or_else(|| "fragment missing from dataset fragments".to_string())?
-            .get_deletion_vector()
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| Arc::new(DeletionVector::default()));
-
-        indices.push(FragmentRowIdIndex {
-            fragment_id: fragment.id as u32,
-            row_id_sequence: sequence,
-            deletion_vector,
-        });
-    }
-
-    RowIdIndex::new(&indices).map_err(|e| e.to_string())
+async fn load_row_id_index(dataset: &lance::Dataset) -> Result<Arc<RowIdIndex>, String> {
+    get_row_id_index(dataset)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "stable row id dataset has no row id index".to_string())
 }
 
-pub(super) fn lookup_row_address(row_id_index: &RowIdIndex, row_id: u64) -> Result<u64, String> {
+pub(super) async fn delete_row_addresses(
+    dataset: &lance::Dataset,
+    row_ids: RoaringTreemap,
+    index: Option<&RowIdIndex>,
+) -> Result<RoaringTreemap, String> {
+    if row_ids.is_empty() || !dataset.manifest.uses_stable_row_ids() {
+        return Ok(row_ids);
+    }
+    let loaded;
+    let index = match index {
+        Some(index) => index,
+        None => {
+            loaded = load_row_id_index(dataset).await?;
+            &loaded
+        }
+    };
+    row_ids
+        .iter()
+        .map(|id| lookup_row_address(index, id))
+        .collect()
+}
+
+fn lookup_row_address(row_id_index: &RowIdIndex, row_id: u64) -> Result<u64, String> {
     let addr = row_id_index
         .get(row_id)
         .map_err(|e| e.to_string())?
@@ -922,7 +918,7 @@ pub(super) struct ColumnUpdateWriter {
     dataset: Arc<lance::Dataset>,
     existing_schema: ArrowSchema,
     blob_context: BlobWriteContext,
-    row_id_index: Option<RowIdIndex>,
+    row_id_index: Option<Arc<RowIdIndex>>,
     budget: usize,
     spill_root: Option<PathBuf>,
     spill_limit: u64,
@@ -964,6 +960,13 @@ impl ColumnUpdateWriter {
         }
     }
 
+    pub(super) async fn delete_row_addresses(
+        &self,
+        row_ids: RoaringTreemap,
+    ) -> Result<RoaringTreemap, String> {
+        delete_row_addresses(&self.dataset, row_ids, self.row_id_index.as_deref()).await
+    }
+
     /// Buffers one batch of assigned values followed by `_rowid`.
     pub(super) async fn add(&mut self, item: UpdateValueBatch) -> Result<(), String> {
         let batch = convert_blob_batch(
@@ -973,11 +976,11 @@ impl ColumnUpdateWriter {
             &item.source_options,
         )?;
         if self.row_id_index.is_none() && self.dataset.manifest.uses_stable_row_ids() {
-            self.row_id_index = Some(build_row_id_index(&self.dataset).await?);
+            self.row_id_index = Some(load_row_id_index(&self.dataset).await?);
         }
         let row_ids = read_row_ids(batch.column(batch.num_columns() - 1))?;
         for (fragment_id, (ids, positions)) in
-            group_rows_by_fragment(&row_ids, self.row_id_index.as_ref())?
+            group_rows_by_fragment(&row_ids, self.row_id_index.as_deref())?
         {
             let ids: ArrayRef = Arc::new(arrow_array::UInt64Array::from(ids));
             let positions = arrow_array::UInt32Array::from(positions);
@@ -1175,7 +1178,7 @@ impl ColumnUpdateWriter {
                         }
                         let mut assigned_rows = HashMap::with_capacity(rowids.len());
                         for (row, row_id) in rowids.iter().enumerate() {
-                            let address = match row_id_index.as_ref() {
+                            let address = match row_id_index.as_deref() {
                                 Some(index) => lookup_row_address(index, *row_id)?,
                                 None => *row_id,
                             };
@@ -1421,7 +1424,7 @@ mod tests {
         }
         assert_eq!(row_id_of.len(), 4);
 
-        let index = runtime::block_on(build_row_id_index(&dataset))
+        let index = runtime::block_on(load_row_id_index(&dataset))
             .unwrap()
             .unwrap();
         // Ids 1 and 3 live in the first fragment, id 4 in the second.
@@ -2123,6 +2126,59 @@ mod tests {
             assert_eq!(commit_to(&pinned, txn), 0);
             assert_eq!(values_by_id(&uri), vec![0, 2, 3, 4, 500, 6, 7]);
         }
+    }
+
+    #[test]
+    fn stable_updates_reuse_the_pinned_row_id_index() {
+        let (uri, _) = write_two_fragments("update-index", true);
+        let assignment = |id| UpdateValueBatch {
+            columns: vec!["v".to_string()],
+            batch: value_batch(vec![99], vec![id]),
+            source_options: HashMap::new(),
+        };
+        runtime::block_on(async {
+            let mut dataset = lance::Dataset::open(&uri).await.unwrap();
+            let pinned = Arc::new(dataset.clone());
+            let index = lance::dataset::rowids::get_row_id_index(&pinned)
+                .await
+                .unwrap()
+                .unwrap();
+            dataset.delete("id = 5").await.unwrap();
+
+            let mut writer = ColumnUpdateWriter::new(pinned, 1024, None, 0);
+            for id in [5, 6] {
+                writer.add(assignment(id)).await.unwrap();
+                assert!(Arc::ptr_eq(writer.row_id_index.as_ref().unwrap(), &index));
+            }
+
+            let mut current = ColumnUpdateWriter::new(Arc::new(dataset), 1024, None, 0);
+            for id in [5, 999] {
+                let err = current.add(assignment(id)).await.unwrap_err();
+                assert!(err.contains("row id missing from row id index"), "{err}");
+            }
+            assert!(current.columns.is_empty());
+            current.add(assignment(6)).await.unwrap();
+
+            let uncached = lance::dataset::builder::DatasetBuilder::from_uri(&uri)
+                .with_index_cache_size_bytes(0)
+                .with_metadata_cache_size_bytes(0)
+                .load()
+                .await
+                .unwrap();
+            let store = uncached.object_store(None).await.unwrap();
+            let mut mixed = ColumnUpdateWriter::new(Arc::new(uncached), 1024, None, 0);
+            store.io_stats_incremental();
+            mixed.add(assignment(4)).await.unwrap();
+            assert!(store.io_stats_incremental().read_iops > 0);
+            mixed.add(assignment(6)).await.unwrap();
+            let addresses = mixed
+                .delete_row_addresses([7].into_iter().collect())
+                .await
+                .unwrap();
+            assert!(addresses.contains((1 << 32) | 3));
+            assert_eq!(store.io_stats_incremental().read_iops, 0);
+        })
+        .unwrap();
     }
 
     #[test]

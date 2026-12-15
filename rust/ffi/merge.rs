@@ -18,10 +18,7 @@ use crate::runtime;
 
 use super::blob::BlobWriteContext;
 use super::stored_type::cast_batch_to_stored;
-use super::update::{
-    apply_deletions, build_row_id_index, convert_blob_batch, lookup_row_address,
-    ColumnUpdateWriter, UpdateValueBatch,
-};
+use super::update::{apply_deletions, convert_blob_batch, ColumnUpdateWriter, UpdateValueBatch};
 use super::util::{dataset_handle, optional_cstr_to_str, slice_from_ptr, FfiError, FfiResult};
 use super::write::{ReceiverRecordBatchReader, UncommittedTransaction};
 
@@ -476,19 +473,7 @@ fn merge_finish_uncommitted_inner(
     };
 
     let maybe_txn = match runtime::block_on(async move {
-        let mut row_addrs = RoaringTreemap::new();
-        if !delete_row_ids.is_empty() {
-            if dataset.manifest.uses_stable_row_ids() {
-                let row_id_index = build_row_id_index(dataset.as_ref())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                for row_id in delete_row_ids.iter() {
-                    row_addrs.insert(lookup_row_address(&row_id_index, row_id)?);
-                }
-            } else {
-                row_addrs = delete_row_ids;
-            }
-        }
+        let row_addrs = updates.delete_row_addresses(delete_row_ids).await?;
 
         let (mut updated_fragments, fields_modified, fragment_offsets) =
             updates.finish(&row_addrs).await?;
