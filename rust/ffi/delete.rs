@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 
-use super::update::{apply_deletions, build_row_id_index, lookup_row_address};
+use super::update::{apply_deletions, delete_row_addresses};
 use super::util::{dataset_handle, slice_from_ptr, FfiError, FfiResult};
 use super::write::UncommittedTransaction;
 
@@ -166,16 +166,7 @@ async fn row_id_delete_transaction(
         return Ok((None, 0));
     }
 
-    let row_addrs = if dataset.manifest.uses_stable_row_ids() {
-        let row_id_index = build_row_id_index(dataset.as_ref()).await?;
-        let mut addrs = RoaringTreemap::new();
-        for row_id in row_ids.iter() {
-            addrs.insert(lookup_row_address(&row_id_index, row_id)?);
-        }
-        addrs
-    } else {
-        row_ids
-    };
+    let row_addrs = delete_row_addresses(&dataset, row_ids, None).await?;
 
     // `apply_deletions` skips fragments it does not find, which would report
     // rows as deleted that are still there.
