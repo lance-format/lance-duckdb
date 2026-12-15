@@ -106,3 +106,84 @@ SELECT payload.keep FROM '{TEST_DIR}/nested_topn.lance' ORDER BY score LIMIT 3;
 
 statement ok
 RESET disabled_optimizers;
+
+# A static take keeps logical row order and NULL parents even with repeated IDs.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT payload.mix FROM '{TEST_DIR}/nested_projection/t.lance' WHERE _rowid = 3;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Projection": [^{}]*"payload\.MiX"[\s\S]*
+
+query III
+SELECT _rowid, payload.inner_field."a.b", payload.mix
+FROM '{TEST_DIR}/nested_projection/t.lance' WHERE _rowid IN (3, 1, 0, 3, 99);
+----
+3	NULL	40
+1	NULL	NULL
+0	11	10
+3	NULL	40
+
+# The payload side uses the dynamic row-id filter from the TopN join.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT payload.keep FROM '{TEST_DIR}/nested_topn.lance' ORDER BY score LIMIT 3;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Join Type": "SEMI"[\s\S]*"Lance Rows Out": "3"[^{}]*"Lance Projection": [^{}]*"payload\.keep"[\s\S]*
+
+query I
+SELECT payload.keep FROM '{TEST_DIR}/nested_topn.lance' ORDER BY score LIMIT 3;
+----
+1
+16
+31
+
+statement ok
+COPY (SELECT i AS id, CASE WHEN i = 13 THEN NULL ELSE
+        {'small': i, 'wide': list_transform(range(256), lambda j: hash(i * 256 + j))::UBIGINT[256],
+         'other': i + 1} END AS st, i AS wide,
+       i::VARCHAR::BLOB AS bytes, (i+100)::VARCHAR::BLOB AS "Bytes"
+      FROM range(64) r(i))
+TO '{TEST_DIR}/nested_take.lance' (FORMAT lance, enable_stable_row_ids true, max_rows_per_file 16);
+
+query ITI
+SELECT _rowid, bytes::VARCHAR, st.small FROM '{TEST_DIR}/nested_take.lance'
+WHERE _rowid IN (43, 13, 3);
+----
+43	43	43
+13	13	NULL
+3	3	3
+
+# The light root named wide must not inherit st.wide's bytes.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT wide, st.small FROM '{TEST_DIR}/nested_take.lance' WHERE id::VARCHAR LIKE '%3%';
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Deferred Materialization": "false"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT st.wide FROM '{TEST_DIR}/nested_take.lance' WHERE id::VARCHAR LIKE '%3%';
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Deferred Columns": "st\.wide"[\s\S]*
+
+# Non-contiguous survivors include a NULL struct and case-distinct physical Blob names.
+statement ok
+CREATE TEMP TABLE deferred AS
+SELECT id, st.wide, st.other, bytes, bytes_1 FROM '{TEST_DIR}/nested_take.lance'
+WHERE id::VARCHAR LIKE '%3%';
+
+statement ok
+SET lance_deferred_materialization = false;
+
+query I
+WITH direct AS (
+  SELECT id, st.wide, st.other, bytes, bytes_1 FROM '{TEST_DIR}/nested_take.lance'
+  WHERE id::VARCHAR LIKE '%3%'
+)
+SELECT count(*) FROM ((TABLE deferred EXCEPT ALL TABLE direct)
+            UNION ALL (TABLE direct EXCEPT ALL TABLE deferred));
+----
+0
+
+statement ok
+RESET lance_deferred_materialization;

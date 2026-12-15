@@ -704,6 +704,11 @@ struct LanceScanGlobalState : public GlobalTableFunctionState {
   bool deferred_materialization = false;
   vector<string> deferred_column_names;
   vector<LogicalType> deferred_column_types;
+  vector<string> deferred_projection;
+  const vector<string> &DeferredReadColumns() const {
+    return deferred_projection.empty() ? deferred_column_names
+                                       : deferred_projection;
+  }
   vector<idx_t> output_to_deferred_idx;
   idx_t rowid_scan_converted_idx = DConstants::INVALID_INDEX;
 
@@ -1413,20 +1418,22 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
   return std::move(result);
 }
 
-static void SetNestedProjection(const LanceScanBindData &bind_data,
-                                const TableFunctionInitInput &input,
-                                LanceScanGlobalState &state) {
+// A root may expand to several paths but still occupies one Arrow column.
+// Retain its path range until light and deferred columns have been split.
+static vector<idx_t> SetNestedProjection(const LanceScanBindData &bind_data,
+                                         const TableFunctionInitInput &input,
+                                         LanceScanGlobalState &state) {
   if (!bind_data.schema_root || bind_data.UsesNamespaceQuery() ||
       state.sampling_pushed_down ||
       std::none_of(
           input.column_indexes.begin(), input.column_indexes.end(),
           [](const ColumnIndex &index) { return index.HasChildren(); })) {
-    return;
+    return {};
   }
   // Lance 15 reparses raw top-level names when resolving a partial schema.
   for (auto &name : state.scan_column_names) {
     if (name.empty() || name.find_first_of(".`") != string::npos) {
-      return;
+      return {};
     }
   }
   unordered_map<column_t, const ColumnIndex *> hints;
@@ -1438,8 +1445,10 @@ static void SetNestedProjection(const LanceScanBindData &bind_data,
     }
   }
   vector<string> paths;
+  vector<idx_t> offsets;
   bool narrowed = false;
   for (idx_t i = 0; i < state.scan_column_ids.size(); i++) {
+    offsets.push_back(paths.size());
     auto id = state.scan_column_ids[i];
     auto hint = hints.find(id);
     vector<string> segments{state.scan_column_names[i]};
@@ -1457,9 +1466,12 @@ static void SetNestedProjection(const LanceScanBindData &bind_data,
       type = std::move(projected);
     }
   }
-  if (narrowed) {
-    state.nested_projection = std::move(paths);
+  if (!narrowed) {
+    return {};
   }
+  offsets.push_back(paths.size());
+  state.nested_projection = std::move(paths);
+  return offsets;
 }
 
 static unique_ptr<GlobalTableFunctionState>
@@ -1796,6 +1808,8 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     }
   }
 
+  auto path_offsets = SetNestedProjection(bind_data, input, scan_state);
+
   if (!bind_data.take_row_ids.empty()) {
     if (scan_state.sampling_pushed_down) {
       // Sampling is applied before filtering, so do not combine it with point
@@ -1914,7 +1928,12 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     auto total_rows = lance_dataset_count_rows(dataset);
     if (total_rows > 0) {
       size_t stats_len = 0;
-      auto stats = lance_dataset_list_named_field_stats(dataset, &stats_len);
+      vector<const char *> paths;
+      for (auto &path : scan_state.nested_projection) {
+        paths.push_back(path.c_str());
+      }
+      auto stats = lance_dataset_list_named_field_stats(
+          dataset, paths.data(), paths.size(), &stats_len);
       unordered_set<string> stats_covered;
       if (stats) {
         for (size_t i = 0; i < stats_len; i++) {
@@ -1968,8 +1987,17 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       unordered_map<idx_t, idx_t> old_to_new_scan_idx;
       unordered_map<idx_t, idx_t> old_to_deferred_idx;
 
+      vector<string> light_projection;
       for (idx_t i = 0; i < scan_state.scan_column_names.size(); i++) {
-        if (heavy_scan_indices.count(i)) {
+        bool defer = heavy_scan_indices.count(i) != 0;
+        if (!path_offsets.empty()) {
+          auto &paths =
+              defer ? scan_state.deferred_projection : light_projection;
+          for (auto j = path_offsets[i]; j < path_offsets[i + 1]; j++) {
+            paths.push_back(std::move(scan_state.nested_projection[j]));
+          }
+        }
+        if (defer) {
           auto deferred_idx = scan_state.deferred_column_names.size();
           old_to_deferred_idx[i] = deferred_idx;
           scan_state.deferred_column_names.push_back(
@@ -1999,10 +2027,14 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
         auto rowid_col_id = NumericCast<column_t>(bind_data.types.size());
         new_scan_column_ids.push_back(rowid_col_id);
         new_scan_column_names.push_back(LANCE_ROW_ID_COLUMN_NAME);
+        if (!path_offsets.empty()) {
+          light_projection.push_back(LANCE_ROW_ID_COLUMN_NAME);
+        }
         new_scan_converted_types.push_back(LogicalType::UBIGINT);
         scan_state.scan_includes_virtual_rowid = true;
       }
 
+      scan_state.nested_projection = std::move(light_projection);
       scan_state.scan_column_ids = std::move(new_scan_column_ids);
       scan_state.scan_column_names = std::move(new_scan_column_names);
       scan_state.scan_converted_types = std::move(new_scan_converted_types);
@@ -2031,8 +2063,6 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       }
     }
   }
-
-  SetNestedProjection(bind_data, input, scan_state);
 
   if (!scan_state.sampling_pushed_down && bind_data.limit_offset_pushed_down) {
     // Limit/offset pushdown requires that any TableFilterSet predicates are
@@ -2477,8 +2507,8 @@ static void LanceFillDeferredColumns(ClientContext &context,
   }
 
   vector<const char *> col_ptrs;
-  col_ptrs.reserve(global_state.deferred_column_names.size());
-  for (auto &name : global_state.deferred_column_names) {
+  col_ptrs.reserve(global_state.DeferredReadColumns().size());
+  for (auto &name : global_state.DeferredReadColumns()) {
     col_ptrs.push_back(name.c_str());
   }
   auto *dataset = LanceScanDatasetHandle(bind_data, global_state);
@@ -2522,6 +2552,12 @@ static void LanceFillDeferredColumns(ClientContext &context,
   ArrowTableSchema take_table;
   ArrowTableFunction::PopulateArrowTableSchema(context, take_table,
                                                take_schema);
+  if (NumericCast<idx_t>(take_arrow->arrow_array.length) != surviving_count ||
+      take_table.GetTypes() != global_state.deferred_column_types ||
+      LanceArrowPhysicalFieldNames(take_schema) !=
+          global_state.deferred_column_names) {
+    throw IOException("Unexpected row count or schema in deferred Lance take");
+  }
 
   // Temporarily swap local_state fields for ArrowToDuckDB.
   // Use a scope guard to guarantee restoration even if ArrowToDuckDB throws.
@@ -2565,7 +2601,15 @@ static void LanceFillDeferredColumns(ClientContext &context,
     if (deferred_idx >= local_state.deferred_converted.ColumnCount()) {
       throw InternalException("Deferred column index out of range");
     }
-    target.data[i].Reference(local_state.deferred_converted.data[deferred_idx]);
+    auto &source = local_state.deferred_converted.data[deferred_idx];
+    if (source.GetType() != target.data[i].GetType()) {
+      // The filtered placeholder can be a dictionary over a constant NULL.
+      Vector widened(target.data[i].GetType(), surviving_count);
+      VectorOperations::DefaultCast(source, widened, surviving_count);
+      target.data[i].Reference(widened);
+    } else {
+      target.data[i].Reference(source);
+    }
   }
 }
 
@@ -2872,7 +2916,7 @@ static void LanceScanGetMetrics(TableFunctionGetMetricsInput &input) {
       global_state.deferred_materialization ? "true" : "false";
   if (global_state.deferred_materialization) {
     result["Lance Deferred Columns"] =
-        StringUtil::Join(global_state.deferred_column_names, ", ");
+        StringUtil::Join(global_state.DeferredReadColumns(), ", ");
   }
   result["Lance Sampling Pushdown"] =
       global_state.sampling_pushed_down ? "true" : "false";

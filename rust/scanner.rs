@@ -148,12 +148,15 @@ pub async fn take_rows_by_row_ids(
     row_ids: &[u64],
     columns: &[String],
 ) -> Result<RecordBatch, lance::Error> {
-    let has_row_id = columns.iter().any(|name| name == ROW_ID);
+    // Several paths can select children of the same root. Preserve its STRUCT
+    // shape and gather in root order, including when a Blob v2 needs the mask.
+    let projected = dataset.schema().project_preserve_system_columns(columns)?;
+    let has_row_id = projected.fields.iter().any(|field| field.name == ROW_ID);
     let mut scanner = dataset.scan();
     if columns.is_empty() {
         scanner.empty_project()?;
     } else {
-        scanner.project(columns)?;
+        scanner.project_with_schema(&projected)?;
     }
     scanner.blob_handling(BlobHandling::AllBinary);
     if !has_row_id {
@@ -204,9 +207,10 @@ pub async fn take_rows_by_row_ids(
     }
 
     let schema = scanned.schema();
-    let mut out_fields: Vec<Field> = Vec::with_capacity(columns.len());
-    let mut out_arrays: Vec<std::sync::Arc<dyn Array>> = Vec::with_capacity(columns.len());
-    for name in columns {
+    let mut out_fields: Vec<Field> = Vec::with_capacity(projected.fields.len());
+    let mut out_arrays: Vec<std::sync::Arc<dyn Array>> = Vec::with_capacity(projected.fields.len());
+    for root in &projected.fields {
+        let name = &root.name;
         let pos = schema
             .fields
             .iter()
