@@ -3,7 +3,6 @@ use std::ptr;
 use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema};
 use arrow_array::builder::Float32Builder;
 use arrow_array::{Float32Array, UInt64Array};
 use futures::TryStreamExt;
@@ -12,7 +11,7 @@ use lance_datafusion::exec::{execute_plan, format_plan};
 use lance_index::scalar::inverted::query::FtsQuery;
 use lance_index::scalar::FullTextSearchQuery;
 
-use crate::constants::{DISTANCE_COLUMN, HYBRID_SCORE_COLUMN, ROW_ID_COLUMN, SCORE_COLUMN};
+use crate::constants::{DISTANCE_COLUMN, ROW_ID_COLUMN, SCORE_COLUMN};
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 use crate::scanner::LanceStream;
@@ -359,11 +358,11 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         let fts_rows =
             collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
         let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
-        let rows = materialize_hybrid_rows(handle, ranked, requested)?;
+        let stream = hybrid_stream(handle, ranked, requested)?;
         if profile {
             unsafe { write_string_list(plans, executed_plans)? };
         }
-        Ok::<_, FfiError>(StreamHandle::Batches(vec![rows].into_iter()))
+        Ok::<_, FfiError>(stream)
     })();
     match result {
         Ok(stream) => {
@@ -518,77 +517,130 @@ fn hybrid_scanners(
     })
 }
 
-fn materialize_hybrid_rows(
+// Start small for LIMIT, then amortize scanner setup for small inline values.
+// Previous rows only estimate the next take. Bound both growth and row count
+// because a run of tiny values can precede much larger payloads.
+const HYBRID_BLOB_INITIAL_ROWS: usize = 16;
+
+fn next_hybrid_blob_rows(rows: usize, bytes: usize) -> usize {
+    const TARGET_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_ROWS: usize = 128;
+    let bytes_per_row = bytes.div_ceil(rows).max(1);
+    (TARGET_BYTES / bytes_per_row)
+        .clamp(1, MAX_ROWS)
+        .min(2 * rows)
+}
+
+pub(crate) struct HybridBlobStream {
+    dataset: Arc<lance::Dataset>,
+    full_schema: SchemaHandle,
+    columns: Vec<String>,
+    ranked: Vec<HybridRow>,
+    pos: usize,
+    batch_rows: usize,
+}
+
+impl HybridBlobStream {
+    pub(super) fn next_batch(&mut self) -> anyhow::Result<Option<RecordBatch>> {
+        if self.pos == self.ranked.len() {
+            return Ok(None);
+        }
+        let end = (self.pos + self.batch_rows).min(self.ranked.len());
+        let ranked = &self.ranked[self.pos..end];
+        let row_ids = ranked.iter().map(|row| row.0).collect::<Vec<_>>();
+        let rows = runtime::block_on(crate::scanner::take_rows_by_row_ids(
+            self.dataset.clone(),
+            &row_ids,
+            &self.columns,
+        ))??;
+        let next_rows = next_hybrid_blob_rows(ranked.len(), rows.get_array_memory_size());
+        let batch = hybrid_batch(rows, &self.full_schema, ranked, row_ids)?;
+        self.pos = end;
+        self.batch_rows = next_rows;
+        Ok(Some(batch))
+    }
+}
+
+fn hybrid_stream(
     handle: &super::types::DatasetHandle,
     ranked: Vec<HybridRow>,
     mut base_columns: Vec<String>,
-) -> FfiResult<RecordBatch> {
-    let row_ids: Vec<u64> = ranked.iter().map(|(rowid, _, _, _)| *rowid).collect();
+) -> FfiResult<StreamHandle> {
     if base_columns.is_empty() {
         base_columns.push(ROW_ID_COLUMN.to_string());
     }
     let uses_blob_v2_scanner =
         projection::projection_contains_blob_v2(&handle.dataset, &base_columns)
             .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?;
-    let rows = if uses_blob_v2_scanner {
-        match runtime::block_on(crate::scanner::take_rows_by_row_ids(
-            handle.dataset.clone(),
-            &row_ids,
-            &base_columns,
-        )) {
-            Ok(Ok(batch)) => batch,
-            Ok(Err(err)) => {
-                return Err(FfiError::new(
-                    ErrorCode::HybridStreamCreate,
-                    format!("hybrid take_rows: {err}"),
-                ))
-            }
-            Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-        }
-    } else {
-        let plan = Arc::new(
-            projection::binary_projection_plan(handle.dataset.clone(), &base_columns)
-                .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?,
-        );
-        let row_addrs =
-            match runtime::block_on(projection::row_ids_to_addresses(&handle.dataset, &row_ids)) {
-                Ok(Ok(addresses)) => addresses,
-                Ok(Err(err)) => return Err(FfiError::new(ErrorCode::HybridStreamCreate, err)),
-                Err(err) => {
-                    return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))
-                }
-            };
-        match runtime::block_on(async {
-            lance::dataset::TakeBuilder::try_new_from_addresses(
-                handle.dataset.clone(),
-                row_addrs,
-                plan.clone(),
-            )?
-            .execute()
-            .await
-        }) {
-            Ok(Ok(batch)) => batch,
-            Ok(Err(err)) => {
-                return Err(FfiError::new(
-                    ErrorCode::HybridStreamCreate,
-                    format!("hybrid take_rows: {err}"),
-                ))
-            }
-            Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-        }
-    };
     let full_schema = crate::scanner::nullable_output_schema(handle.read_schema.clone());
-    let rows = crate::scanner::fill_missing_columns(rows, &full_schema).map_err(|err| {
+    if uses_blob_v2_scanner {
+        return Ok(StreamHandle::HybridBlob(HybridBlobStream {
+            dataset: handle.dataset.clone(),
+            full_schema,
+            columns: base_columns,
+            ranked,
+            pos: 0,
+            batch_rows: HYBRID_BLOB_INITIAL_ROWS,
+        }));
+    }
+
+    let row_ids: Vec<u64> = ranked.iter().map(|row| row.0).collect();
+    let plan = Arc::new(
+        projection::binary_projection_plan(handle.dataset.clone(), &base_columns)
+            .map_err(|err| FfiError::new(ErrorCode::HybridStreamCreate, err))?,
+    );
+    let row_addrs =
+        match runtime::block_on(projection::row_ids_to_addresses(&handle.dataset, &row_ids)) {
+            Ok(Ok(addresses)) => addresses,
+            Ok(Err(err)) => return Err(FfiError::new(ErrorCode::HybridStreamCreate, err)),
+            Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+        };
+    let rows = match runtime::block_on(async {
+        lance::dataset::TakeBuilder::try_new_from_addresses(
+            handle.dataset.clone(),
+            row_addrs,
+            plan,
+        )?
+        .execute()
+        .await
+    }) {
+        Ok(Ok(batch)) => batch,
+        Ok(Err(err)) => {
+            return Err(FfiError::new(
+                ErrorCode::HybridStreamCreate,
+                format!("hybrid take_rows: {err}"),
+            ))
+        }
+        Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
+    };
+    let batch = hybrid_batch(rows, &full_schema, &ranked, row_ids).map_err(|err| {
         FfiError::new(
             ErrorCode::HybridStreamCreate,
-            format!("hybrid fill projected columns: {err}"),
+            format!("hybrid batch: {err}"),
         )
     })?;
+    Ok(StreamHandle::Batches(vec![batch].into_iter()))
+}
+
+fn hybrid_batch(
+    rows: RecordBatch,
+    full_schema: &SchemaHandle,
+    ranked: &[HybridRow],
+    row_ids: Vec<u64>,
+) -> anyhow::Result<RecordBatch> {
+    // The masked take restores input order but skips IDs it could not find.
+    anyhow::ensure!(
+        rows.num_rows() == ranked.len(),
+        "hybrid take returned {} rows for {} ranked IDs",
+        rows.num_rows(),
+        ranked.len()
+    );
+    let rows = crate::scanner::fill_missing_columns(rows, full_schema)?;
 
     let mut dist_builder = Float32Builder::with_capacity(rows.num_rows());
     let mut score_builder = Float32Builder::with_capacity(rows.num_rows());
     let mut hybrid_builder = Float32Builder::with_capacity(rows.num_rows());
-    for (_, dist, score, hybrid) in &ranked {
+    for (_, dist, score, hybrid) in ranked {
         match dist {
             Some(v) if v.is_finite() => dist_builder.append_value(*v),
             _ => dist_builder.append_null(),
@@ -608,29 +660,10 @@ fn materialize_hybrid_rows(
     cols.push(Arc::new(dist_builder.finish()) as Arc<dyn Array>);
     cols.push(Arc::new(score_builder.finish()) as Arc<dyn Array>);
     cols.push(Arc::new(hybrid_builder.finish()) as Arc<dyn Array>);
-    cols.push(Arc::new(UInt64Array::from(row_ids.clone())) as Arc<dyn Array>);
+    cols.push(Arc::new(UInt64Array::from(row_ids)) as Arc<dyn Array>);
 
-    let mut fields = rows.schema().fields().iter().cloned().collect::<Vec<_>>();
-    fields.push(Arc::new(Field::new(
-        DISTANCE_COLUMN,
-        DataType::Float32,
-        true,
-    )));
-    fields.push(Arc::new(Field::new(SCORE_COLUMN, DataType::Float32, true)));
-    fields.push(Arc::new(Field::new(
-        HYBRID_SCORE_COLUMN,
-        DataType::Float32,
-        true,
-    )));
-    fields.push(Arc::new(Field::new(ROW_ID_COLUMN, DataType::UInt64, false)));
-
-    let out_schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(out_schema, cols).map_err(|err| {
-        FfiError::new(
-            ErrorCode::HybridStreamCreate,
-            format!("hybrid batch: {err}"),
-        )
-    })
+    let out_schema = projection::build_hybrid_schema(&rows.schema());
+    Ok(RecordBatch::try_new(out_schema, cols)?)
 }
 
 type HybridRow = (u64, Option<f32>, Option<f32>, f32);
@@ -793,6 +826,23 @@ fn cmp_desc_f32(a: f32, b: f32) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::{normalize_value, rank_hybrid};
+
+    #[test]
+    fn hybrid_blob_windows_adapt_to_payload_size() {
+        use super::next_hybrid_blob_rows;
+        assert_eq!(next_hybrid_blob_rows(16, 80), 32);
+        assert_eq!(next_hybrid_blob_rows(128, 0), 128);
+        assert_eq!(next_hybrid_blob_rows(128, 256 * 1024 * 1024), 16);
+        assert_eq!(next_hybrid_blob_rows(1, 64 * 1024 * 1024), 1);
+    }
+
+    #[test]
+    fn hybrid_rejects_missing_ranked_rows() {
+        let schema = std::sync::Arc::new(arrow::datatypes::Schema::empty());
+        let rows = arrow::array::RecordBatch::new_empty(schema.clone());
+        let err = super::hybrid_batch(rows, &schema, &[(7, None, None, 0.5)], vec![7]).unwrap_err();
+        assert!(err.to_string().contains("0 rows for 1 ranked IDs"));
+    }
 
     #[test]
     fn hybrid_normalizes_the_full_finite_component_range() {
