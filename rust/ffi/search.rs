@@ -517,9 +517,19 @@ fn hybrid_scanners(
     })
 }
 
-// Rank once, but only fetch a window of potentially large payloads on each pull.
-// This limits rows per take. A single Blob v2 value can still be arbitrarily large.
-const HYBRID_BLOB_BATCH_ROWS: usize = 16;
+// Start small for LIMIT, then amortize scanner setup for small inline values.
+// Previous rows only estimate the next take. Bound both growth and row count
+// because a run of tiny values can precede much larger payloads.
+const HYBRID_BLOB_INITIAL_ROWS: usize = 16;
+
+fn next_hybrid_blob_rows(rows: usize, bytes: usize) -> usize {
+    const TARGET_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_ROWS: usize = 128;
+    let bytes_per_row = bytes.div_ceil(rows).max(1);
+    (TARGET_BYTES / bytes_per_row)
+        .clamp(1, MAX_ROWS)
+        .min(2 * rows)
+}
 
 pub(crate) struct HybridBlobStream {
     dataset: Arc<lance::Dataset>,
@@ -527,6 +537,7 @@ pub(crate) struct HybridBlobStream {
     columns: Vec<String>,
     ranked: Vec<HybridRow>,
     pos: usize,
+    batch_rows: usize,
 }
 
 impl HybridBlobStream {
@@ -534,7 +545,7 @@ impl HybridBlobStream {
         if self.pos == self.ranked.len() {
             return Ok(None);
         }
-        let end = (self.pos + HYBRID_BLOB_BATCH_ROWS).min(self.ranked.len());
+        let end = (self.pos + self.batch_rows).min(self.ranked.len());
         let ranked = &self.ranked[self.pos..end];
         let row_ids = ranked.iter().map(|row| row.0).collect::<Vec<_>>();
         let rows = runtime::block_on(crate::scanner::take_rows_by_row_ids(
@@ -542,8 +553,10 @@ impl HybridBlobStream {
             &row_ids,
             &self.columns,
         ))??;
+        let next_rows = next_hybrid_blob_rows(ranked.len(), rows.get_array_memory_size());
         let batch = hybrid_batch(rows, &self.full_schema, ranked, row_ids)?;
         self.pos = end;
+        self.batch_rows = next_rows;
         Ok(Some(batch))
     }
 }
@@ -567,6 +580,7 @@ fn hybrid_stream(
             columns: base_columns,
             ranked,
             pos: 0,
+            batch_rows: HYBRID_BLOB_INITIAL_ROWS,
         }));
     }
 
@@ -812,6 +826,15 @@ fn cmp_desc_f32(a: f32, b: f32) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::{normalize_value, rank_hybrid};
+
+    #[test]
+    fn hybrid_blob_windows_adapt_to_payload_size() {
+        use super::next_hybrid_blob_rows;
+        assert_eq!(next_hybrid_blob_rows(16, 80), 32);
+        assert_eq!(next_hybrid_blob_rows(128, 0), 128);
+        assert_eq!(next_hybrid_blob_rows(128, 256 * 1024 * 1024), 16);
+        assert_eq!(next_hybrid_blob_rows(1, 64 * 1024 * 1024), 1);
+    }
 
     #[test]
     fn hybrid_rejects_missing_ranked_rows() {
