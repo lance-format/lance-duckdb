@@ -1,7 +1,5 @@
 #include "lance_filter_ir.hpp"
 
-#include "lance_common.hpp"
-#include "lance_expr_ir.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
@@ -16,12 +14,14 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/in_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "lance_common.hpp"
+#include "lance_expr_ir.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -1257,25 +1257,10 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
                                           flags_ir, out_ir);
     }
 
-    bool case_insensitive = false;
-    bool has_escape = false;
-    bool negated = false;
     const auto &like_name = func.Function().GetName().GetIdentifierName();
-    if (like_name == "~~") {
-      case_insensitive = false;
-      has_escape = false;
-    } else if (like_name == "!~~") {
-      case_insensitive = false;
-      has_escape = false;
-      negated = true;
-    } else if (like_name == "like_escape") {
-      case_insensitive = false;
-      has_escape = true;
-    } else if (like_name == "not_like_escape") {
-      case_insensitive = false;
-      has_escape = true;
-      negated = true;
-    } else {
+    const bool has_escape = like_name == "like_escape";
+    const bool negated = like_name == "!~~";
+    if (like_name != "~~" && !has_escape && !negated) {
       // ILIKE: DuckDB lowers both sides with its 1:1 case mapping, DataFusion
       // folds non-ASCII text with Unicode case folding.
       return false;
@@ -1325,8 +1310,8 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
 
     string like_ir;
-    if (!TryEncodeLanceFilterIRLike(case_insensitive, has_escape, escape_char,
-                                    input_ir, pattern_ir, like_ir)) {
+    if (!TryEncodeLanceFilterIRLike(false, has_escape, escape_char, input_ir,
+                                    pattern_ir, like_ir)) {
       return false;
     }
     if (negated) {

@@ -98,13 +98,22 @@ physical_plan	<REGEX>:[\s\S]*"Lance Limit Offset Pushdown": "true"[\s\S]*
 # Row 6 has tag = NULL and must be excluded
 query I
 SELECT id
-FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 3, prefilter = true)
+FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 6, prefilter = true)
 WHERE tag NOT LIKE 'a%c'
 ORDER BY id;
 ----
 1
 2
 3
+
+# The first two rows fail the predicate and the NULL row must stay excluded.
+query I rowsort
+SELECT id FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance'
+WHERE tag NOT LIKE 'b%' LIMIT 4;
+----
+3
+4
+5
 
 query II
 EXPLAIN (FORMAT JSON)

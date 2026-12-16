@@ -347,9 +347,8 @@ static bool LancePushdownExpression(ClientContext &, const LogicalGet &get,
   auto &name = func.Function().GetName().GetIdentifierName();
   // Keep LIKE/NOT LIKE/ILIKE as expressions so we can build and surface Lance
   // Filter IR (instead of letting DuckDB rewrite them into TableFilters).
-  if (name == "~~" || name == "!~~" || name == "~~*" || name == "!~~*" ||
-      name == "like_escape" || name == "not_like_escape" ||
-      name == "ilike_escape" || name == "not_ilike_escape") {
+  if (name == "~~" || name == "!~~" || name == "~~*" || name == "like_escape" ||
+      name == "ilike_escape") {
     return false;
   }
   return true;
@@ -3995,9 +3994,8 @@ LanceLikePushdown(unique_ptr<LogicalOperator> op) {
     }
     auto &func = expr->Cast<BoundFunctionExpression>();
     auto &name = func.Function().GetName().GetIdentifierName();
-    if (name != "~~" && name != "!~~" && name != "~~*" && name != "!~~*" &&
-        name != "like_escape" && name != "not_like_escape" &&
-        name != "ilike_escape" && name != "not_ilike_escape") {
+    if (name != "~~" && name != "!~~" && name != "~~*" &&
+        name != "like_escape" && name != "ilike_escape") {
       continue;
     }
 
