@@ -299,6 +299,43 @@ static bool TryGetLanceContainmentFunctionName(const string &duckdb_name,
   return false;
 }
 
+// Normalize DuckDB string predicate names (including LIKE optimizer rewrites
+// `prefix`/`suffix` and operator `^@`) to DataFusion UDF names.
+static bool TryGetLanceStringPredicateName(const string &duckdb_name,
+                                           string &out_name) {
+  if (duckdb_name == "starts_with" || duckdb_name == "prefix" ||
+      duckdb_name == "^@") {
+    out_name = "starts_with";
+    return true;
+  }
+  if (duckdb_name == "ends_with" || duckdb_name == "suffix") {
+    out_name = "ends_with";
+    return true;
+  }
+  if (duckdb_name == "contains") {
+    out_name = "contains";
+    return true;
+  }
+  return false;
+}
+
+// `contains` is overloaded for LIST/MAP in DuckDB; only VARCHAR overloads
+// match DataFusion's string UDFs.
+static bool IsLanceVarcharStringPredicate(const BoundFunctionExpression &func,
+                                          string &out_name) {
+  if (!TryGetLanceStringPredicateName(
+          func.Function().GetName().GetIdentifierName(), out_name)) {
+    return false;
+  }
+  if (func.GetChildren().size() != 2 || !func.GetChildren()[0] ||
+      !func.GetChildren()[1]) {
+    return false;
+  }
+  return func.GetChildren()[0]->GetReturnType().id() ==
+             LogicalTypeId::VARCHAR &&
+         func.GetChildren()[1]->GetReturnType().id() == LogicalTypeId::VARCHAR;
+}
+
 // `skipped_optional` is set when optional conjuncts of the filter's AND chain
 // were left out of `out_ir`, or were only encoded as a hint. With
 // `include_runtime_hints`, an optional `col IN (...)` that a hash join derived
@@ -374,13 +411,8 @@ static bool TryBuildLanceTableFilterIRExpr(const vector<string> &column_refs,
         return false;
       }
 
-      if (func.Function().GetName().GetIdentifierName() == "starts_with" ||
-          func.Function().GetName().GetIdentifierName() == "ends_with" ||
-          func.Function().GetName().GetIdentifierName() == "contains") {
-        if (func.GetChildren().size() != 2) {
-          return false;
-        }
-
+      string string_predicate_name;
+      if (IsLanceVarcharStringPredicate(func, string_predicate_name)) {
         string input_ir;
         if (!build_from_expr(*func.GetChildren()[0], input_ir)) {
           return false;
@@ -399,8 +431,8 @@ static bool TryBuildLanceTableFilterIRExpr(const vector<string> &column_refs,
         vector<string> args;
         args.push_back(std::move(input_ir));
         args.push_back(std::move(needle_ir));
-        return TryEncodeLanceFilterIRScalarFunction(
-            func.Function().GetName().GetIdentifierName(), args, out_expr_ir);
+        return TryEncodeLanceFilterIRScalarFunction(string_predicate_name, args,
+                                                    out_expr_ir);
       }
 
       string containment_name;
@@ -1123,13 +1155,8 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       return false;
     }
 
-    if (func.Function().GetName().GetIdentifierName() == "starts_with" ||
-        func.Function().GetName().GetIdentifierName() == "ends_with" ||
-        func.Function().GetName().GetIdentifierName() == "contains") {
-      if (func.GetChildren().size() != 2 || !func.GetChildren()[0] ||
-          !func.GetChildren()[1]) {
-        return false;
-      }
+    string string_predicate_name;
+    if (IsLanceVarcharStringPredicate(func, string_predicate_name)) {
       string input_ir;
       if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
                                      *func.GetChildren()[0], input_ir)) {
@@ -1148,8 +1175,8 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       vector<string> args;
       args.push_back(std::move(input_ir));
       args.push_back(std::move(needle_ir));
-      return TryEncodeLanceFilterIRScalarFunction(
-          func.Function().GetName().GetIdentifierName(), args, out_ir);
+      return TryEncodeLanceFilterIRScalarFunction(string_predicate_name, args,
+                                                  out_ir);
     }
 
     string containment_name;
@@ -1232,12 +1259,22 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
 
     bool case_insensitive = false;
     bool has_escape = false;
-    if (func.Function().GetName().GetIdentifierName() == "~~") {
+    bool negated = false;
+    const auto &like_name = func.Function().GetName().GetIdentifierName();
+    if (like_name == "~~") {
       case_insensitive = false;
       has_escape = false;
-    } else if (func.Function().GetName().GetIdentifierName() == "like_escape") {
+    } else if (like_name == "!~~") {
+      case_insensitive = false;
+      has_escape = false;
+      negated = true;
+    } else if (like_name == "like_escape") {
       case_insensitive = false;
       has_escape = true;
+    } else if (like_name == "not_like_escape") {
+      case_insensitive = false;
+      has_escape = true;
+      negated = true;
     } else {
       // ILIKE: DuckDB lowers both sides with its 1:1 case mapping, DataFusion
       // folds non-ASCII text with Unicode case folding.
@@ -1287,8 +1324,17 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
     }
 
-    return TryEncodeLanceFilterIRLike(case_insensitive, has_escape, escape_char,
-                                      input_ir, pattern_ir, out_ir);
+    string like_ir;
+    if (!TryEncodeLanceFilterIRLike(case_insensitive, has_escape, escape_char,
+                                    input_ir, pattern_ir, like_ir)) {
+      return false;
+    }
+    if (negated) {
+      return TryEncodeLanceFilterIRUnary(LanceFilterIRTag::NOT, like_ir,
+                                         out_ir);
+    }
+    out_ir = std::move(like_ir);
+    return true;
   }
   case ExpressionClass::BOUND_CONSTANT: {
     auto &c = expr.Cast<BoundConstantExpression>();
