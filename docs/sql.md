@@ -978,6 +978,15 @@ table, an explicit transaction can create one BTREE index or drop one index.
 Run other writes in a separate transaction. Index DDL on a path takes effect
 immediately.
 
+Use double quotes around a table name that contains a dot. For example,
+`CREATE INDEX by_id ON ns.main."sales.q1" (id) USING BTREE`,
+`SHOW INDEXES ON ns.main."sales.q1"` and
+`DROP INDEX by_id ON ns.main."sales.q1"` all target the table named
+`sales.q1` in the attached `ns` catalog. If a directory table matches but
+cannot be opened, these statements fail instead of selecting another table
+with the same name later in the search path. For a relative directory,
+keep the working directory fixed while using these statements.
+
 ### `CREATE INDEX`
 
 Vector ANN index:

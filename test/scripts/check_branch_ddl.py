@@ -1,4 +1,4 @@
-"""Branch DDL must use the selected table and parent branch."""
+"""Branch and index DDL must use the selected directory table."""
 
 import argparse
 import os
@@ -16,13 +16,19 @@ def main():
         original = Path.cwd()
 
         def reject_changes(message):
-            for action in ("DROP BRANCH 'victim'", "CREATE BRANCH 'mine'"):
+            for statement in (
+                "ALTER TABLE t DROP BRANCH 'victim'",
+                "ALTER TABLE t CREATE BRANCH 'mine'",
+                'DROP INDEX by_id ON "t"',
+                'CREATE INDEX other_idx ON "t" (id) USING BTREE',
+                'SHOW INDEXES ON "t"',
+            ):
                 try:
-                    sql(f"ALTER TABLE t {action}")
+                    sql(statement)
                 except RuntimeError as err:
                     assert message in str(err), err
                 else:
-                    raise AssertionError(action)
+                    raise AssertionError(statement)
 
         try:
             for name, marker in (("first", 11), ("second", 91)):
@@ -31,14 +37,29 @@ def main():
                 sql(f"ATTACH '{directory}' AS {name}_ns (TYPE lance)")
                 sql(f"CREATE TABLE {name}_ns.main.t AS SELECT {marker} AS id")
                 sql(f"ALTER TABLE {name}_ns.main.t CREATE BRANCH 'victim'")
+            sql("CREATE INDEX by_id ON second_ns.main.t (id) USING BTREE")
             os.chdir(root / "first")
             sql("ATTACH './data' AS relative_ns (TYPE lance)")
             sql("SET search_path = 'relative_ns.main,second_ns.main'")
             # A different table at the new location and a search-path fallback
-            # to second_ns would both redirect the original ALTER.
+            # to second_ns would both redirect the original DDL.
             (root / "empty" / "data").mkdir(parents=True)
             for cwd in ("second", "empty"):
                 os.chdir(root / cwd)
+                # Both discovery and the actual dataset open use the original
+                # directory, even if the working directory changes in between.
+                assert sql("SELECT id FROM relative_ns.main.t", 1) == [11]
+                reject_changes("attachment changed location")
+
+            if os.name == "posix":
+                # A colon in a local directory name does not make it a URI.
+                for parent in ("first", "second"):
+                    (root / parent / "x:").symlink_to(".", target_is_directory=True)
+                os.chdir(root / "first")
+                sql("ATTACH './x://data' AS colon_ns (TYPE lance)")
+                sql("SET search_path = 'colon_ns.main,second_ns.main'")
+                os.chdir(root / "second")
+                assert sql("SELECT id FROM colon_ns.main.t", 1) == [11]
                 reject_changes("attachment changed location")
 
             # The first attachment lists t but cannot open it on a cold lookup.
@@ -56,6 +77,9 @@ def main():
             # A genuine miss still allows DuckDB to resolve the next table.
             sql(f"ATTACH '{root / 'empty' / 'data'}' AS missing (TYPE lance)")
             sql("SET search_path = 'missing.main,second_ns.main'")
+            assert sql("SELECT max(version) FROM lance_versions('second_ns.main.t')", 1) == [2]
+            sql('DROP INDEX by_id ON "t"')
+            assert sql("SELECT max(version) FROM lance_versions('second_ns.main.t')", 1) == [3]
             sql("ALTER TABLE t CREATE BRANCH 'fallback'")
             assert sql("SELECT id FROM second_ns.t AT (VERSION => 'branch:fallback')", 1) == [91]
             sql("ALTER TABLE t DROP BRANCH 'fallback'")

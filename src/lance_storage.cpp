@@ -74,6 +74,7 @@ static constexpr int32_t LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND = 57;
 struct LanceDirectoryNamespaceConfig {
   string root;
   string snapshot_root;
+  string relative_root;
   vector<string> option_keys;
   vector<string> option_values;
 };
@@ -405,6 +406,10 @@ public:
     cfg.kind = LanceNamespaceKind::Directory;
     cfg.root = ns.root;
     cfg.table_id = entry_name;
+    if (!at && !ns.relative_root.empty()) {
+      cfg.relative_uri =
+          JoinNamespacePath(ns.relative_root, GetDatasetDirName(entry_name));
+    }
     cfg.option_keys = ns.option_keys;
     cfg.option_values = ns.option_values;
     shared_ptr<LanceDatasetCacheEntry> pinned;
@@ -919,7 +924,11 @@ private:
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
 static thread_local const ClientContext *metadata_lookup_context = nullptr;
-static thread_local const ClientContext *branch_lookup_context = nullptr;
+
+static const ClientContext *&DirectoryDDLLookupContext() {
+  static thread_local const ClientContext *context = nullptr;
+  return context;
+}
 
 struct ScopedLanceLookup {
   ScopedLanceLookup(const ClientContext *&slot, ClientContext &context)
@@ -938,11 +947,23 @@ LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
   return ResolveLanceDataset(context, input, policy, "lance_tags");
 }
 
+CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
+                                   const QualifiedName &name) {
+  ScopedLanceLookup lookup(DirectoryDDLLookupContext(), context);
+  return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
+}
+
 CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
                                       const QualifiedName &name) {
-  ScopedLanceLookup lookup(branch_lookup_context, context);
   ScopedLanceLookup metadata(metadata_lookup_context, context);
-  return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
+  return LookupLanceDDLTarget(context, name);
+}
+
+LanceResolvedDataset
+ResolveLanceIndexTarget(ClientContext &context,
+                        const LanceDatasetReference &target) {
+  ScopedLanceLookup lookup(DirectoryDDLLookupContext(), context);
+  return target.Resolve(context);
 }
 
 string LanceStatementSnapshotPath(ClientContext &context, const string &path) {
@@ -1009,7 +1030,7 @@ public:
     const auto &id = table.NamespaceConfig().table_id;
     auto ns = *directory_ns;
     if (change.branch) {
-      CheckBranchRoot();
+      CheckDirectoryRoot();
       ns.root = ns.snapshot_root;
     }
     auto physical =
@@ -1513,9 +1534,10 @@ public:
   }
 
 private:
-  void CheckBranchRoot() const {
-    if (ResolveSnapshotPath(directory_ns->root, false) !=
-        directory_ns->snapshot_root) {
+  void CheckDirectoryRoot() const {
+    if (!directory_ns->relative_root.empty() &&
+        ResolveSnapshotPath(directory_ns->relative_root, false) !=
+            directory_ns->snapshot_root) {
       throw CatalogException("Lance directory attachment changed location");
     }
   }
@@ -1598,10 +1620,10 @@ private:
     // Relative directory attachments keep their spelling for catalog output.
     // Never let a change of working directory redirect a reference lookup or
     // silently select a different table later in the search path.
-    const bool branch_lookup =
-        directory_ns && branch_lookup_context == transaction.context.get();
-    if (branch_lookup) {
-      CheckBranchRoot();
+    const bool directory_ddl = directory_ns && DirectoryDDLLookupContext() ==
+                                                   transaction.context.get();
+    if (directory_ddl) {
+      CheckDirectoryRoot();
     }
     auto at_clause = lookup_info.GetAtClause();
     if (directory_ns && at_clause &&
@@ -1718,7 +1740,7 @@ private:
       if (!entry) {
         // A directory match already won the search path. Treating an open
         // failure as a miss could alter a different table with the same name.
-        if (branch_lookup) {
+        if (directory_ddl) {
           throw IOException("Failed to open Lance directory table '%s'%s",
                             backend_name.GetIdentifierName(),
                             LanceFormatErrorSuffix());
@@ -2673,12 +2695,24 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
   string api_key_override;
 
   if (!is_rest_namespace) {
-    auto root = FileSystem::GetFileSystem(context).ExpandPath(attach_path);
+    auto &fs = FileSystem::GetFileSystem(context);
+    auto root = fs.ExpandPath(attach_path);
     vector<string> option_keys;
     vector<string> option_values;
     string open_root;
     ResolveLanceDirectoryStorageOptions(context, root, open_root, option_keys,
                                         option_values);
+
+    // Resolve relative directories once. A change of working directory
+    // between reserving a write and opening the dataset must not redirect it.
+    // Leave URI spelling and statement-time symlink resolution intact.
+    directory_ns = make_shared_ptr<LanceDirectoryNamespaceConfig>();
+    directory_ns->snapshot_root = ResolveSnapshotPath(open_root, false);
+    if (!fs.IsPathAbsolute(open_root) &&
+        fs.IsPathAbsolute(directory_ns->snapshot_root)) {
+      directory_ns->relative_root = std::move(open_root);
+      open_root = directory_ns->snapshot_root;
+    }
 
     string list_error;
     vector<string> discovered_tables;
@@ -2689,10 +2723,6 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
           "Failed to list tables from Lance directory namespace: " +
           list_error);
     }
-    directory_ns = make_shared_ptr<LanceDirectoryNamespaceConfig>();
-    // Bind a relative historical locator at ATTACH. Resolve symlinks when
-    // binding each statement and retain the original URI for catalog output.
-    directory_ns->snapshot_root = ResolveSnapshotPath(open_root, false);
     directory_ns->root = std::move(open_root);
     directory_ns->option_keys = std::move(option_keys);
     directory_ns->option_values = std::move(option_values);

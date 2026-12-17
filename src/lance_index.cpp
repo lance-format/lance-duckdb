@@ -17,6 +17,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_create_index.hpp"
 
 #include "lance_common.hpp"
@@ -78,11 +79,6 @@ static bool ConsumeKeyword(string &sql, const string &keyword) {
   }
   sql = TrimCopy(trimmed.substr(keyword.size()));
   return true;
-}
-
-static bool IsIdentChar(char c) {
-  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-         c == '.';
 }
 
 static bool LanceFieldPathSegmentNeedsQuoting(const string &segment) {
@@ -825,6 +821,26 @@ LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
                              names);
 }
 
+static LanceTableEntry &LookupIndexTable(ClientContext &context,
+                                         const QualifiedName &name) {
+  // DuckDB's TABLE_ENTRY lookup also returns views.
+  auto &entry = LookupLanceDDLTarget(context, name);
+  auto *table = dynamic_cast<LanceTableEntry *>(&entry);
+  if (!table) {
+    throw BinderException("Index target must be an attached Lance table");
+  }
+  return *table;
+}
+
+static LanceTableEntry &LookupIndexTable(ClientContext &context,
+                                         const string &catalog,
+                                         const string &schema,
+                                         const string &table) {
+  return LookupIndexTable(context,
+                          QualifiedName(Identifier(catalog), Identifier(schema),
+                                        Identifier(table)));
+}
+
 static unique_ptr<FunctionData>
 LanceIndexListTableBind(ClientContext &context, TableFunctionBindInput &input,
                         vector<LogicalType> &return_types,
@@ -846,19 +862,10 @@ LanceIndexListTableBind(ClientContext &context, TableFunctionBindInput &input,
         "__lance_indexes_table catalog/schema/table cannot be empty");
   }
 
-  auto &entry =
-      Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                        QualifiedName(Identifier(catalog), Identifier(schema),
-                                      Identifier(table)));
-  auto &table_entry = entry.Cast<TableCatalogEntry>();
-  auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-  if (!lance_entry) {
-    throw NotImplementedException(
-        "__lance_indexes_table only supports tables backed by Lance");
-  }
+  auto &lance_entry = LookupIndexTable(context, catalog, schema, table);
 
   return BindIndexListSchema(
-      context, LanceResolvedDataset{string(), lance_entry}.Reference(),
+      context, LanceResolvedDataset{string(), &lance_entry}.Reference(),
       return_types, names);
 }
 
@@ -884,7 +891,7 @@ LanceIndexListInitLocal(ExecutionContext &context,
   auto &bind = input.bind_data->Cast<LanceIndexListBindData>();
   shared_ptr<LanceDatasetCacheEntry> pinned;
   void *pending = nullptr;
-  auto target = bind.target.Resolve(context.client);
+  auto target = ResolveLanceIndexTarget(context.client, bind.target);
   if (target.table && !context.client.transaction.IsAutoCommit()) {
     pending = LanceGetPendingIndex(context.client, target.table->catalog,
                                    bind.target.identifier, pinned);
@@ -1151,16 +1158,7 @@ LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
         "__lance_create_index_table index type cannot be empty");
   }
 
-  auto &entry =
-      Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                        QualifiedName(Identifier(catalog), Identifier(schema),
-                                      Identifier(table)));
-  auto &table_entry = entry.Cast<TableCatalogEntry>();
-  auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-  if (!lance_entry) {
-    throw NotImplementedException(
-        "__lance_create_index_table only supports tables backed by Lance");
-  }
+  LookupIndexTable(context, catalog, schema, table);
 
   return_types = {LogicalType::BIGINT};
   names = {"Count"};
@@ -1231,16 +1229,7 @@ LanceDropIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
         "__lance_drop_index_table index name cannot be empty");
   }
 
-  auto &entry =
-      Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                        QualifiedName(Identifier(catalog), Identifier(schema),
-                                      Identifier(table)));
-  auto &table_entry = entry.Cast<TableCatalogEntry>();
-  auto *lance_entry = dynamic_cast<LanceTableEntry *>(&table_entry);
-  if (!lance_entry) {
-    throw NotImplementedException(
-        "__lance_drop_index_table only supports tables backed by Lance");
-  }
+  LookupIndexTable(context, catalog, schema, table);
 
   return_types = {LogicalType::BIGINT};
   names = {"Count"};
@@ -1323,16 +1312,7 @@ GetIndexTarget(ClientContext &context, const LanceIndexDdlBindData &bind) {
   if (!bind.target_is_table) {
     return nullptr;
   }
-  auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY,
-                                  QualifiedName(Identifier(bind.catalog),
-                                                Identifier(bind.schema),
-                                                Identifier(bind.table)));
-  auto *table =
-      dynamic_cast<LanceTableEntry *>(&entry.Cast<TableCatalogEntry>());
-  if (!table) {
-    throw BinderException("Index target is no longer an attached Lance table");
-  }
-  return table;
+  return &LookupIndexTable(context, bind.catalog, bind.schema, bind.table);
 }
 
 template <class MUTATION>
@@ -1620,25 +1600,6 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
   }
 };
 
-static bool TryParseIdentifier(const string &sql, string &out_ident,
-                               idx_t &out_consumed) {
-  out_ident.clear();
-  out_consumed = 0;
-  if (sql.empty()) {
-    return false;
-  }
-  idx_t i = 0;
-  while (i < sql.size() && IsIdentChar(sql[i])) {
-    i++;
-  }
-  if (i == 0) {
-    return false;
-  }
-  out_ident = sql.substr(0, i);
-  out_consumed = i;
-  return true;
-}
-
 static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
                                                   const string &query) {
   auto trimmed = TrimTrailingSemicolons(query);
@@ -1659,7 +1620,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
 
     string index_name;
     idx_t consumed = 0;
-    if (!TryParseIdentifier(rest, index_name, consumed)) {
+    if (!TryParseLanceIdentifier(rest, index_name, consumed)) {
       return ParserExtensionParseResult("CREATE INDEX requires an index name");
     }
     rest = TrimCopy(rest.substr(consumed));
@@ -1682,11 +1643,9 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       rest = TrimCopy(rest.substr(lit_consumed));
       target_is_path = true;
     } else {
-      string ident;
-      if (!TryParseIdentifier(rest, ident, consumed)) {
+      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
         return ParserExtensionParseResult("CREATE INDEX requires ON <dataset>");
       }
-      target_sql = ident;
       rest = TrimCopy(rest.substr(consumed));
     }
 
@@ -1708,7 +1667,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       return ParserExtensionParseResult();
     }
     string index_type;
-    if (!TryParseIdentifier(rest, index_type, consumed)) {
+    if (!TryParseLanceIdentifier(rest, index_type, consumed)) {
       return ParserExtensionParseResult("CREATE INDEX requires USING <type>");
     }
     rest = TrimCopy(rest.substr(consumed));
@@ -1756,7 +1715,7 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
 
     string index_name;
     idx_t consumed = 0;
-    if (!TryParseIdentifier(rest, index_name, consumed)) {
+    if (!TryParseLanceIdentifier(rest, index_name, consumed)) {
       return ParserExtensionParseResult("DROP INDEX requires an index name");
     }
     rest = TrimCopy(rest.substr(consumed));
@@ -1779,11 +1738,9 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       rest = TrimCopy(rest.substr(lit_consumed));
       target_is_path = true;
     } else {
-      string ident;
-      if (!TryParseIdentifier(rest, ident, consumed)) {
+      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
         return ParserExtensionParseResult();
       }
-      target_sql = ident;
       rest = TrimCopy(rest.substr(consumed));
     }
 
@@ -1833,11 +1790,9 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       rest = TrimCopy(rest.substr(lit_consumed));
       target_is_path = true;
     } else {
-      string ident;
-      if (!TryParseIdentifier(rest, ident, consumed)) {
+      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
         return ParserExtensionParseResult();
       }
-      target_sql = ident;
       rest = TrimCopy(rest.substr(consumed));
     }
 
@@ -1867,9 +1822,12 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
   optional_ptr<QualifiedName> qname;
   QualifiedName parsed;
   if (!parse_data->target_is_path) {
-    parsed = QualifiedName::Parse(parse_data->target_sql);
-    auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, parsed)
-                      .Cast<TableCatalogEntry>();
+    string error;
+    if (!QualifiedName::TryParse(parse_data->target_sql, parsed, error)) {
+      throw ParserException(error);
+    }
+    Binder::BindSchemaOrCatalog(context, parsed);
+    auto &entry = LookupIndexTable(context, parsed);
     if (parse_data->kind != LanceIndexStmtKind::Show) {
       StatementProperties properties;
       properties.RegisterDBModify(
