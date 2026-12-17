@@ -49,18 +49,18 @@ FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FL
 ----
 0
 
-# Contradictory fast_search = true with use_index = false must fail cleanly.
-statement error
+# fast_search = true follows Lance's Scanner::fast_search() and re-enables index usage even with use_index = false.
+query I
 SELECT count(*)
 FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], k = 5, fast_search = true, use_index = false);
 ----
-fast_search=true cannot be combined with use_index=false
+0
 
-statement error
+query I
 SELECT count(*)
 FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
 ----
-fast_search=true cannot be combined with use_index=false
+0
 
 # Build vector and FTS indexes on initial fragment (ids 0..31), then append unindexed rows (ids 100..101).
 statement ok
@@ -77,27 +77,36 @@ COPY (
   SELECT 101::BIGINT AS id, 'orchid' AS body, [101.0, 0.0, 0.0, 0.0]::FLOAT[4] AS vec
 ) TO '{TEST_DIR}/fast_search.lance' (FORMAT lance, mode 'append');
 
-# With fast_search = true, unindexed appended rows (100, 101) are skipped.
-query I
-SELECT count(*)
-FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true)
-WHERE id >= 100;
+# With fast_search = true, indexed hits are returned and unindexed appended rows (100, 101) are skipped.
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true);
 ----
-0
+[30, 31]
 
-query I
-SELECT count(*)
-FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 50, fast_search = true)
-WHERE id >= 100;
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
 ----
-0
+[30, 31]
 
-query I
-SELECT count(*)
-FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = true)
-WHERE id >= 100;
+query III
+SELECT count(*), min(id), max(id)
+FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 50, fast_search = true);
 ----
-0
+16	0	15
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE id >= 100)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = true);
+----
+true	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE id >= 100)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = true, use_index = false);
+----
+true	0
 
 # With fast_search = false (default), unindexed appended rows (100, 101) are found.
 query T
@@ -176,12 +185,17 @@ INSERT INTO fs_ns.main.docs VALUES
   (100, [100.0, 0.0, 0.0, 0.0]::FLOAT[4]),
   (101, [101.0, 0.0, 0.0, 0.0]::FLOAT[4]);
 
-query I
-SELECT count(*)
-FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true)
-WHERE id >= 100;
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true);
 ----
-0
+[30, 31]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+[30, 31]
 
 query T
 SELECT list(id ORDER BY id)

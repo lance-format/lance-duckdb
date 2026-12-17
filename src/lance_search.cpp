@@ -66,22 +66,14 @@ struct LanceQueryVector {
   }
 };
 
-static bool ParseFastSearchOption(const TableFunctionBindInput &input,
-                                  bool has_vector, bool use_index,
-                                  const char *function_name) {
-  bool fast_search = false;
+static bool ParseFastSearchOption(const TableFunctionBindInput &input) {
   auto fast_search_named = input.named_parameters.find("fast_search");
   if (fast_search_named != input.named_parameters.end() &&
       !fast_search_named->second.IsNull()) {
-    fast_search = fast_search_named->second.DefaultCastAs(LogicalType::BOOLEAN)
-                      .GetValue<bool>();
+    return fast_search_named->second.DefaultCastAs(LogicalType::BOOLEAN)
+        .GetValue<bool>();
   }
-  if (has_vector && !use_index && fast_search) {
-    throw InvalidInputException(
-        "%s: fast_search=true cannot be combined with use_index=false",
-        function_name);
-  }
-  return fast_search;
+  return false;
 }
 
 static bool TryLanceExplainKnn(
@@ -860,8 +852,7 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
         use_index_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
-  result->fast_search = ParseFastSearchOption(input, true, result->use_index,
-                                              "lance_vector_search");
+  result->fast_search = ParseFastSearchOption(input);
 
   auto version = BindSearchVersion(input);
   auto target = ResolveSearchDataset(context, input.inputs[0],
@@ -1715,7 +1706,7 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
         prefilter_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
-  result->fast_search = ParseFastSearchOption(input, false, true, "lance_fts");
+  result->fast_search = ParseFastSearchOption(input);
 
   auto version = BindSearchVersion(input);
   auto target = ResolveSearchDataset(context, input.inputs[0], "lance_fts",
@@ -1913,8 +1904,7 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
         use_index_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
-  result->fast_search = ParseFastSearchOption(input, true, result->use_index,
-                                              "lance_hybrid_search");
+  result->fast_search = ParseFastSearchOption(input);
 
   auto alpha_named = input.named_parameters.find("alpha");
   if (alpha_named != input.named_parameters.end() &&
