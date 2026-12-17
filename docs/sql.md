@@ -374,6 +374,47 @@ Filter semantics:
 - If `prefilter=true`, prefilterable filters must be pushed down, otherwise the query fails with an error.
 - `WHERE` predicates push down for both dataset paths and attached namespace tables. Delegated searches send pushed predicates to `query_table`. Direct searches apply them to the selected Lance dataset.
 
+#### Measure indexed recall
+
+Use exact search as the baseline when tuning an index. Run the example below in
+an empty directory after loading the Lance extension. It builds an `IVF_FLAT`
+index that uses `l2`, the same distance metric that exact search uses for these
+floating-point vectors.
+
+```sql
+COPY (
+  WITH points AS (
+    SELECT i AS id, i // 256 AS cluster, 10 + (i % 256) / 256.0 AS r
+    FROM range(1024) AS rows(i)
+  )
+  SELECT id, [if(cluster < 2, r, -r), if(cluster % 2 = 0, r, -r)]::FLOAT[2] AS vec
+  FROM points
+) TO 'recall-demo.lance' (FORMAT lance);
+
+CREATE INDEX recall_demo_idx ON 'recall-demo.lance' (vec)
+USING IVF_FLAT WITH (num_partitions = 4, metric_type = 'l2');
+
+WITH exact AS (
+  SELECT id FROM lance_vector_search(
+    'recall-demo.lance', 'vec', [0.0007, -0.0003]::FLOAT[2],
+    k = 20, use_index = false
+  )
+), approximate AS (
+  SELECT id FROM lance_vector_search(
+    'recall-demo.lance', 'vec', [0.0007, -0.0003]::FLOAT[2],
+    k = 20, nprobs = 2
+  )
+)
+SELECT count(*)::DOUBLE / (SELECT count(*) FROM exact) AS recall_at_20
+FROM exact
+JOIN approximate USING (id);
+```
+
+`recall_at_20` is the fraction of the exact top 20 returned by the indexed
+search. For example, 15 shared IDs give a recall of 0.75. Try different
+`nprobs` values with the same query and compare recall and latency before
+choosing a setting for your workload.
+
 #### Stable row IDs after compaction
 
 With Lance 14.0.3, a search on a dataset path, URI or versioned directory table can return fewer than `k` live
