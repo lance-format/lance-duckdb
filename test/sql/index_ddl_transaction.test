@@ -277,3 +277,79 @@ query I observer
 SELECT count(*) FROM idx.other;
 ----
 2
+
+# A migration may repeat a full-text or vector index definition in BEGIN.
+# Only actual creation requires BTREE.
+statement ok writer
+CREATE TABLE idx.docs AS SELECT 'document' AS body, [i, 1]::FLOAT[2] AS vec
+FROM range(512) t(i);
+
+statement ok writer
+CREATE INDEX by_body ON idx.docs (body) USING INVERTED;
+
+statement ok writer
+CREATE INDEX by_vec ON idx.docs (vec) USING IVF_FLAT WITH (num_partitions=1);
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX IF NOT EXISTS by_body ON idx.docs (body) USING INVERTED WITH (replace=true);
+
+statement ok writer
+CREATE INDEX IF NOT EXISTS by_vec ON idx.docs (vec) USING IVF_FLAT WITH (num_partitions=1);
+
+statement ok writer
+INSERT INTO idx.other VALUES (11);
+
+statement ok writer
+COMMIT;
+
+query I observer
+SELECT count(*) FROM idx.other WHERE id = 11;
+----
+1
+
+statement ok writer
+BEGIN;
+
+statement error writer
+CREATE INDEX IF NOT EXISTS missing ON idx.docs (body) USING INVERTED;
+----
+only BTREE creation
+
+statement ok writer
+ROLLBACK;
+
+statement ok writer
+BEGIN;
+
+statement error writer
+CREATE INDEX by_body ON idx.docs (body) USING INVERTED;
+----
+only BTREE creation
+
+statement ok writer
+ROLLBACK;
+
+statement ok writer
+BEGIN;
+
+statement error writer
+CREATE INDEX IF NOT EXISTS by_vec ON idx.docs (vec) USING IVF_FLAT WITH (num_sub_vectors=4);
+----
+IVF_FLAT does not accept option 'num_sub_vectors'
+
+statement ok writer
+ROLLBACK;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.docs');
+----
+3
+
+query TTTIT observer
+SHOW INDEXES ON idx.docs;
+----
+by_body	Inverted	body	512	<REGEX>:.*
+by_vec	IVF_FLAT	vec	512	<REGEX>:.*
