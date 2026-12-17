@@ -1002,6 +1002,13 @@ static bool TryExtractRuntimeTakeRowIds(const Expression &expr,
   return true;
 }
 
+// A point lookup would replace the sample. Keep the predicate so DuckDB
+// filters the sampled rows, even when it only needs the ID for filtering.
+static bool CanPushDownRowIdLookup(const LogicalGet &get,
+                                   const LanceScanBindData &bind) {
+  return !get.extra_info.sample_options && !bind.UsesNamespaceQuery();
+}
+
 static void
 LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
                            FunctionData *bind_data,
@@ -1150,7 +1157,8 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
     if (!expr || expr->HasParameter() || expr->IsVolatile()) {
       continue;
     }
-    if (!scan_bind.UsesNamespaceQuery() && scan_bind.take_row_ids.empty()) {
+    if (CanPushDownRowIdLookup(get, scan_bind) &&
+        scan_bind.take_row_ids.empty()) {
       vector<uint64_t> take_row_ids;
       if (try_extract_rowids(*expr, take_row_ids) && !take_row_ids.empty()) {
         scan_bind.take_row_ids = std::move(take_row_ids);
@@ -3181,7 +3189,7 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
       return op;
     }
     auto &scan_bind = get.bind_data->Cast<LanceScanBindData>();
-    if (scan_bind.UsesNamespaceQuery()) {
+    if (!CanPushDownRowIdLookup(get, scan_bind)) {
       return op;
     }
 
@@ -3275,7 +3283,7 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
     return op;
   }
   auto &scan_bind = get.bind_data->Cast<LanceScanBindData>();
-  if (scan_bind.UsesNamespaceQuery()) {
+  if (!CanPushDownRowIdLookup(get, scan_bind)) {
     return op;
   }
 
@@ -3650,6 +3658,11 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
     if (scan_bind.UsesNamespaceQuery()) {
       return bail(
           "Lance exec pushdown: namespace query_table scans not supported");
+    }
+    // Exec IR has no sampling step. Replacing the scan would aggregate
+    // the entire dataset instead of the sample.
+    if (scan_get.extra_info.sample_options) {
+      return bail("Lance exec pushdown: sampled scans are not supported");
     }
     // A join filters this scan at runtime (JoinFilterPushdownOptimizer), often
     // down to a few rows. The exec plan is fixed before the join's build side
