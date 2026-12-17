@@ -436,6 +436,12 @@ static void LanceMaintenanceFunc(ClientContext &context,
     lance_free_string(metrics_ptr);
   }
 
+  if (target.table && target.table->IsNamespaceBacked()) {
+    const auto &relative_uri = target.table->NamespaceConfig().relative_uri;
+    if (!relative_uri.empty()) {
+      display_uri = relative_uri;
+    }
+  }
   output.data[0].Append(Value(op_name));
   output.data[1].Append(Value(display_uri));
   output.data[2].Append(Value(metrics_json));
@@ -629,11 +635,6 @@ static bool ConsumeKeyword(string &sql, const string &keyword) {
   }
   sql = TrimCopy(trimmed.substr(keyword.size()));
   return true;
-}
-
-static bool IsIdentChar(char c) {
-  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-         c == '.';
 }
 
 static bool StartsWithQuotedString(const string &sql) {
@@ -937,32 +938,6 @@ static bool TryParseIntegerLiteral(const string &value, int64_t &out) {
   }
 }
 
-static bool TryParseIdentifier(const string &sql, string &out_ident,
-                               idx_t &out_consumed, bool table_name = false) {
-  out_ident.clear();
-  out_consumed = 0;
-  if (sql.empty()) {
-    return false;
-  }
-  idx_t i = 0;
-  bool quoted = false;
-  for (; i < sql.size(); i++) {
-    if (table_name && sql[i] == '"') {
-      quoted = !quoted;
-    } else if (!quoted && !IsIdentChar(sql[i]) &&
-               !(table_name && (static_cast<unsigned char>(sql[i]) >= 128 ||
-                                sql[i] == '$'))) {
-      break;
-    }
-  }
-  if (i == 0 || quoted || (table_name && sql[i - 1] == '.')) {
-    return false;
-  }
-  out_ident = sql.substr(0, i);
-  out_consumed = i;
-  return true;
-}
-
 struct LanceMaintenanceParseData final : public ParserExtensionParseData {
   explicit LanceMaintenanceParseData(LanceMaintenanceStmtKind kind_p)
       : kind(kind_p) {}
@@ -1046,7 +1021,7 @@ static bool TryParseTarget(string &rest, bool &target_is_path,
   }
 
   string ident;
-  if (!TryParseIdentifier(rest, ident, consumed, true)) {
+  if (!TryParseLanceIdentifier(rest, ident, consumed, true)) {
     out_error = "expected dataset path or table identifier";
     return false;
   }
@@ -1154,7 +1129,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     if (ConsumeKeyword(rest, "index")) {
       string index_name;
       idx_t consumed = 0;
-      if (!TryParseIdentifier(rest, index_name, consumed)) {
+      if (!TryParseLanceIdentifier(rest, index_name, consumed)) {
         return ParserExtensionParseResult("ALTER INDEX requires an index name");
       }
       rest = TrimCopy(rest.substr(consumed));

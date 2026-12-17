@@ -16,6 +16,11 @@ enum class LanceResolvePolicy : uint8_t {
 
 enum class LanceVersionScope : uint8_t { DIRECTORY, ALL_NAMESPACES };
 
+// A matched directory table that fails to open must not redirect DDL to
+// the next table on DuckDB's search path.
+CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
+                                   const QualifiedName &name);
+
 CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
                                       const QualifiedName &name);
 
@@ -48,6 +53,10 @@ struct LanceResolvedDataset {
                                                      string &display_uri,
                                                      bool *cache_hit) const;
 };
+
+LanceResolvedDataset
+ResolveLanceIndexTarget(ClientContext &context,
+                        const LanceDatasetReference &target);
 
 LanceResolvedDataset
 ResolveLanceDataset(ClientContext &context, const Value &input,

@@ -1,0 +1,178 @@
+# name: test/sql/index_ddl_quoted.test
+# description: Resolve quoted index targets consistently across statements and transactions
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/index_quoted' AS qidx (TYPE LANCE);
+
+statement ok
+CREATE TABLE qidx.main.sales AS SELECT 1 AS id;
+
+statement ok
+CREATE TABLE qidx.main."sales.q1" AS SELECT 2 AS id;
+
+# The two-part and fully qualified targets share a pending index.
+statement ok
+BEGIN;
+
+statement ok
+CREATE INDEX by_id ON qidx."sales.q1" (id) USING BTREE;
+
+query TTTIT
+SHOW INDEXES FROM "qidx"."main"."sales.q1";
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+query TTTIT observer
+SHOW INDEXES ON qidx.main."sales.q1";
+----
+
+statement ok
+ROLLBACK;
+
+query TTTIT
+SHOW INDEXES ON qidx."sales.q1";
+----
+
+statement ok
+CREATE INDEX by_id ON "qidx"."main"."sales.q1" (id) USING BTREE;
+
+statement ok
+CREATE INDEX IF NOT EXISTS by_id ON qidx."sales.q1" (id) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/index_quoted/sales.q1.lance';
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+query TTTIT
+SHOW INDEXES ON qidx.main.sales;
+----
+
+# A temporary view wins name resolution even when a Lance table exists.
+statement ok
+USE qidx;
+CREATE TEMP VIEW "sales.q1" AS SELECT 10 AS id;
+
+query I
+SELECT id FROM "sales.q1";
+----
+10
+
+statement error
+SHOW INDEXES ON "sales.q1";
+----
+Index target must be an attached Lance table
+
+statement error
+CREATE INDEX other_idx ON "sales.q1" (id) USING BTREE;
+----
+Index target must be an attached Lance table
+
+statement error
+DROP INDEX by_id ON "sales.q1";
+----
+Index target must be an attached Lance table
+
+statement ok
+DROP VIEW "sales.q1";
+USE memory;
+
+# Dollar-quoted strings are not identifiers, even if a matching table exists.
+statement ok
+CREATE TABLE qidx.main."$$sales$$" AS SELECT 3 AS id;
+
+statement ok
+CREATE INDEX keep_idx ON qidx.main."$$sales$$" (id) USING BTREE;
+
+statement error
+DROP INDEX keep_idx ON qidx.main.$$sales$$;
+----
+Parser Error
+
+query TTTIT
+SHOW INDEXES ON qidx.main."$$sales$$";
+----
+keep_idx	BTree	id	1	<REGEX>:.*
+
+# Malformed or ambiguous references must not drop the existing index.
+# query() passes the full string to DuckDB's parser, including chr(0).
+statement error
+SELECT * FROM query('DROP INDEX by_id ON qidx.main."sales.q1' || chr(0) || 'extra"');
+----
+Lance identifiers cannot contain NUL bytes
+
+statement error
+DROP INDEX by_id ON qidx.."sales.q1";
+----
+Zero-length identifier
+
+statement error
+DROP INDEX by_id ON qidx.main."sales.q1".;
+----
+Parser Error
+
+statement error
+DROP INDEX by_id ON qidx.main."sales.q1;
+----
+Parser Error
+
+statement ok
+CREATE SCHEMA memory.qidx;
+
+statement error
+DROP INDEX by_id ON qidx."sales.q1";
+----
+Ambiguous reference to catalog or schema
+
+query TTTIT
+SHOW INDEXES ON qidx.main."sales.q1";
+----
+by_id	BTree	id	1	<REGEX>:.*
+
+query I
+SELECT max(version) FROM lance_versions('qidx.main."sales.q1"');
+----
+2
+
+statement ok
+DROP INDEX by_id ON qidx.main."sales.q1";
+
+statement ok
+DROP INDEX IF EXISTS by_id ON "qidx"."main"."sales.q1";
+
+statement ok
+DETACH qidx;
+
+# The semicolon belongs to the escaped catalog identifier.
+statement ok
+ATTACH '{TEST_DIR}/index_quoted' AS "qa""; 数据" (TYPE LANCE);
+
+query TTTIT
+SHOW INDEXES ON "qa""; 数据".main."sales.q1";
+----
+
+query I
+SELECT max(version) FROM lance_versions('"qa""; 数据".main."sales.q1"');
+----
+3
+
+statement ok
+CREATE TABLE "qa""; 数据".main."docs-2026" AS SELECT 3 AS id;
+
+statement ok
+CREATE INDEX docs_idx ON "qa""; 数据".main."docs-2026" (id) USING BTREE;
+SELECT 42;
+
+query TTTIT
+SHOW INDEXES ON "qa""; 数据".main."docs-2026";
+----
+docs_idx	BTree	id	1	<REGEX>:.*
+
+statement ok
+DROP INDEX docs_idx ON "qa""; 数据".main."docs-2026";
+
+statement ok
+DETACH "qa""; 数据";

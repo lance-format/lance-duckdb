@@ -69,6 +69,8 @@ struct LanceNamespaceTableConfig {
   string api_key_override;
   string headers_tsv;
   string display_uri;
+  // Original relative spelling for SQL output only. Never use it for I/O.
+  string relative_uri;
 
   bool IsDirectory() const { return kind == LanceNamespaceKind::Directory; }
   bool IsRest() const { return kind == LanceNamespaceKind::Rest; }
