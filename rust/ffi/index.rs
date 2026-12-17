@@ -591,17 +591,23 @@ fn dataset_create_index_inner(
         }
     };
 
-    if stage && index_type_norm != "BTREE" {
-        return Err(FfiError::new(
+    let if_not_exists = if_clause != 0;
+    let unsupported_stage = stage && index_type_norm != "BTREE";
+    let staging_error = || {
+        FfiError::new(
             ErrorCode::DatasetCreateIndex,
             "only BTREE creation is supported in explicit Lance transactions",
-        ));
+        )
+    };
+    // Only IF NOT EXISTS can avoid creation. Reject other unsupported
+    // requests before reading the manifest.
+    if unsupported_stage && !if_not_exists {
+        return Err(staging_error());
     }
     let canonical_columns = canonicalize_index_columns(handle.dataset.schema(), &columns)?;
 
     let (lance_index_type, params) = build_index_params(&index_type_norm, params_json.as_deref())?;
 
-    let if_not_exists = if_clause != 0;
     if if_not_exists && index_name.is_none() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -636,6 +642,10 @@ fn dataset_create_index_inner(
         )? {
             return Ok(outcome);
         }
+    }
+
+    if unsupported_stage {
+        return Err(staging_error());
     }
 
     let transaction = run_with_large_stack(move || {
