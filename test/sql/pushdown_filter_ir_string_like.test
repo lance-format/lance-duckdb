@@ -1,0 +1,142 @@
+# name: test/sql/pushdown_filter_ir_string_like.test
+# description: Filter IR pushdown for VARCHAR contains(), prefix/suffix/^@, and NOT LIKE (!~~)
+# group: [sql]
+
+require lance
+
+statement ok
+PRAGMA threads=1;
+
+statement ok
+COPY (
+  SELECT * FROM (VALUES
+    (1::BIGINT, 'blue'::VARCHAR,  'puppy fox'::VARCHAR, [0.1, 0.0, 0.0, 0.0]::FLOAT[4], ['red', 'blue']::VARCHAR[],   [1, 2]::BIGINT[]),
+    (2::BIGINT, 'black'::VARCHAR, 'puppy dog'::VARCHAR, [0.2, 0.0, 0.0, 0.0]::FLOAT[4], ['blue', 'green']::VARCHAR[], [2, 3]::BIGINT[]),
+    (3::BIGINT, 'green'::VARCHAR, 'puppy fox'::VARCHAR, [0.3, 0.0, 0.0, 0.0]::FLOAT[4], ['green']::VARCHAR[],         [3]::BIGINT[]),
+    (4::BIGINT, 'a_c'::VARCHAR,   'puppy cat'::VARCHAR, [0.4, 0.0, 0.0, 0.0]::FLOAT[4], ['red']::VARCHAR[],           [1, 3]::BIGINT[]),
+    (5::BIGINT, 'aXc'::VARCHAR,   'puppy fox'::VARCHAR, [0.5, 0.0, 0.0, 0.0]::FLOAT[4], []::VARCHAR[],                []::BIGINT[]),
+    (6::BIGINT, NULL::VARCHAR,    'puppy fox'::VARCHAR, [0.6, 0.0, 0.0, 0.0]::FLOAT[4], ['red']::VARCHAR[],           [2]::BIGINT[])
+  ) t(id, tag, text, vec, tags, nums)
+) TO '{TEST_DIR}/pushdown_filter_ir_string_like.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+CREATE INDEX repro_text_idx ON '{TEST_DIR}/pushdown_filter_ir_string_like.lance' (text) USING INVERTED;
+
+# ------------------------------------------------------------------
+# contains(LIST, elem) must not be mis-encoded as string contains(Utf8, Utf8)
+# ------------------------------------------------------------------
+
+query I
+SELECT id
+FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance'
+WHERE contains(tags, 'green')
+LIMIT 1;
+----
+2
+
+query I
+SELECT id
+FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance'
+WHERE contains(nums, 2)
+LIMIT 1;
+----
+1
+
+# VARCHAR contains() continues to push down as a required prefilter
+query I
+SELECT id
+FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 2, prefilter = true)
+WHERE contains(tag, 'lu')
+ORDER BY id;
+----
+1
+
+# ------------------------------------------------------------------
+# prefix / suffix / ^@ pushed down across search prefilter and plain scan
+# ------------------------------------------------------------------
+
+# LIKE 'bl%' -> DuckDB rewrites to prefix(tag, 'bl')
+query I
+SELECT id
+FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 2, prefilter = true)
+WHERE tag LIKE 'bl%'
+ORDER BY id;
+----
+1
+2
+
+# LIKE '%ck' -> DuckDB rewrites to suffix(tag, 'ck'); also exercises lance_vector_search prefilter path
+query I
+SELECT id
+FROM lance_vector_search('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'vec', [0.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 1, prefilter = true, use_index = false)
+WHERE tag LIKE '%ck'
+ORDER BY id;
+----
+2
+
+# Operator '^@' is DuckDB's canonical name for starts_with
+query I
+SELECT id
+FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 2, prefilter = true)
+WHERE tag ^@ 'bl'
+ORDER BY id;
+----
+1
+2
+
+# Plain scan pushes suffix LIKE so LIMIT/OFFSET pushdown stays enabled
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance' WHERE tag LIKE '%ck' LIMIT 1;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Limit Offset Pushdown": "true"[\s\S]*
+
+# ------------------------------------------------------------------
+# NOT LIKE (!~~) preserves NULL semantics and pushes down
+# ------------------------------------------------------------------
+
+# Row 6 has tag = NULL and must be excluded
+query I
+SELECT id
+FROM lance_fts('{TEST_DIR}/pushdown_filter_ir_string_like.lance', 'text', 'puppy', k = 6, prefilter = true)
+WHERE tag NOT LIKE 'a%c'
+ORDER BY id;
+----
+1
+2
+3
+
+# The first two rows fail the predicate and the NULL row must stay excluded.
+query I rowsort
+SELECT id FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance'
+WHERE tag NOT LIKE 'b%' LIMIT 4;
+----
+3
+4
+5
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance' WHERE tag NOT LIKE 'a%c' LIMIT 1;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Limit Offset Pushdown": "true"[\s\S]*
+
+# The outer OFFSET skips the only possible row from the inner LIMIT.
+query I
+SELECT id FROM (
+    SELECT id, tag FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance' LIMIT 1
+) t
+WHERE prefix(tag, 'bl')
+LIMIT 3 OFFSET 1;
+----
+
+# Apply the entire OR before LIMIT. Without ORDER BY any matching id is valid.
+query I
+SELECT id FROM (
+    SELECT id, tag FROM '{TEST_DIR}/pushdown_filter_ir_string_like.lance'
+) t
+WHERE id >= 2
+  AND (tag NOT LIKE 'b%k' OR like_escape(tag, 'gr%', E'\\'))
+LIMIT 1;
+----
+<REGEX>:[345]
