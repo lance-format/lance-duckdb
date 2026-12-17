@@ -1,0 +1,325 @@
+# name: test/sql/maintenance_read_only.test
+# description: Read-only transactions can preview attached maintenance but cannot change history or policy
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/maintenance_read_only' AS maint (TYPE LANCE);
+
+statement ok
+CREATE TABLE maint.main.t AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO maint.main.t VALUES (2);
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+query TT
+SHOW MAINTENANCE ON maint.main.t;
+----
+enabled	false
+
+query TTT
+VACUUM LANCE maint.main.t WITH (versions = [1], dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"old_versions":1[,}].*
+
+statement error
+VACUUM LANCE maint.main.t WITH (versions = [1]);
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+# Reopen to check the persisted history after rollback.
+
+statement ok
+DETACH maint;
+
+statement ok
+ATTACH '{TEST_DIR}/maintenance_read_only' AS maint (TYPE LANCE);
+
+query I
+SELECT id FROM maint.main.t AT (VERSION => 1);
+----
+1
+
+query I
+SELECT id FROM maint.main.t ORDER BY id;
+----
+1
+2
+
+# A string can resolve to the same attached table. Both spellings and a
+# prepared call must observe DuckDB's single-database write rule.
+foreach target maint.main.t 'maint.main.t'
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE other_db_write (id INTEGER);
+
+statement error
+VACUUM LANCE {target} WITH (versions = [1]);
+----
+single transaction can only write to a single attached database
+
+statement ok
+ROLLBACK;
+
+endloop
+
+statement ok
+PREPARE cleanup AS SELECT Operation FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}');
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE other_db_write (id INTEGER);
+
+statement error
+EXECUTE cleanup;
+----
+single transaction can only write to a single attached database
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM maint.main.t AT (VERSION => 1);
+----
+1
+
+# A helper must also reserve the database for subsequent writes, even
+# when there are no indexes to optimize.
+statement ok
+BEGIN;
+
+statement ok
+SELECT * FROM __lance_optimize_index('maint.main.t', NULL, '{}');
+
+statement error
+CREATE TABLE other_db_write (id INTEGER);
+----
+single transaction can only write to a single attached database
+
+statement ok
+ROLLBACK;
+
+# All attached writes in one schedule are checked before any cleanup runs.
+statement ok
+ATTACH '{TEST_DIR}/maintenance_second' AS second_db (TYPE LANCE);
+
+statement ok
+CREATE TABLE second_db.t AS SELECT 10 AS id;
+
+statement ok
+INSERT INTO second_db.t VALUES (20);
+
+statement error
+SELECT * FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}')
+UNION ALL
+SELECT * FROM __lance_cleanup_old_versions('second_db.main.t', '{"versions":[1]}');
+----
+single transaction can only write to a single attached database
+
+statement error
+WITH RECURSIVE r(n) AS (
+  SELECT 1 FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}')
+  UNION ALL
+  SELECT n+1 FROM r CROSS JOIN __lance_cleanup_old_versions('second_db.main.t', '{"versions":[1]}') WHERE n < 2
+)
+SELECT * FROM r;
+----
+single transaction can only write to a single attached database
+
+query I
+SELECT id FROM maint.main.t AT (VERSION => 1)
+UNION ALL
+SELECT id FROM second_db.t AT (VERSION => 1) ORDER BY id;
+----
+1
+10
+
+# A modifying CTE may be combined with a preview but not a cleanup.
+statement ok
+CREATE TABLE maint.u AS SELECT 1 AS id;
+
+statement ok
+BEGIN;
+
+query IT
+WITH changed AS (INSERT INTO maint.u VALUES (2) RETURNING id)
+SELECT id, Operation FROM changed CROSS JOIN __lance_cleanup_old_versions('maint.main.t', '{"versions":[1],"dry_run":true}');
+----
+2	cleanup
+
+query II
+WITH changed AS (INSERT INTO maint.u VALUES (3) RETURNING id)
+SELECT changed.id, v.x FROM changed LEFT JOIN (VALUES (42)) AS v(x)
+  ON (SELECT Operation FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1],"dry_run":true}')) = 'cleanup';
+----
+3	42
+
+statement ok
+ROLLBACK;
+
+statement error
+WITH changed AS (INSERT INTO maint.u VALUES (2) RETURNING id)
+SELECT * FROM changed CROSS JOIN __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}');
+----
+Multiple writes in a single query involving Lance
+
+statement error
+WITH changed AS (INSERT INTO maint.u VALUES (2) RETURNING id)
+SELECT changed.id, v.x FROM changed LEFT JOIN (VALUES (42)) AS v(x)
+  ON (SELECT Operation FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}')) = 'cleanup';
+----
+Multiple writes in a single query involving Lance
+
+statement error
+WITH changed AS (INSERT INTO maint.u VALUES (2) RETURNING id)
+SELECT changed.id, v.x FROM changed LEFT JOIN (VALUES ('cleanup')) AS v(x)
+  ON v.x = (SELECT Operation FROM __lance_cleanup_old_versions('maint.main.t', '{"versions":[1]}'));
+----
+Multiple writes in a single query involving Lance
+
+query I
+SELECT id FROM maint.main.t AT (VERSION => 1);
+----
+1
+
+query I
+SELECT id FROM maint.u;
+----
+1
+
+# Separate recursive terms can register writes to the same database.
+statement ok
+SET threads = 4;
+
+statement ok
+SET preserve_insertion_order = false;
+
+query I
+WITH RECURSIVE
+  a(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM a CROSS JOIN __lance_optimize_index('maint.main.t', NULL, '{}') WHERE n < 2),
+  b(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM b CROSS JOIN __lance_optimize_index('maint.main.u', NULL, '{}') WHERE n < 2)
+SELECT count(*) FROM (SELECT * FROM a UNION ALL SELECT * FROM b);
+----
+4
+
+statement ok
+RESET preserve_insertion_order;
+
+statement ok
+RESET threads;
+
+statement ok
+VACUUM LANCE maint.main.t WITH (versions = [1]);
+
+query I
+SELECT version FROM lance_versions('maint.main.t');
+----
+2
+
+statement ok
+CREATE INDEX by_id ON maint.main.t (id) USING BTREE;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+OPTIMIZE maint.main.t;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER INDEX by_id ON maint.main.t OPTIMIZE;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE maint.main.t OPTIMIZE INDEXES;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE maint.main.t SET AUTO_CLEANUP WITH (interval = 5, older_than = '1d');
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+# Prepared helpers must respect the transaction at execution.
+
+statement ok
+PREPARE set_policy AS SELECT Operation FROM __lance_set_auto_cleanup('maint.main.t', 5, '1d', NULL, false);
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+EXECUTE set_policy;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+query TT
+SHOW MAINTENANCE ON maint.main.t;
+----
+enabled	false
+
+query T
+EXECUTE set_policy;
+----
+set_auto_cleanup
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE maint.main.t UNSET AUTO_CLEANUP;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+query TT
+SHOW MAINTENANCE ON maint.main.t;
+----
+enabled	true
+interval	5
+older_than	1d
+
+query I
+SELECT max(version) FROM lance_versions('maint.main.t');
+----
+4

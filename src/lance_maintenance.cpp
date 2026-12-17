@@ -7,12 +7,16 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
@@ -20,6 +24,7 @@
 #include "lance_insert.hpp"
 #include "lance_resolver.hpp"
 #include "lance_table_entry.hpp"
+#include "lance_write.hpp"
 #include "lance_write_fence.hpp"
 
 #include <cctype>
@@ -60,6 +65,9 @@ enum class LanceMaintenanceOp : uint8_t {
   AUTO_CLEANUP = 4,
 };
 
+enum class LanceCleanupMode { STANDARD, DELETE_UNVERIFIED, DRY_RUN };
+static LanceCleanupMode GetCleanupMode(const string &options_json);
+
 struct LanceMaintenanceBindData final : public FunctionData {
   LanceMaintenanceBindData(LanceDatasetReference dataset_ref_p,
                            LanceMaintenanceOp op_p, string options_json_p,
@@ -72,10 +80,11 @@ struct LanceMaintenanceBindData final : public FunctionData {
   LanceMaintenanceOp op;
   string options_json;
   string index_name;
+  Identifier write_catalog;
+  bool destructive_cleanup = false;
 
   unique_ptr<FunctionData> Copy() const override {
-    return make_uniq<LanceMaintenanceBindData>(dataset_ref, op, options_json,
-                                               index_name);
+    return make_uniq<LanceMaintenanceBindData>(*this);
   }
 
   bool Equals(const FunctionData &other_p) const override {
@@ -92,6 +101,31 @@ struct LanceMaintenanceGlobalState final : public GlobalTableFunctionState {
 static unique_ptr<GlobalTableFunctionState>
 LanceMaintenanceInitGlobal(ClientContext &, TableFunctionInitInput &) {
   return make_uniq<LanceMaintenanceGlobalState>();
+}
+
+struct LanceMaintenanceState final : public ClientContextState {
+  mutex registration_lock;
+};
+
+static unique_ptr<GlobalTableFunctionState>
+LanceMaintenanceWriteInit(ClientContext &context,
+                          TableFunctionInitInput &input) {
+  // Use the bound catalog at execution. RegisterDBModify during binding would
+  // force a rebind of unqualified prepared targets after USE.
+  auto &data = input.bind_data->Cast<LanceMaintenanceBindData>();
+  auto &db = Catalog::GetCatalog(context, data.write_catalog).GetAttached();
+  if (db.IsReadOnly()) {
+    throw TransactionException(
+        "Cannot run Lance maintenance on a read-only database");
+  }
+  // Independent recursive pipelines can schedule on separate workers.
+  // Serialize transaction promotion on this connection, never the file I/O.
+  auto state = context.registered_state->GetOrCreate<LanceMaintenanceState>(
+      "lance_maintenance_state");
+  lock_guard<mutex> guard(state->registration_lock);
+  context.ActiveTransaction().ModifyDatabase(
+      db, DatabaseModificationType::ALTER_TABLE);
+  return LanceMaintenanceInitGlobal(context, input);
 }
 
 struct LanceRefBindData final : public FunctionData {
@@ -161,11 +195,9 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
     throw BinderException("invalid argument count");
   }
 
-  auto dataset_ref = ResolveLanceDataset(context, input.inputs[0],
-                                         LanceResolvePolicy::FALLBACK_TO_PATH,
-                                         "__lance_maintenance")
-                         .Reference();
-
+  auto target = ResolveLanceDataset(context, input.inputs[0],
+                                    LanceResolvePolicy::FALLBACK_TO_PATH,
+                                    "__lance_maintenance");
   string index_name;
   switch (op) {
   case LanceMaintenanceOp::COMPACT:
@@ -197,9 +229,19 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
   return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,
                   LogicalType::VARCHAR};
   names = {"Operation", "Target", "MetricsJSON"};
-  return make_uniq<LanceMaintenanceBindData>(std::move(dataset_ref), op,
-                                             std::move(options_json),
-                                             std::move(index_name));
+  auto mode = op == LanceMaintenanceOp::CLEANUP ? GetCleanupMode(options_json)
+                                                : LanceCleanupMode::STANDARD;
+  auto data = make_uniq<LanceMaintenanceBindData>(
+      target.Reference(), op, std::move(options_json), std::move(index_name));
+  data->destructive_cleanup = mode == LanceCleanupMode::DELETE_UNVERIFIED;
+  if (target.table && mode != LanceCleanupMode::DRY_RUN) {
+    data->write_catalog = target.table->ParentCatalog().GetName();
+    // Mutate the transaction before DuckDB dispatches parallel pipelines.
+    input.table_function.init_global = LanceMaintenanceWriteInit;
+    input.table_function.global_initialization =
+        TableFunctionInitialization::INITIALIZE_ON_SCHEDULE;
+  }
+  return std::move(data);
 }
 
 static unique_ptr<FunctionData>
@@ -227,6 +269,15 @@ LanceOptimizeIndexBind(ClientContext &context, TableFunctionBindInput &input,
 static void LanceMaintenanceFunc(ClientContext &context,
                                  TableFunctionInput &data, DataChunk &output);
 
+optional_ptr<const Identifier>
+LanceMaintenanceWriteCatalog(const LogicalGet &get) {
+  if (get.function.function != LanceMaintenanceFunc) {
+    return nullptr;
+  }
+  auto &data = get.bind_data->Cast<LanceMaintenanceBindData>();
+  return data.write_catalog.empty() ? nullptr : &data.write_catalog;
+}
+
 static TableFunction LanceInternalCompactTableFunction() {
   return TableFunction(
       "__lance_compact_files", {LogicalType::VARCHAR, LogicalType::VARCHAR},
@@ -247,11 +298,10 @@ static TableFunction LanceInternalOptimizeIndexTableFunction() {
       LanceMaintenanceFunc, LanceOptimizeIndexBind, LanceMaintenanceInitGlobal);
 }
 
-// Rust deserializes the options with serde_json, so the fence must use the
-// same JSON value: whitespace, escape sequences or duplicate keys must not
-// change whether a destructive cleanup is fenced. When the options cannot be
-// parsed they are treated as destructive; Rust rejects them before deleting.
-static bool LanceCleanupIsDestructive(const string &options_json) {
+// Only a preview is read-only. Of the writes, only delete_unverified needs
+// the exclusive cleanup fence. Parse JSON keys (including escapes) as Rust
+// does and fence conservatively if parsing fails.
+static LanceCleanupMode GetCleanupMode(const string &options_json) {
   idx_t first = 0;
   while (first < options_json.size() &&
          std::isspace(static_cast<unsigned char>(options_json[first]))) {
@@ -263,13 +313,13 @@ static bool LanceCleanupIsDestructive(const string &options_json) {
     last--;
   }
   if (first == last) {
-    return false;
+    return LanceCleanupMode::STANDARD;
   }
   JSONParseError error;
   auto doc =
       JSONDocument::TryParse(options_json.c_str(), options_json.size(), error);
   if (!doc || !doc->GetRoot().IsObject()) {
-    return true;
+    return LanceCleanupMode::DELETE_UNVERIFIED;
   }
   bool delete_unverified = false;
   bool dry_run = false;
@@ -277,14 +327,17 @@ static bool LanceCleanupIsDestructive(const string &options_json) {
     if (value.GetType() != JSONValueType::BOOLEAN) {
       return;
     }
-    // serde_json keeps the last occurrence of a duplicated key.
     if (key == "delete_unverified") {
       delete_unverified = value.GetBoolean();
     } else if (key == "dry_run") {
       dry_run = value.GetBoolean();
     }
   });
-  return delete_unverified && !dry_run;
+  if (dry_run) {
+    return LanceCleanupMode::DRY_RUN;
+  }
+  return delete_unverified ? LanceCleanupMode::DELETE_UNVERIFIED
+                           : LanceCleanupMode::STANDARD;
 }
 
 static void LanceMaintenanceFunc(ClientContext &context,
@@ -309,15 +362,12 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // whole operation against writers of this dataset identity. COMPACT and
   // OPTIMIZE_INDEX also write data/index files before publishing, so they take
   // the writer side of the same fence.
-  const bool destructive_cleanup =
-      bind_data.op == LanceMaintenanceOp::CLEANUP &&
-      LanceCleanupIsDestructive(bind_data.options_json);
-  const bool maintenance_write =
-      bind_data.op == LanceMaintenanceOp::COMPACT ||
-      bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
+  const bool destructive_cleanup = bind_data.destructive_cleanup;
+  const bool writes_files = bind_data.op == LanceMaintenanceOp::COMPACT ||
+                            bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
   LanceWriteTicketPtr cleanup_ticket;
   LanceWriteTicketPtr write_ticket;
-  if (destructive_cleanup || maintenance_write) {
+  if (destructive_cleanup || writes_files) {
     auto cache_key =
         target.table ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
                      : LanceBuildPathDatasetCacheKey(context, target.path);

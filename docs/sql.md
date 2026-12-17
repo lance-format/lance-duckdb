@@ -1089,6 +1089,11 @@ Maintenance statements accept either:
 - A dataset path string literal (for example `'path/to/dataset.lance'`)
 - An attached Lance table name (for example `ns.main.my_table`)
 
+In a read-only transaction, you can use `SHOW MAINTENANCE` and
+`VACUUM LANCE ... WITH (dry_run = true)` on an attached table. Running cleanup,
+compacting files, optimizing indexes or changing the cleanup policy requires a
+writable transaction.
+
 ### `OPTIMIZE`
 
 ```sql
