@@ -3410,6 +3410,14 @@ LanceLimitOffsetPushdown(unique_ptr<LogicalOperator> op) {
                   node->type == LogicalOperatorType::LOGICAL_FILTER)) {
     if (node->type == LogicalOperatorType::LOGICAL_FILTER) {
       intermediate_filters.push_back(&node->Cast<LogicalFilter>());
+    } else if (pushed_offset > 0) {
+      // Match DuckDB's LimitPushdown: skipped rows still evaluate volatile
+      // expressions such as nextval().
+      for (auto &expr : node->expressions) {
+        if (expr->IsVolatile()) {
+          return op;
+        }
+      }
     }
     if (node->children.empty() || !node->children[0]) {
       return op;
@@ -3424,35 +3432,12 @@ LanceLimitOffsetPushdown(unique_ptr<LogicalOperator> op) {
   if (!IsLanceScanTableFunction(get.function) || !get.bind_data) {
     return op;
   }
-  if (get.extra_info.sample_options) {
-    // Sampling must occur before limiting, so do not remove the LIMIT node.
+  auto &scan_bind = get.bind_data->Cast<LanceScanBindData>();
+  // The bottom-up walk may have already installed an inner LIMIT or OFFSET.
+  // Leave the outer bound in DuckDB so it applies to that bounded result.
+  if (scan_bind.limit_offset_pushed_down || get.extra_info.sample_options) {
     return op;
   }
-
-  // If we traversed through FILTER nodes, verify ALL filter expressions can be
-  // handled by Lance. pushdown_complex_filter already pushed these into
-  // lance_pushed_filter_ir_parts, so Lance will execute filter-then-limit
-  // internally. The LOGICAL_FILTER stays in the plan as a safety fallback.
-  // If any expression is not pushable, Lance would apply limit before the
-  // residual DuckDB filter, producing wrong results — so bail out.
-  if (!intermediate_filters.empty()) {
-    auto &scan_bind_check = get.bind_data->Cast<LanceScanBindData>();
-    for (auto *filter_node : intermediate_filters) {
-      for (auto &expr : filter_node->expressions) {
-        if (!expr) {
-          continue;
-        }
-        string discard_ir;
-        if (!TryBuildLanceFilterIRThroughProjections(
-                *filter_node, get, scan_bind_check.names, scan_bind_check.types,
-                scan_bind_check.json_columns, *expr, discard_ir)) {
-          return op;
-        }
-      }
-    }
-  }
-
-  auto &scan_bind = get.bind_data->Cast<LanceScanBindData>();
   if (scan_bind.UsesNamespaceQuery()) {
     auto max_query_value =
         static_cast<idx_t>(std::numeric_limits<int32_t>::max());
@@ -3493,6 +3478,26 @@ LanceLimitOffsetPushdown(unique_ptr<LogicalOperator> op) {
                                        scan_bind.json_columns);
   if (!probe.all_filters_pushed) {
     return op;
+  }
+
+  // An encodable residual predicate need not have reached the scan. Only
+  // cross it if the scan will apply the same predicate before the limit.
+  for (auto *filter : intermediate_filters) {
+    for (auto &expr : filter->expressions) {
+      string ir;
+      if (!TryBuildLanceFilterIRThroughProjections(
+              *filter, get, scan_bind.names, scan_bind.types,
+              scan_bind.json_columns, *expr, ir)) {
+        return op;
+      }
+      auto contains = [&](const vector<string> &parts) {
+        return std::find(parts.begin(), parts.end(), ir) != parts.end();
+      };
+      if (!contains(scan_bind.lance_pushed_filter_ir_parts) &&
+          !contains(probe.parts)) {
+        return op;
+      }
+    }
   }
 
   scan_bind.limit_offset_pushed_down = true;
