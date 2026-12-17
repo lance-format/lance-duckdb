@@ -5,6 +5,8 @@
 
 namespace duckdb {
 bool IsLanceCopy(LogicalOperator &op);
+optional_ptr<const Identifier>
+LanceMaintenanceWriteCatalog(const LogicalGet &get);
 
 PhysicalOperator &PlanLanceDirectoryCTAS(ClientContext &context,
                                          PhysicalPlanGenerator &planner,

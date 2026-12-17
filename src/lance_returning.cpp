@@ -3,6 +3,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -554,10 +555,47 @@ static void WrapReturningOperator(LogicalOperator &plan) {
   }
 }
 
-static void CountWriteOperators(LogicalOperator &plan, idx_t &count,
-                                bool &writes_lance, bool &has_modifying_cte) {
+static void
+CountWriteOperators(LogicalOperator &plan, idx_t &count, bool &writes_lance,
+                    bool &has_modifying_cte,
+                    optional_ptr<const Identifier> &maintenance_catalog) {
   TableCatalogEntry *table = nullptr;
   switch (plan.type) {
+  case LogicalOperatorType::LOGICAL_GET: {
+    auto catalog = LanceMaintenanceWriteCatalog(plan.Cast<LogicalGet>());
+    if (catalog) {
+      // Recursive terms run in separate schedules. Check every target before
+      // the first one can delete history.
+      if (maintenance_catalog && *catalog != *maintenance_catalog) {
+        throw BinderException("A single transaction can only write to a single "
+                              "attached database");
+      }
+      maintenance_catalog = catalog;
+    }
+    break;
+  }
+  case LogicalOperatorType::LOGICAL_ANY_JOIN:
+  case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+  case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+  case LogicalOperatorType::LOGICAL_FILTER:
+    // DuckDB plans subqueries in join conditions (including conditions
+    // pushed into a child filter) after the post-bind hook.
+    LogicalOperatorVisitor::EnumerateExpressions(
+        plan, [&](unique_ptr<Expression> *expr) {
+          ExpressionIterator::EnumerateExpression(
+              *expr, [&](Expression &child) {
+                if (child.GetExpressionClass() !=
+                    ExpressionClass::BOUND_SUBQUERY) {
+                  return;
+                }
+                auto &query = child.Cast<BoundSubqueryExpression>().Subquery();
+                if (query.plan) {
+                  CountWriteOperators(*query.plan, count, writes_lance,
+                                      has_modifying_cte, maintenance_catalog);
+                }
+              });
+        });
+    break;
   case LogicalOperatorType::LOGICAL_INSERT:
     table = &plan.Cast<LogicalInsert>().table;
     break;
@@ -603,7 +641,7 @@ static void CountWriteOperators(LogicalOperator &plan, idx_t &count,
   for (idx_t i = 0; i < plan.children.size(); i++) {
     idx_t child_count = 0;
     CountWriteOperators(*plan.children[i], child_count, writes_lance,
-                        has_modifying_cte);
+                        has_modifying_cte, maintenance_catalog);
     // DuckDB keeps every modifying CTE as a materialized producer at bind
     // time, including unreferenced and NOT MATERIALIZED CTEs.
     if (plan.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && i == 0 &&
@@ -618,11 +656,14 @@ void LanceWrapReturningOperator(LogicalOperator &plan) {
   idx_t count = 0;
   bool writes_lance = false;
   bool has_modifying_cte = false;
-  CountWriteOperators(plan, count, writes_lance, has_modifying_cte);
+  optional_ptr<const Identifier> maintenance_catalog;
+  CountWriteOperators(plan, count, writes_lance, has_modifying_cte,
+                      maintenance_catalog);
   // DuckDB's CTE capability check does not count an outer write consumer.
   // Reject the complete statement before any operator can stage a write.
   // Generated multi-table plans such as COPY DATABASE have no modifying CTE.
-  if (has_modifying_cte && writes_lance && count > 1) {
+  if (has_modifying_cte &&
+      (maintenance_catalog || (writes_lance && count > 1))) {
     throw NotImplementedException(
         "Multiple writes in a single query involving Lance are not "
         "supported");
