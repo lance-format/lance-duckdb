@@ -3068,9 +3068,25 @@ mod lifecycle_tests {
         )
         .unwrap();
 
-        let dataset = runtime::block_on(Dataset::open(dataset_path.to_str().unwrap()))
-            .unwrap()
-            .unwrap();
+        // A plain FFI open has no DuckDB resolver to authorize the source.
+        let builder =
+            lance::dataset::builder::DatasetBuilder::from_uri(dataset_path.to_str().unwrap());
+        let restricted =
+            runtime::block_on(super::super::source_resolver::load_dataset(builder, None))
+                .unwrap()
+                .unwrap();
+        assert!(scan_blob_payloads(&restricted)
+            .unwrap_err()
+            .contains("outside registered storage bases"));
+
+        // The native reader below owns both the fixture and its source.
+        let dataset = runtime::block_on(
+            lance::dataset::builder::DatasetBuilder::from_uri(dataset_path.to_str().unwrap())
+                .with_allow_external_blob_outside_bases(true)
+                .load(),
+        )
+        .unwrap()
+        .unwrap();
         let schema: Schema = dataset.schema().into();
         assert!(
             super::super::blob::is_blob_v2_field(
