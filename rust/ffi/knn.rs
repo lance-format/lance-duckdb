@@ -147,6 +147,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    fast_search: u8,
 ) -> *mut c_void {
     match create_knn_stream_ir_inner(
         dataset,
@@ -164,6 +165,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
         filter_sql,
         prefilter,
         use_index,
+        fast_search,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -193,6 +195,7 @@ fn create_knn_stream_ir_inner(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    fast_search: u8,
 ) -> FfiResult<StreamHandle> {
     let vector_column = unsafe { cstr_to_str(vector_column, "vector_column")? };
     let query = unsafe { query.into_array()? };
@@ -241,6 +244,9 @@ fn create_knn_stream_ir_inner(
         scan.distance_metric(distance_type);
     }
     scan.use_index(use_index != 0);
+    if fast_search != 0 {
+        scan.fast_search();
+    }
     scan.with_row_id();
     let filter = apply_scanner_filter(
         &mut scan,
@@ -290,6 +296,7 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    fast_search: u8,
     verbose: u8,
 ) -> *const c_char {
     match explain_knn_scan_ir_inner(
@@ -308,6 +315,7 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
         filter_sql,
         prefilter,
         use_index,
+        fast_search,
         verbose,
     ) {
         Ok(plan) => {
@@ -338,6 +346,7 @@ fn explain_knn_scan_ir_inner(
     filter_sql: *const c_char,
     prefilter: u8,
     use_index: u8,
+    fast_search: u8,
     verbose: u8,
 ) -> FfiResult<String> {
     let vector_column = unsafe { cstr_to_str(vector_column, "vector_column")? };
@@ -378,6 +387,9 @@ fn explain_knn_scan_ir_inner(
         scan.distance_metric(distance_type);
     }
     scan.use_index(use_index != 0);
+    if fast_search != 0 {
+        scan.fast_search();
+    }
     scan.with_row_id();
     let filter = apply_scanner_filter(
         &mut scan,

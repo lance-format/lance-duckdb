@@ -66,12 +66,31 @@ struct LanceQueryVector {
   }
 };
 
+static bool ParseFastSearchOption(const TableFunctionBindInput &input,
+                                  bool has_vector, bool use_index,
+                                  const char *function_name) {
+  bool fast_search = false;
+  auto fast_search_named = input.named_parameters.find("fast_search");
+  if (fast_search_named != input.named_parameters.end() &&
+      !fast_search_named->second.IsNull()) {
+    fast_search = fast_search_named->second.DefaultCastAs(LogicalType::BOOLEAN)
+                      .GetValue<bool>();
+  }
+  if (has_vector && !use_index && fast_search) {
+    throw InvalidInputException(
+        "%s: fast_search=true cannot be combined with use_index=false",
+        function_name);
+  }
+  return fast_search;
+}
+
 static bool TryLanceExplainKnn(
     void *dataset, const string &vector_column, const LanceQueryVector &query,
     const vector<string> *projected_columns, uint64_t k, uint64_t nprobes,
     uint64_t refine_factor, uint64_t ef, const string &distance_type,
     const string *filter_ir, const string &filter_sql, bool prefilter,
-    bool use_index, bool verbose, string &out_plan, string &out_error) {
+    bool use_index, bool fast_search, bool verbose, string &out_plan,
+    string &out_error) {
   out_plan.clear();
   out_error.clear();
 
@@ -113,7 +132,7 @@ static bool TryLanceExplainKnn(
       distance_type.empty() ? nullptr : distance_type.c_str(), columns_arg,
       columns_len, filter_ptr, NumericCast<size_t>(filter_len),
       filter_sql.empty() ? nullptr : filter_sql.c_str(), prefilter ? 1 : 0,
-      use_index ? 1 : 0, verbose ? 1 : 0);
+      use_index ? 1 : 0, fast_search ? 1 : 0, verbose ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -456,6 +475,7 @@ struct LanceKnnBindData : public TableFunctionData {
   string distance_type;
   bool prefilter = true;
   bool use_index = true;
+  bool fast_search = false;
   bool explain_verbose = false;
   bool namespace_backed = false;
   LanceNamespaceTableConfig namespace_config;
@@ -840,6 +860,8 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
         use_index_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
+  result->fast_search = ParseFastSearchOption(input, true, result->use_index,
+                                              "lance_vector_search");
 
   auto version = BindSearchVersion(input);
   auto target = ResolveSearchDataset(context, input.inputs[0],
@@ -1053,6 +1075,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
                                 : bind_data.distance_type.c_str();
     options.use_index = bind_data.use_index ? 1 : 0;
     options.with_row_id = global.with_row_id ? 1 : 0;
+    options.fast_search = bind_data.fast_search ? 1 : 0;
     result->stream = CreateLanceSearchStreamWithFallback(
         global, *result, bind_data.prefilter,
         [&](const uint8_t *ir, size_t ir_len) {
@@ -1088,7 +1111,8 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
             bind_data.namespace_filter.empty()
                 ? nullptr
                 : bind_data.namespace_filter.c_str(),
-            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0);
+            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0,
+            bind_data.fast_search ? 1 : 0);
       });
   if (!result->stream) {
     throw IOException("Failed to create Lance KNN stream" +
@@ -1219,6 +1243,7 @@ LanceKnnToString(TableFunctionToStringInput &input) {
   result["Lance Query Dim"] = to_string(bind_data.query.dimension());
   result["Lance Prefilter"] = bind_data.prefilter ? "true" : "false";
   result["Lance Use Index"] = bind_data.use_index ? "true" : "false";
+  result["Lance Fast Search"] = bind_data.fast_search ? "true" : "false";
   result["Lance Explain Verbose"] =
       bind_data.explain_verbose ? "true" : "false";
   result["Lance Dataset Cache Hit"] =
@@ -1250,7 +1275,7 @@ LanceKnnToString(TableFunctionToStringInput &input) {
           bind_data.distance_type,
           filter_ir_msg.empty() ? nullptr : &filter_ir_msg,
           bind_data.namespace_filter, bind_data.prefilter, bind_data.use_index,
-          bind_data.explain_verbose, plan, error)) {
+          bind_data.fast_search, bind_data.explain_verbose, plan, error)) {
     result["Lance Plan (Bind)"] = plan;
   } else if (!error.empty()) {
     result["Lance Plan Error (Bind)"] = error;
@@ -1281,6 +1306,7 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
   result["Lance Query Dim"] = to_string(bind_data.query.dimension());
   result["Lance Prefilter"] = bind_data.prefilter ? "true" : "false";
   result["Lance Use Index"] = bind_data.use_index ? "true" : "false";
+  result["Lance Fast Search"] = bind_data.fast_search ? "true" : "false";
   result["Lance Explain Verbose"] =
       bind_data.explain_verbose ? "true" : "false";
   result["Lance Dataset Cache Hit"] =
@@ -1324,7 +1350,7 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
           bind_data.refine_factor, bind_data.ef, bind_data.distance_type,
           use_filter ? &global_state.lance_filter_ir : nullptr,
           bind_data.namespace_filter, bind_data.prefilter, bind_data.use_index,
-          bind_data.explain_verbose, plan, error);
+          bind_data.fast_search, bind_data.explain_verbose, plan, error);
       if (ok) {
         global_state.explain_plan = std::move(plan);
       } else {
@@ -1356,6 +1382,7 @@ static void RegisterLanceVectorSearch(ExtensionLoader &loader) {
       options.Add("distance_type", LogicalType::VARCHAR);
       options.Add("prefilter", LogicalType::BOOLEAN);
       options.Add("use_index", LogicalType::BOOLEAN);
+      options.Add("fast_search", LogicalType::BOOLEAN);
       options.Add("explain_verbose", LogicalType::BOOLEAN);
       options.Add("filter", LogicalType::VARCHAR);
     });
@@ -1435,6 +1462,7 @@ struct LanceSearchBindData : public TableFunctionData {
   uint64_t ef = 0;
   string distance_type;
   bool use_index = true;
+  bool fast_search = false;
   float alpha = 0.5F;
   uint32_t oversample_factor = 4;
 
@@ -1486,6 +1514,7 @@ struct LanceSearchBindData : public TableFunctionData {
             distance_type.empty() ? nullptr : distance_type.c_str(),
             static_cast<uint8_t>(prefilter),
             static_cast<uint8_t>(use_index),
+            static_cast<uint8_t>(fast_search),
             oversample_factor};
   }
 };
@@ -1558,6 +1587,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       options.text_column = bind_data.TextColumnArg();
       options.query = bind_data.query.c_str();
       options.with_row_id = global.with_row_id ? 1 : 0;
+      options.fast_search = bind_data.fast_search ? 1 : 0;
       local_state.stream = CreateLanceSearchStreamWithFallback(
           global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) {
@@ -1590,7 +1620,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
                   bind_data.namespace_filter.empty()
                       ? nullptr
                       : bind_data.namespace_filter.c_str(),
-                  bind_data.prefilter ? 1 : 0);
+                  bind_data.prefilter ? 1 : 0, bind_data.fast_search ? 1 : 0);
             }
             auto *out_plans =
                 QueryProfiler::Get(context).IsEnabled() ? &plans : nullptr;
@@ -1685,6 +1715,7 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
         prefilter_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
+  result->fast_search = ParseFastSearchOption(input, false, true, "lance_fts");
 
   auto version = BindSearchVersion(input);
   auto target = ResolveSearchDataset(context, input.inputs[0], "lance_fts",
@@ -1882,6 +1913,8 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
         use_index_named->second.DefaultCastAs(LogicalType::BOOLEAN)
             .GetValue<bool>();
   }
+  result->fast_search = ParseFastSearchOption(input, true, result->use_index,
+                                              "lance_hybrid_search");
 
   auto alpha_named = input.named_parameters.find("alpha");
   if (alpha_named != input.named_parameters.end() &&
@@ -2154,6 +2187,7 @@ LanceSearchBindToString(const LanceSearchBindData &bind_data) {
       bind_data.mode == LanceSearchMode::Fts ? "fts" : "hybrid";
   result["Lance K"] = to_string(bind_data.k);
   result["Lance Prefilter"] = bind_data.prefilter ? "true" : "false";
+  result["Lance Fast Search"] = bind_data.fast_search ? "true" : "false";
   result["Lance Dataset Cache Hit"] =
       bind_data.dataset_cache_hit ? "true" : "false";
   if (!bind_data.namespace_filter.empty()) {
@@ -2207,7 +2241,7 @@ static bool TryLanceExplainFts(void *dataset,
       filter_ir.size(),
       bind_data.namespace_filter.empty() ? nullptr
                                          : bind_data.namespace_filter.c_str(),
-      bind_data.prefilter ? 1 : 0);
+      bind_data.prefilter ? 1 : 0, bind_data.fast_search ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -2316,6 +2350,7 @@ static void RegisterLanceFtsSearch(ExtensionLoader &loader) {
       options.Add("version", LogicalType::ANY);
       options.Add("k", LogicalType::BIGINT);
       options.Add("prefilter", LogicalType::BOOLEAN);
+      options.Add("fast_search", LogicalType::BOOLEAN);
       options.Add("filter", LogicalType::VARCHAR);
     });
     fun.projection_pushdown = true;
@@ -2355,6 +2390,7 @@ static void RegisterLanceHybridSearch(ExtensionLoader &loader) {
       options.Add("distance_type", LogicalType::VARCHAR);
       options.Add("prefilter", LogicalType::BOOLEAN);
       options.Add("use_index", LogicalType::BOOLEAN);
+      options.Add("fast_search", LogicalType::BOOLEAN);
       options.Add("alpha", LogicalType::FLOAT);
       options.Add("oversample_factor", LogicalType::INTEGER);
     });

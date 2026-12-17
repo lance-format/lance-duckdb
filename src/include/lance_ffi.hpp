@@ -495,7 +495,7 @@ void *lance_create_knn_stream_ir(void *dataset, const char *vector_column,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
                                  const char *filter_sql, uint8_t prefilter,
-                                 uint8_t use_index);
+                                 uint8_t use_index, uint8_t fast_search);
 
 const char *lance_normalize_distance_type(const char *distance_type);
 const char *lance_explain_knn_scan_ir(
@@ -503,7 +503,7 @@ const char *lance_explain_knn_scan_ir(
     uint64_t nprobes, uint64_t refine_factor, uint64_t ef,
     const char *distance_type, const char **columns, size_t columns_len,
     const uint8_t *filter_ir, size_t filter_ir_len, const char *filter_sql,
-    uint8_t prefilter, uint8_t use_index, uint8_t verbose);
+    uint8_t prefilter, uint8_t use_index, uint8_t fast_search, uint8_t verbose);
 
 // In the FTS and hybrid calls, a null text_column means the query is a Lance
 // FtsQuery in its JSON form.
@@ -513,11 +513,15 @@ void *lance_create_fts_stream_ir(void *dataset, const char *text_column,
                                  const char *query, uint64_t k,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
-                                 const char *filter_sql, uint8_t prefilter);
-const char *lance_explain_fts_scan_ir(
-    void *dataset, const char *text_column, const char *query, uint64_t k,
-    const char **columns, size_t columns_len, const uint8_t *filter_ir,
-    size_t filter_ir_len, const char *filter_sql, uint8_t prefilter);
+                                 const char *filter_sql, uint8_t prefilter,
+                                 uint8_t fast_search);
+const char *lance_explain_fts_scan_ir(void *dataset, const char *text_column,
+                                      const char *query, uint64_t k,
+                                      const char **columns, size_t columns_len,
+                                      const uint8_t *filter_ir,
+                                      size_t filter_ir_len,
+                                      const char *filter_sql, uint8_t prefilter,
+                                      uint8_t fast_search);
 
 typedef struct LanceNamespaceQueryConfig {
   uint8_t namespace_kind;
@@ -548,6 +552,7 @@ typedef struct LanceNamespaceVectorSearchOptions {
   const char *distance_type;
   uint8_t use_index;
   uint8_t with_row_id;
+  uint8_t fast_search;
 } LanceNamespaceVectorSearchOptions;
 
 typedef struct LanceNamespaceFtsSearchOptions {
@@ -555,6 +560,7 @@ typedef struct LanceNamespaceFtsSearchOptions {
   const char *text_column;
   const char *query;
   uint8_t with_row_id;
+  uint8_t fast_search;
 } LanceNamespaceFtsSearchOptions;
 
 void *lance_create_namespace_vector_search_stream(
@@ -582,6 +588,7 @@ struct LanceHybridQuery {
   const char *distance_type;
   uint8_t prefilter;
   uint8_t use_index;
+  uint8_t fast_search;
   uint32_t oversample_factor;
 };
 
