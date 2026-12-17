@@ -159,8 +159,11 @@ def main():
                 assert not records["orphan_conflict"]
                 sql(attach + "CREATE TABLE ns.wrong_record AS SELECT 12 AS id", error="commit")
                 assert list(records["wrong_record"]) == [2]
-                sql(attach + "CREATE TABLE ns.missing_registered_path AS SELECT 13 AS id", error="registered manifest")
-                sql(attach + "CREATE TABLE ns.wrong_size_conflict AS SELECT 14 AS id", error="registered manifest")
+                conflict = (
+                    "dataset creation reported a conflict but the manifest could not be read back for verification"
+                )
+                sql(attach + "CREATE TABLE ns.missing_registered_path AS SELECT 13 AS id", error=conflict)
+                sql(attach + "CREATE TABLE ns.wrong_size_conflict AS SELECT 14 AS id", error=conflict)
                 sql(attach + "CREATE TABLE ns.wrong_size_ack AS SELECT 15 AS id", error="did not acknowledge")
                 sql(attach + "CREATE TABLE ns.raced AS SELECT 8::BIGINT AS id", error="Lance")
                 sql(attach + "SELECT id FROM ns.raced AT (VERSION => 1)", "99")

@@ -1194,6 +1194,7 @@ impl VectorIndexOptions {
         lance_index::vector::sq::builder::SQBuildParams {
             num_bits: self.num_bits.unwrap_or(8).into(),
             sample_rate: self.sample_rate.unwrap_or(256),
+            model: None,
         }
     }
 }
@@ -1381,6 +1382,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let drop = IndexMetadata {
             uuid: "00000000-0000-0000-0000-000000000002".parse().unwrap(),

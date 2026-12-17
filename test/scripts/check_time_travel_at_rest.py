@@ -649,12 +649,12 @@ def main() -> None:
                 registered_backup = registered.with_suffix(".backup")
                 registered.rename(registered_backup)
                 try:
-                    duckdb(attach + fixed_query, expected_error="does not match the registration")
+                    duckdb(attach + fixed_query, expected_error="Registered manifest for version 3 is missing")
                 finally:
                     registered_backup.rename(registered)
                 registry_head["manifest_size"] += 1
                 try:
-                    duckdb(attach + fixed_query, expected_error="does not match the registration")
+                    duckdb(attach + fixed_query, expected_error="Manifest size mismatch for version 3")
                 finally:
                     registry_head["manifest_size"] -= 1
                 duckdb(
@@ -709,8 +709,15 @@ def main() -> None:
                 "3|0",
             )
             version_creates.clear()
+            alter = attach + "ALTER TABLE ns.main.authority SET ('custom.managed' = 'denied');"
+            # Out-of-tree registrations are readable but cannot anchor a new commit.
+            duckdb(alter, expected_error="Expected a committed manifest under")
+            if version_creates:
+                raise RuntimeError(f"Unexpected commit from an external manifest: {version_creates}")
+            shutil.copyfile(registered, head)
+            registry_head["manifest_path"] = str(head.resolve()).lstrip("/")
             duckdb(
-                attach + "ALTER TABLE ns.main.authority SET ('custom.managed' = 'denied');",
+                alter,
                 expected_error="Failed to update Lance dataset config",
             )
             if len(version_creates) != 1:
@@ -730,6 +737,7 @@ def main() -> None:
                 "3|0",
             )
 
+            head.unlink()
             # Reading the directory's v2 head does not need its older v1 manifest.
             oldest = max((authority_table / "_versions").glob("*.manifest"))
             oldest.write_bytes(b"unreadable older manifest")
