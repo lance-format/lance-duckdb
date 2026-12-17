@@ -31,6 +31,33 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM 'test/data/test_data.lance' LIMIT 2
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Scan Mode": "dataset"[\s\S]*
 
+# Paging through a limited view must stop at the view's own boundary.
+statement ok
+CREATE TEMP VIEW preview AS SELECT name FROM 'test/data/test_data.lance' LIMIT 2 OFFSET 1;
+
+query T
+SELECT name FROM preview LIMIT 2 OFFSET 2;
+----
+
+query II
+EXPLAIN (FORMAT JSON) SELECT name FROM preview LIMIT 2 OFFSET 2;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Limit": "2"[\s\S]*"Lance Offset": "1"[\s\S]*
+
+query I
+SELECT count(*) FROM (SELECT name FROM (SELECT name FROM 'test/data/test_data.lance' OFFSET 3) s LIMIT 2 OFFSET 1);
+----
+1
+
+# DuckDB evaluates volatile projections on the skipped rows too.
+statement ok
+CREATE SEQUENCE page_seq;
+
+query I
+SELECT nextval('page_seq') FROM 'test/data/test_data.lance' LIMIT 1 OFFSET 2;
+----
+3
+
 # TABLESAMPLE SYSTEM (%): sampling pushdown diagnostics
 query II
 EXPLAIN (FORMAT JSON) SELECT * FROM 'test/data/test_data.lance' TABLESAMPLE SYSTEM (10 PERCENT);

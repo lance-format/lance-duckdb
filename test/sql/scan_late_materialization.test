@@ -417,9 +417,9 @@ SELECT count(*) FROM ((TABLE lm_actual EXCEPT ALL TABLE lm_expected) UNION ALL (
 # Nested limits retain DuckDB's own limit composition.
 query II
 SELECT count(*), count(DISTINCT id)
-FROM (SELECT * FROM (SELECT * FROM '{TEST_DIR}/late_materialization.lance' LIMIT 30 OFFSET 20) s LIMIT 10 OFFSET 5);
+FROM (SELECT * FROM (SELECT * FROM '{TEST_DIR}/late_materialization.lance' LIMIT 30 OFFSET 20) s LIMIT 10 OFFSET 25);
 ----
-10	10
+5	5
 
 # Validate membership/cardinality without imposing an unspecified SQL order.
 statement ok
