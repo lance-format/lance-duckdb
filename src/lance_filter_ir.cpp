@@ -1268,8 +1268,9 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
 
     const auto &like_name = func.Function().GetName().GetIdentifierName();
-    const bool has_escape = like_name == "like_escape";
-    const bool negated = like_name == "!~~";
+    const bool has_escape =
+        like_name == "like_escape" || like_name == "not_like_escape";
+    const bool negated = like_name == "!~~" || like_name == "not_like_escape";
     if (like_name != "~~" && !has_escape && !negated) {
       // ILIKE: DuckDB lowers both sides with its 1:1 case mapping, DataFusion
       // folds non-ASCII text with Unicode case folding.

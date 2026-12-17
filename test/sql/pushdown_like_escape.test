@@ -76,3 +76,65 @@ COPY (SELECT 'x' AS s WHERE false) TO '{TEST_DIR}/escape_empty.lance' (FORMAT la
 query T
 SELECT s FROM '{TEST_DIR}/escape_empty.lance' WHERE s LIKE '\' ESCAPE '\';
 ----
+
+# The three-argument function should push the same NOT(LIKE) as SQL syntax.
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'a_c'), (2, 'a%c'), (3, 'abc'), (4, NULL)) t(id, s))
+TO '{TEST_DIR}/escape_tags.lance' (FORMAT lance);
+
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a\_c', '\') ORDER BY id;
+----
+2
+3
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM '{TEST_DIR}/escape_tags.lance' WHERE not_like_escape(s, 'a\_c', '\');
+----
+physical_plan	<REGEX>:[\s\S]*full_filter=s NOT LIKE[\s\S]*
+
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a\%c', '\') ORDER BY id;
+----
+1
+3
+
+statement error
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE not_like_escape(s, '\', '\');
+----
+Like pattern must not end with escape character
+
+# Other escape characters still use DuckDB's matching rules.
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a!_c', '!') ORDER BY id;
+----
+2
+3
+
+# Re-evaluate escape safety for each parameter value.
+statement ok
+PREPARE escape_pattern AS
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE not_like_escape(s, $1, '\');
+
+query T
+EXECUTE escape_pattern('\\');
+----
+
+statement error
+EXECUTE escape_pattern('\');
+----
+Like pattern must not end with escape character
+
+query I
+SELECT 1 FROM '{TEST_DIR}/escape_slash.lance' WHERE NOT not_like_escape(s, '\\', '\');
+----
+1
+
+query T
+EXECUTE escape_pattern('x');
+----
+\
