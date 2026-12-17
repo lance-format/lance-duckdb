@@ -186,6 +186,16 @@ static bool RegexHasUnicodeSensitiveClass(const string &pattern) {
   return false;
 }
 
+// Arrow treats an unmatched trailing escape as a literal. DuckDB throws
+// only if matching reaches it, so leave the predicate to DuckDB in that case.
+static bool HasDanglingLikeEscape(const string &pattern, char escape) {
+  idx_t i = pattern.size();
+  while (i > 0 && pattern[i - 1] == escape) {
+    --i;
+  }
+  return (pattern.size() - i) % 2 != 0;
+}
+
 // Without ESCAPE, DuckDB's LIKE treats `\` as a literal character, while
 // DataFusion's LIKE uses `\` as its default escape. Doubling each backslash
 // keeps the DuckDB meaning under DataFusion's default escape.
@@ -1258,8 +1268,9 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
 
     const auto &like_name = func.Function().GetName().GetIdentifierName();
-    const bool has_escape = like_name == "like_escape";
-    const bool negated = like_name == "!~~";
+    const bool has_escape =
+        like_name == "like_escape" || like_name == "not_like_escape";
+    const bool negated = like_name == "!~~" || like_name == "not_like_escape";
     if (like_name != "~~" && !has_escape && !negated) {
       // ILIKE: DuckDB lowers both sides with its 1:1 case mapping, DataFusion
       // folds non-ASCII text with Unicode case folding.
@@ -1286,27 +1297,21 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1], pattern_value)) {
       return false;
     }
-    if (!has_escape) {
+    uint8_t escape_char = 0;
+    if (has_escape) {
+      string escape_value;
+      if (!TryGetNonNullVarcharConstant(*func.GetChildren()[2], escape_value) ||
+          escape_value != "\\" ||
+          HasDanglingLikeEscape(pattern_value, escape_value[0])) {
+        return false;
+      }
+      escape_char = static_cast<uint8_t>(escape_value[0]);
+    } else {
       pattern_value = EscapeLikeBackslashes(pattern_value);
     }
     string pattern_ir;
     if (!TryEncodeLanceFilterIRLiteral(Value(pattern_value), pattern_ir)) {
       return false;
-    }
-
-    uint8_t escape_char = 0;
-    if (has_escape) {
-      string escape_value;
-      if (!TryGetNonNullVarcharConstant(*func.GetChildren()[2], escape_value)) {
-        return false;
-      }
-      if (escape_value.size() != 1) {
-        return false;
-      }
-      escape_char = static_cast<uint8_t>(escape_value[0]);
-      if (escape_char != static_cast<uint8_t>('\\')) {
-        return false;
-      }
     }
 
     string like_ir;

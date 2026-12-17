@@ -1,0 +1,140 @@
+# name: test/sql/pushdown_like_escape.test
+# description: Preserve DuckDB's row-dependent LIKE ESCAPE errors
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT 'x' AS s) TO '{TEST_DIR}/escape_x.lance' (FORMAT lance);
+
+statement ok
+COPY (SELECT '\' AS s) TO '{TEST_DIR}/escape_slash.lance' (FORMAT lance);
+
+# Arrow treats an unmatched escape as a literal and can remove the row
+# before DuckDB checks the pattern. Exercise both polarities.
+statement error
+SELECT s FROM '{TEST_DIR}/escape_x.lance' WHERE like_escape(s, '\', '\');
+----
+Like pattern must not end with escape character
+
+statement error
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE s NOT LIKE '\' ESCAPE '\';
+----
+Like pattern must not end with escape character
+
+statement error
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE s LIKE '\\\' ESCAPE '\' LIMIT 1;
+----
+Like pattern must not end with escape character
+
+# A mismatch before the dangling escape never reaches the invalid suffix.
+query T
+SELECT s FROM '{TEST_DIR}/escape_x.lance' WHERE s NOT LIKE 'a\' ESCAPE '\';
+----
+x
+
+statement ok
+COPY (SELECT NULL::VARCHAR AS s) TO '{TEST_DIR}/escape_null.lance' (FORMAT lance);
+
+query T
+SELECT s FROM '{TEST_DIR}/escape_null.lance' WHERE s LIKE '\' ESCAPE '\';
+----
+
+# Paired escapes and ordinary LIKE with a literal backslash remain valid.
+query I
+SELECT 1 FROM '{TEST_DIR}/escape_slash.lance' WHERE s LIKE '\\' ESCAPE '\';
+----
+1
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE s LIKE '\\' ESCAPE '\';
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes \(Bind\)": "[1-9][0-9]*"[\s\S]*
+
+query I
+SELECT 1 FROM '{TEST_DIR}/escape_slash.lance' WHERE s LIKE '\';
+----
+1
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT s FROM '{TEST_DIR}/escape_x.lance' WHERE s LIKE '\' ESCAPE '\' LIMIT 1;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Limit Offset Pushdown": "false"[\s\S]*
+
+# A dangling pattern inside OR must not be partially pushed.
+statement error
+SELECT s FROM '{TEST_DIR}/escape_x.lance'
+WHERE s = 'z' OR like_escape(s, 'x\', '\');
+----
+Like pattern must not end with escape character
+
+statement ok
+COPY (SELECT 'x' AS s WHERE false) TO '{TEST_DIR}/escape_empty.lance' (FORMAT lance);
+
+query T
+SELECT s FROM '{TEST_DIR}/escape_empty.lance' WHERE s LIKE '\' ESCAPE '\';
+----
+
+# The three-argument function should push the same NOT(LIKE) as SQL syntax.
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'a_c'), (2, 'a%c'), (3, 'abc'), (4, NULL)) t(id, s))
+TO '{TEST_DIR}/escape_tags.lance' (FORMAT lance);
+
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a\_c', '\') ORDER BY id;
+----
+2
+3
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM '{TEST_DIR}/escape_tags.lance' WHERE not_like_escape(s, 'a\_c', '\');
+----
+physical_plan	<REGEX>:[\s\S]*full_filter=s NOT LIKE[\s\S]*
+
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a\%c', '\') ORDER BY id;
+----
+1
+3
+
+statement error
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE not_like_escape(s, '\', '\');
+----
+Like pattern must not end with escape character
+
+# Other escape characters still use DuckDB's matching rules.
+query I
+SELECT id FROM '{TEST_DIR}/escape_tags.lance'
+WHERE not_like_escape(s, 'a!_c', '!') ORDER BY id;
+----
+2
+3
+
+# Re-evaluate escape safety for each parameter value.
+statement ok
+PREPARE escape_pattern AS
+SELECT s FROM '{TEST_DIR}/escape_slash.lance' WHERE not_like_escape(s, $1, '\');
+
+query T
+EXECUTE escape_pattern('\\');
+----
+
+statement error
+EXECUTE escape_pattern('\');
+----
+Like pattern must not end with escape character
+
+query I
+SELECT 1 FROM '{TEST_DIR}/escape_slash.lance' WHERE NOT not_like_escape(s, '\\', '\');
+----
+1
+
+query T
+EXECUTE escape_pattern('x');
+----
+\
