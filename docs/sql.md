@@ -1378,6 +1378,11 @@ FROM lance_branches('path/to/dataset.lance');
 - `lance_branches` lists branch refs from the dataset's storage. A REST-catalog-only branch is not visible through this function.
 - Tags are shared by every branch of a dataset. `lance_versions` lists only the tags on the opened branch.
 
+For dataset paths and directory tables, an exact filter such as
+`WHERE tag = 'release'` can skip reading unrelated tag files. It still
+requires permission to list the tag directory. To check every tag file
+for read errors, run `lance_tags` without a filter.
+
 On managed REST tables, `lance_tags`, the `tags` column of `lance_versions`,
 and `AT (VERSION => 'tag:release')` use the namespace's tag names and
 targets. A catalog tag takes precedence over a physical tag with the same

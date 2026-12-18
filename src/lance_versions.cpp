@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 namespace duckdb {
 
@@ -131,6 +132,7 @@ vector<vector<Value>> LanceBranchRows(void *dataset) {
 }
 
 enum class LanceVersionListKind : uint8_t { VERSIONS, TAGS, BRANCHES };
+constexpr column_t TAG_NAME = 0;
 
 struct LanceVersionsBindData final : public FunctionData {
   LanceVersionsBindData(LanceDatasetReference dataset_ref_p,
@@ -141,6 +143,7 @@ struct LanceVersionsBindData final : public FunctionData {
   LanceVersionListKind kind;
   idx_t recent_count = 0;
   uint64_t requested_version = 0;
+  std::optional<string> requested_tag;
   bool has_offset = false;
 
   unique_ptr<FunctionData> Copy() const override {
@@ -152,7 +155,8 @@ struct LanceVersionsBindData final : public FunctionData {
     return dataset_ref == other.dataset_ref && kind == other.kind &&
            recent_count == other.recent_count &&
            has_offset == other.has_offset &&
-           requested_version == other.requested_version;
+           requested_version == other.requested_version &&
+           requested_tag == other.requested_tag;
   }
 };
 
@@ -181,14 +185,25 @@ void LanceVersionsPushdownFilter(ClientContext &, LogicalGet &get,
     auto &ref = column->Cast<BoundColumnRefExpression>();
     auto &value = constant->Cast<BoundConstantExpression>().GetValue();
     if (ref.Depth() != 0 || ref.Binding().table_index != get.table_index ||
-        get.GetColumnIndex(ref.Binding()).GetPrimaryIndex() != VERSION_ID ||
-        value.IsNull() || value.type().id() != LogicalTypeId::BIGINT ||
-        value.GetValue<int64_t>() <= 0) {
+        value.IsNull()) {
       continue;
     }
-    // Keep all predicates in DuckDB. This only narrows manifest reads.
-    bind_data->Cast<LanceVersionsBindData>().requested_version =
-        value.GetValue<int64_t>();
+    auto &data = bind_data->Cast<LanceVersionsBindData>();
+    auto index = get.GetColumnIndex(ref.Binding()).GetPrimaryIndex();
+    if (data.kind == LanceVersionListKind::TAGS && index == TAG_NAME &&
+        value.type().id() == LogicalTypeId::VARCHAR) {
+      // DuckDB wraps non-binary comparisons in collation functions. Only
+      // a direct column reference can match a physical tag name bytewise.
+      data.requested_tag = StringValue::Get(value);
+    } else if (data.kind == LanceVersionListKind::VERSIONS &&
+               index == VERSION_ID &&
+               value.type().id() == LogicalTypeId::BIGINT &&
+               value.GetValue<int64_t>() > 0) {
+      data.requested_version = value.GetValue<int64_t>();
+    } else {
+      continue;
+    }
+    // Keep all predicates in DuckDB. This only narrows metadata reads.
     get.function.verify_serialization = false;
     return;
   }
@@ -272,9 +287,9 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                     : ref.Resolve(context);
   auto state = make_uniq<LanceVersionsGlobalState>();
   LanceStringList tags = {};
-  if (bind_data.kind == LanceVersionListKind::TAGS && target.table &&
-      target.table->IsNamespaceBacked() &&
-      target.table->NamespaceConfig().IsRest() &&
+  const bool rest = target.table && target.table->IsNamespaceBacked() &&
+                    target.table->NamespaceConfig().IsRest();
+  if (bind_data.kind == LanceVersionListKind::TAGS && rest &&
       TryLanceListManagedTableTags(context, target.table->NamespaceConfig(),
                                    tags)) {
     state->rows = LanceTagRows(tags);
@@ -290,7 +305,13 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   if (bind_data.kind == LanceVersionListKind::BRANCHES) {
     state->rows = LanceBranchRows(dataset.get());
   } else if (bind_data.kind == LanceVersionListKind::TAGS) {
-    if (lance_dataset_list_tags(dataset.get(), &tags) != 0) {
+    LanceStringView tag = {};
+    if (!rest && bind_data.requested_tag) {
+      const auto &name = *bind_data.requested_tag;
+      tag = {name.data(), name.size()};
+    }
+    if (lance_dataset_list_tags(dataset.get(), tag.data ? &tag : nullptr,
+                                &tags) != 0) {
       throw IOException("Failed to read Lance tags" + LanceFormatErrorSuffix());
     }
     state->rows = LanceTagRows(tags);
@@ -299,8 +320,6 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     auto requested = [&](VersionColumn column) {
       return std::find(columns.begin(), columns.end(), column) != columns.end();
     };
-    const bool rest = target.table && target.table->IsNamespaceBacked() &&
-                      target.table->NamespaceConfig().IsRest();
     // Keep the existing zero-offset hint on REST tables.
     const auto recent_count =
         rest && bind_data.has_offset ? 0 : bind_data.recent_count;
@@ -406,9 +425,10 @@ void RegisterLanceVersions(ExtensionLoader &loader) {
   versions.pushdown_complex_filter = LanceVersionsPushdownFilter;
   versions.get_virtual_columns = LanceVersionsVirtualColumns;
   loader.RegisterFunction(versions);
-  loader.RegisterFunction(TableFunction("lance_tags", {LogicalType::VARCHAR},
-                                        LanceVersionsFunc, LanceListTagsBind,
-                                        LanceVersionsInitGlobal));
+  TableFunction tags("lance_tags", {LogicalType::VARCHAR}, LanceVersionsFunc,
+                     LanceListTagsBind, LanceVersionsInitGlobal);
+  tags.pushdown_complex_filter = LanceVersionsPushdownFilter;
+  loader.RegisterFunction(tags);
   loader.RegisterFunction(
       TableFunction("lance_branches", {LogicalType::VARCHAR}, LanceVersionsFunc,
                     LanceListBranchesBind, LanceVersionsInitGlobal));
