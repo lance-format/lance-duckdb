@@ -4,6 +4,7 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -334,7 +335,7 @@ static void ValidateBlobRangeValue(const Value &value, const char *column,
   }
 }
 
-static OperatorResultType LanceBlobRangeReadFunc(ExecutionContext &,
+static OperatorResultType LanceBlobRangeReadFunc(ExecutionContext &context,
                                                  TableFunctionInput &data,
                                                  DataChunk &input,
                                                  DataChunk &output) {
@@ -409,12 +410,17 @@ static OperatorResultType LanceBlobRangeReadFunc(ExecutionContext &,
   }
 
   LanceBlobRangeResultGuard result_guard;
-  if (lance_read_blob_ranges(
-          bind_data.dataset->Handle(), bind_data.column.c_str(),
-          bind_data.selector, requests.data(), requests.size(),
-          &result_guard.results, &result_guard.results_len) != 0) {
-    throw IOException("Lance blob range read failed: " +
-                      LanceConsumeLastError());
+  {
+    LanceInterruptScope interrupt_scope(context.client);
+    const auto status = lance_read_blob_ranges(
+        bind_data.dataset->Handle(), bind_data.column.c_str(),
+        bind_data.selector, requests.data(), requests.size(),
+        &result_guard.results, &result_guard.results_len);
+    context.client.BlockingInterruptCheck();
+    if (status != 0) {
+      throw IOException("Lance blob range read failed: " +
+                        LanceConsumeLastError());
+    }
   }
   const size_t results_len = result_guard.results_len;
   const LanceBlobRangeResult *results = result_guard.results;
