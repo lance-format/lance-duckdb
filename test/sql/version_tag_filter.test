@@ -1,0 +1,93 @@
+# name: test/sql/version_tag_filter.test
+# description: Exact tag filters read only the matching physical tag
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.t AS SELECT 1 AS id;
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'first' AT VERSION 1;
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'release' AT VERSION 1;
+
+# Collations and ordinality depend on more than an exact filename match.
+query T
+SELECT tag FROM lance_tags('ns.main.t') WHERE tag COLLATE NOCASE = 'RELEASE';
+----
+release
+
+query I
+SELECT ordinality FROM lance_tags('ns.main.t') WITH ORDINALITY WHERE tag = 'release';
+----
+2
+
+# Reading any unrelated body would now fail.
+statement ok
+COPY (SELECT '{') TO '{TEST_DIR}/t.lance/_refs/tags/broken.json' (FORMAT CSV, HEADER FALSE);
+
+query TITII
+SELECT tag, version, branch, created_at IS NOT NULL, updated_at IS NOT NULL
+FROM lance_tags('{TEST_DIR}/t.lance') WHERE 'release' = tag;
+----
+release	1	NULL	true	true
+
+query I
+SELECT count(*) FROM lance_tags('ns.main.t') WHERE tag = 'RELEASE';
+----
+0
+
+query I
+SELECT count(*) FROM lance_tags('ns.main.t') WHERE tag = 'broken' || chr(0) || 'x';
+----
+0
+
+query I
+SELECT count(*) FROM lance_tags('ns.main.t') WHERE tag = 'release' AND version = 2;
+----
+0
+
+statement error
+SELECT * FROM lance_tags('ns.main.t') WHERE tag = 'broken';
+----
+Failed to read Lance tags
+
+statement error
+SELECT * FROM lance_tags('ns.main.t');
+----
+Failed to read Lance tags
+
+# A prepared lookup remembers the name, not the tag contents.
+statement ok
+PREPARE lookup_tag AS SELECT version FROM lance_tags('ns.main.t') WHERE tag = 'release';
+
+query I
+EXECUTE lookup_tag;
+----
+1
+
+statement ok
+ALTER TABLE ns.main.t DROP TAG 'release';
+
+query I
+EXECUTE lookup_tag;
+----
+
+statement ok
+INSERT INTO ns.main.t VALUES (2);
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'release' AT VERSION 2;
+
+query I
+EXECUTE lookup_tag;
+----
+2
+
+statement ok
+DETACH ns;

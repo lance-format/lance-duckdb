@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void};
 
-use lance::dataset::refs::{Ref, Refs, TagContents};
+use lance::dataset::refs::{base_tags_path, tag_path, Ref, Refs, TagContents};
 use lance_io::object_store::ObjectStore;
 use object_store::{GetResult, ObjectStoreExt};
 
@@ -11,6 +11,7 @@ use crate::runtime;
 use super::types::DatasetHandle;
 use super::util::{
     cstr_to_str, dataset_handle, export_string_list, FfiError, FfiResult, LanceStringList,
+    LanceStringView,
 };
 
 fn version_error(message: String) -> FfiError {
@@ -22,8 +23,8 @@ async fn check_local_tag_name(
     root: &object_store::path::Path,
     tag: &str,
 ) -> lance::Result<object_store::ObjectMeta> {
-    let path = lance::dataset::refs::tag_path(root, tag);
-    let dir = lance::dataset::refs::base_tags_path(root);
+    let path = tag_path(root, tag);
+    let dir = base_tags_path(root);
     let entries = store.list_with_delimiter(Some(&dir)).await?;
     entries
         .objects
@@ -71,7 +72,7 @@ async fn local_tag_contents(
 ) -> lance::Result<TagContents> {
     lance::dataset::refs::check_valid_tag(tag)?;
     let root = refs.root()?.path;
-    let path = lance::dataset::refs::tag_path(&root, tag);
+    let path = tag_path(&root, tag);
     let missing = || lance::Error::RefNotFound {
         message: format!("tag {tag} does not exist"),
     };
@@ -234,22 +235,41 @@ pub unsafe extern "C" fn lance_dataset_list_versions(
     unsafe { export_string_list(rows, out) }
 }
 
-async fn dataset_tags(handle: &DatasetHandle) -> FfiResult<HashMap<String, TagContents>> {
-    match &handle.managed_tags {
-        Some(authority) => {
-            let mut tags = authority.catalog_tags().await?;
-            authority
-                .overlay_physical(&mut tags, &handle.dataset.refs)
-                .await?;
-            Ok(tags)
-        }
-        None => handle
-            .dataset
-            .tags()
-            .list()
-            .await
-            .map_err(|err| version_error(format!("dataset tags: {err}"))),
+async fn list_matching_tag(
+    dataset: &lance::Dataset,
+    name: &str,
+) -> lance::Result<HashMap<String, TagContents>> {
+    // Match Lance's Tags::fetch_tags before opening any bodies. Tags::get
+    // skips the directory listing and validates the name as a tag reference.
+    let root = dataset.refs.root()?.path;
+    let store = dataset.object_store(None).await?;
+    let files = store.read_dir(base_tags_path(&root)).await?;
+    if !files
+        .iter()
+        .any(|file| file.strip_suffix(".json") == Some(name))
+    {
+        return Ok(HashMap::new());
     }
+    let contents = TagContents::from_path(&tag_path(&root, name), &store).await?;
+    Ok(HashMap::from([(name.to_owned(), contents)]))
+}
+
+async fn dataset_tags(
+    handle: &DatasetHandle,
+    requested_tag: Option<&str>,
+) -> FfiResult<HashMap<String, TagContents>> {
+    if let Some(authority) = &handle.managed_tags {
+        let mut tags = authority.catalog_tags().await?;
+        authority
+            .overlay_physical(&mut tags, &handle.dataset.refs)
+            .await?;
+        return Ok(tags);
+    }
+    match requested_tag {
+        Some(name) => list_matching_tag(&handle.dataset, name).await,
+        None => handle.dataset.tags().list().await,
+    }
+    .map_err(|err| version_error(format!("dataset tags: {err}")))
 }
 
 fn dataset_list_versions_inner(
@@ -294,7 +314,7 @@ fn dataset_list_versions_inner(
         Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     };
     let tags = if include_tags {
-        runtime::block_on(dataset_tags(handle))
+        runtime::block_on(dataset_tags(handle, None))
             .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))??
     } else {
         HashMap::new()
@@ -340,14 +360,27 @@ fn dataset_list_versions_inner(
 #[no_mangle]
 pub unsafe extern "C" fn lance_dataset_list_tags(
     dataset: *mut c_void,
+    requested_tag: *const LanceStringView,
     out: *mut LanceStringList,
 ) -> i32 {
-    unsafe { export_string_list(dataset_list_tags_inner(dataset), out) }
+    let rows = dataset_list_tags_inner(dataset, requested_tag);
+    // SAFETY: The caller provides a writable output list.
+    unsafe { export_string_list(rows, out) }
 }
 
-fn dataset_list_tags_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {
-    let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let tags = runtime::block_on(dataset_tags(handle))
+fn dataset_list_tags_inner(
+    dataset: *mut c_void,
+    requested_tag: *const LanceStringView,
+) -> FfiResult<Vec<String>> {
+    // SAFETY: The caller keeps the dataset, optional view and its bytes alive until return.
+    let (handle, name) = unsafe {
+        let name = requested_tag
+            .as_ref()
+            .map(|tag| tag.as_str("tag"))
+            .transpose()?;
+        (dataset_handle(dataset)?, name)
+    };
+    let tags = runtime::block_on(dataset_tags(handle, name))
         .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))??;
     Ok(tag_fields(tags))
 }

@@ -292,6 +292,12 @@ const char *lance_dataset_list_field_metadata(void *dataset,
                                               const char *field_path);
 const char *lance_dataset_list_indices(void *dataset);
 
+// Borrowed UTF-8 bytes, including any embedded NULs.
+struct LanceStringView {
+  const char *data;
+  size_t len;
+};
+
 // Version rows contain version, timestamp_micros, timestamp_nanos, tag_count
 // and that many tag names. Tag rows contain name, version, branch,
 // created_micros and updated_micros.
@@ -301,7 +307,9 @@ int32_t lance_dataset_list_versions(void *dataset, bool include_timestamp,
                                     uint64_t recent_count,
                                     uint64_t requested_version,
                                     LanceStringList *out);
-int32_t lance_dataset_list_tags(void *dataset, LanceStringList *out);
+int32_t lance_dataset_list_tags(void *dataset,
+                                const LanceStringView *requested_tag,
+                                LanceStringList *out);
 // Branches are returned as a positional string stream: six fields per branch
 // (name, parent_branch, parent_version, created_micros, manifest_size,
 // metadata_count) followed by that many key/value pairs.
@@ -474,12 +482,6 @@ const char *lance_explain_dataset_scan_ir(void *dataset, const char **columns,
                                           const uint8_t *filter_ir,
                                           size_t filter_ir_len, int64_t limit,
                                           int64_t offset, uint8_t verbose);
-
-// Borrowed UTF-8 bytes. Search terms and filters can contain embedded NULs.
-struct LanceStringView {
-  const char *data;
-  size_t len;
-};
 
 struct LanceKnnQuery {
   const void *values;
