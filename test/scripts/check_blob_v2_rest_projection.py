@@ -55,6 +55,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="lance-blob-rest-") as tmp:
         root = Path(tmp)
         blob_path = root / "blobs.lance"
+        source = root / "external.bin"
+        source.write_bytes(b"external")
         blob_storage = pa.struct([("data", pa.large_binary()), ("uri", pa.string())])
         blob_metadata = {"ARROW:extension:name": "lance.blob.v2"}
         blob_arrow_schema = pa.schema(
@@ -66,9 +68,9 @@ def main() -> None:
         lance.write_dataset(
             pa.Table.from_arrays(
                 [
-                    pa.array([1, 2]),
+                    pa.array([1, 2, 3]),
                     pa.array(
-                        [{"data": b"abc", "uri": None}, None],
+                        [{"data": b"abc", "uri": None}, None, {"data": None, "uri": source.as_uri()}],
                         type=blob_storage,
                     ),
                 ],
@@ -76,6 +78,7 @@ def main() -> None:
             ),
             blob_path,
             data_storage_version="2.2",
+            allow_external_blob_outside_bases=True,
         )
         blob_only_path = root / "blob_only.lance"
         blob_only_schema = pa.schema([blob_arrow_schema.field("payload")])
@@ -186,7 +189,12 @@ def main() -> None:
                 (
                     "blob_projection",
                     "SELECT id,hex(payload) FROM ns.main.blobs ORDER BY id;",
-                    "1|616263\n2|NULL\n",
+                    "1|616263\n2|NULL\n3|65787465726E616C\n",
+                ),
+                (
+                    "blob_snapshot",
+                    "SELECT hex(payload) FROM ns.main.blobs AT (VERSION => 1) WHERE id = 3;",
+                    "65787465726E616C\n",
                 ),
             ]
             for threads in (1, 4):

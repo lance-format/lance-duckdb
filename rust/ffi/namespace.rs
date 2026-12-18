@@ -39,8 +39,7 @@ use crate::runtime;
 use super::namespace_tags::ManagedTags;
 use super::session::{record_dataset_open, record_namespace_describe};
 use super::source_resolver::{
-    activate_source_resolution_for_session, normalize_s3_uri,
-    resolve_dataset_storage_options_for_session,
+    load_dataset, normalize_s3_uri, resolve_dataset_storage_options_for_session,
 };
 use super::types::DatasetHandle;
 use super::util::{
@@ -458,15 +457,14 @@ async fn load_namespace_builder(
     session_ptr: *mut c_void,
 ) -> FfiResult<DatasetHandle> {
     let builder = configure_namespace_builder(builder, &observation, session, session_ptr)?;
-    let dataset = builder.load().await.map_err(|err| {
+    // SAFETY: The caller keeps the optional session live through the open.
+    let handle = unsafe { session_ptr.cast::<super::types::SessionHandle>().as_ref() };
+    let dataset = load_dataset(builder, handle).await.map_err(|err| {
         after_table_discovery(FfiError::new(
             namespace_error_code(&err, ErrorCode::DatasetOpen),
             format!("namespace dataset open: {err}"),
         ))
     })?;
-    unsafe {
-        activate_source_resolution_for_session(session_ptr, &dataset);
-    }
     record_dataset_open();
     Ok(DatasetHandle {
         managed_tags: observation.managed_tags,

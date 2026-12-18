@@ -923,7 +923,7 @@ fn namespace_match_query(query: &MatchQuery) -> FfiResult<models::MatchQuery> {
     if query.document_granularity.is_some() {
         return Err(unsupported_namespace_fts("document_granularity"));
     }
-    // Lance reads an absent fuzziness as automatic (by term length). The
+    // JSON null requests automatic fuzziness. Omission defaults to exact. The
     // namespace model has no value for that, and DirectoryNamespace reads an
     // absent fuzziness as 0.
     let fuzziness = query.fuzziness.ok_or_else(|| {
@@ -1105,9 +1105,22 @@ mod tests {
 
     #[test]
     fn namespace_fts_request_rejects_what_the_model_cannot_carry() {
+        let exact =
+            namespace_full_text_query(None, r#"{"match": {"column": "txt", "terms": "fox"}}"#)
+                .unwrap();
+        assert_eq!(
+            exact
+                .structured_query
+                .unwrap()
+                .query
+                .r#match
+                .unwrap()
+                .fuzziness,
+            Some(0)
+        );
         for (query, message) in [
             (
-                r#"{"match": {"column": "txt", "terms": "fox"}}"#,
+                r#"{"match": {"column": "txt", "terms": "fox", "fuzziness": null}}"#,
                 "must set fuzziness",
             ),
             (

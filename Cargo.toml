@@ -21,17 +21,17 @@ panic = "abort"
 [dependencies]
 
 # Lance and Arrow dependencies - using compatible versions
-lance = { version = "15.0.0", default-features = false, features = ["aws", "azure", "gcp", "oss", "huggingface", "tencent"] }
-lance-arrow = "15.0.0"
-lance-core = "15.0.0"
-lance-datafusion = "15.0.0"
-lance-index = "15.0.0"
-lance-io = "15.0.0"
-lance-linalg = "15.0.0"
-lance-namespace = "15.0.0"
-lance-namespace-impls = { version = "15.0.0", features = ["rest"] }
-lance-table = "15.0.0"
-lance-table-runtime = "15.0.0"
+lance = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1", default-features = false, features = ["aws", "azure", "gcp", "oss", "huggingface", "tencent"] }
+lance-arrow = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-core = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-datafusion = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-index = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-io = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-linalg = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-namespace = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-namespace-impls = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1", features = ["rest"] }
+lance-table = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-table-runtime = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
 object_store = "0.14.2"
 
 arrow = { version = "59.2.0", features = ["ffi"] }
@@ -65,5 +65,5 @@ url = "2"
 filepath = "0.2"
 
 [dev-dependencies]
-lance-file = "15.0.0"
-lance-io = { version = "15.0.0", features = ["test-util"] }
+lance-file = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1" }
+lance-io = { git = "https://github.com/lance-format/lance.git", tag = "v16.0.0-rc.1", features = ["test-util"] }

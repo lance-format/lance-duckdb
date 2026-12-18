@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::Dataset;
 use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
 use lance_core::Error;
@@ -240,8 +241,7 @@ fn is_dataset_fallback(
 ) -> bool {
     !is_target_root(uri, target_uri)
         && storage_options
-            .map(|options| options == target_storage_options)
-            .unwrap_or_else(|| target_storage_options.is_empty())
+            .is_none_or(|options| options.is_empty() || options == target_storage_options)
 }
 
 #[derive(Debug)]
@@ -283,9 +283,9 @@ impl SourceResolutionState {
         let Some(target_uri) = target_uri.as_deref() else {
             return false;
         };
-        // Exact target options identify the dataset-level fallback used for
-        // absolute `base_id=0` references. Registered bases with explicit
-        // runtime params keep their own store configuration.
+        // Lance uses the target options for same-authority references and
+        // clears them for independent stores. Both need DuckDB source resolution.
+        // Registered bases with explicit options retain their own configuration.
         let target_storage_options = self.target_storage_options.read().unwrap();
         is_dataset_fallback(target_uri, &target_storage_options, uri, storage_options)
     }
@@ -376,14 +376,17 @@ const PROVIDER_SCHEMES: &[&str] = &[
     "goosefs",
     "oss",
     "cos",
+    "cosn",
     "tos",
     "hf",
 ];
 
 fn build_source_registry(state: Arc<SourceResolutionState>) -> Arc<ObjectStoreRegistry> {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    // Never expose an unwrapped provider when Lance adds a new URI scheme.
+    let defaults = ObjectStoreRegistry::default();
+    let registry = Arc::new(ObjectStoreRegistry::empty());
     for scheme in PROVIDER_SCHEMES {
-        if let Some(inner) = registry.get_provider(scheme) {
+        if let Some(inner) = defaults.get_provider(scheme) {
             registry.insert(
                 scheme,
                 Arc::new(SourceResolvingProvider {
@@ -417,20 +420,34 @@ pub(crate) fn create_source_session(
     })
 }
 
-pub(crate) fn activate_source_resolution(session: &SessionHandle, dataset: &Dataset) {
-    if let Some(state) = &session.source_resolution {
-        state.activate(dataset);
+/// Only DuckDB source sessions can authorize absolute Blob references. Snapshot
+/// sessions have separate metadata caches but share the source store registry.
+pub(super) async fn load_dataset(
+    builder: DatasetBuilder,
+    handle: Option<&SessionHandle>,
+) -> lance_core::Result<Dataset> {
+    let Some(SessionHandle {
+        session,
+        source_resolution: Some(state),
+        ..
+    }) = handle
+    else {
+        return builder.load().await;
+    };
+    let dataset = builder
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await?;
+    if !Arc::ptr_eq(
+        &dataset.session().store_registry(),
+        &session.store_registry(),
+    ) {
+        return Err(Error::invalid_input(
+            "dataset does not use the DuckDB source registry",
+        ));
     }
-}
-
-pub(crate) unsafe fn activate_source_resolution_for_session(
-    session: *mut c_void,
-    dataset: &Dataset,
-) {
-    if !session.is_null() {
-        let handle = unsafe { &*(session as *const SessionHandle) };
-        activate_source_resolution(handle, dataset);
-    }
+    state.activate(&dataset);
+    Ok(dataset)
 }
 
 pub(crate) unsafe fn resolve_dataset_storage_options_for_session(
@@ -495,6 +512,12 @@ mod tests {
             "s3://bucket/table.lance",
             &HashMap::new(),
             "s3://other/source.bin",
+            None,
+        ));
+        assert!(is_dataset_fallback(
+            "s3://bucket/table.lance",
+            &target_options,
+            "s3://{{BUCKET_n4d2yyuy}}/source.bin",
             None,
         ));
         assert!(!is_dataset_fallback(

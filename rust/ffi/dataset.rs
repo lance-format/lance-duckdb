@@ -18,11 +18,9 @@ use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 
 use super::session::record_dataset_open;
-use super::source_resolver::activate_source_resolution_for_session;
-use super::types::DatasetHandle;
-use super::util::{
-    cstr_to_str, dataset_handle, optional_session_handle, slice_from_ptr, FfiError, FfiResult,
-};
+use super::source_resolver::load_dataset;
+use super::types::{DatasetHandle, SessionHandle};
+use super::util::{cstr_to_str, dataset_handle, slice_from_ptr, FfiError, FfiResult};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -90,30 +88,8 @@ pub unsafe extern "C" fn lance_open_dataset_with_session(
 }
 
 fn open_dataset_inner(path: *const c_char, session: *mut c_void) -> FfiResult<DatasetHandle> {
-    let session_ptr = session;
     let path_str = unsafe { cstr_to_str(path, "path")? };
-    let session = unsafe { optional_session_handle(session)? };
-    let dataset = match runtime::block_on(async {
-        let mut builder = DatasetBuilder::from_uri(path_str);
-        if let Some(session) = session {
-            builder = builder.with_session(session.clone());
-        }
-        builder.load().await
-    }) {
-        Ok(Ok(ds)) => Arc::new(ds),
-        Ok(Err(err)) => {
-            return Err(FfiError::new(
-                ErrorCode::DatasetOpen,
-                format!("dataset open '{path_str}': {err}"),
-            ))
-        }
-        Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
-    };
-    unsafe {
-        activate_source_resolution_for_session(session_ptr, &dataset);
-    }
-    record_dataset_open();
-    Ok(DatasetHandle::new(dataset))
+    open_uri(path_str, DatasetBuilder::from_uri(path_str), session)
 }
 
 #[no_mangle]
@@ -215,10 +191,7 @@ fn open_dataset_with_storage_options_inner(
     session: *mut c_void,
     version: Option<u64>,
 ) -> FfiResult<DatasetHandle> {
-    let session_ptr = session;
     let path_str = unsafe { cstr_to_str(path, "path")? };
-    let session = unsafe { optional_session_handle(session)? };
-
     if options_len > 0 && (option_keys.is_null() || option_values.is_null()) {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -254,16 +227,24 @@ fn open_dataset_with_storage_options_inner(
         storage_options.insert(key.to_string(), value.to_string());
     }
 
-    let dataset = match runtime::block_on(async {
-        let mut builder = DatasetBuilder::from_uri(path_str).with_storage_options(storage_options);
-        if let Some(version) = version {
-            builder = builder.with_version(version);
-        }
-        if let Some(session) = session {
-            builder = builder.with_session(session);
-        }
-        builder.load().await
-    }) {
+    let mut builder = DatasetBuilder::from_uri(path_str).with_storage_options(storage_options);
+    if let Some(version) = version {
+        builder = builder.with_version(version);
+    }
+    open_uri(path_str, builder, session)
+}
+
+fn open_uri(
+    path_str: &str,
+    mut builder: DatasetBuilder,
+    session: *mut c_void,
+) -> FfiResult<DatasetHandle> {
+    // SAFETY: The caller keeps the optional session live through the open.
+    let handle = unsafe { session.cast::<SessionHandle>().as_ref() };
+    if let Some(handle) = handle {
+        builder = builder.with_session(handle.session.clone());
+    }
+    let dataset = match runtime::block_on(load_dataset(builder, handle)) {
         Ok(Ok(ds)) => Arc::new(ds),
         Ok(Err(err)) => {
             return Err(FfiError::new(
@@ -274,9 +255,6 @@ fn open_dataset_with_storage_options_inner(
         Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     };
 
-    unsafe {
-        activate_source_resolution_for_session(session_ptr, &dataset);
-    }
     record_dataset_open();
     Ok(DatasetHandle::new(dataset))
 }

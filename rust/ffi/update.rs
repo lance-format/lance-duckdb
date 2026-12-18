@@ -1612,11 +1612,14 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let after = Arc::new(
-            runtime::block_on(lance::Dataset::open(&uri))
-                .unwrap()
-                .unwrap(),
-        );
+        // Both native reopens must allow the test-owned source so the first
+        // read fails because the file is missing, not because access is denied.
+        let reopen = || {
+            let builder = lance::dataset::builder::DatasetBuilder::from_uri(&uri)
+                .with_allow_external_blob_outside_bases(true);
+            Arc::new(runtime::block_on(builder.load()).unwrap().unwrap())
+        };
+        let after = reopen();
         assert_eq!(after.version().version, version + 1);
 
         // The unassigned column's external reference is preserved as a
@@ -1664,11 +1667,7 @@ mod tests {
         // Restore the source, then the preserved reference and the rewritten
         // payload are both readable with real bytes.
         std::fs::write(&other_external, b"other-external-payload").unwrap();
-        let after = Arc::new(
-            runtime::block_on(lance::Dataset::open(&uri))
-                .unwrap()
-                .unwrap(),
-        );
+        let after = reopen();
         runtime::block_on(after.validate()).unwrap().unwrap();
 
         let mut scanner = after.scan();

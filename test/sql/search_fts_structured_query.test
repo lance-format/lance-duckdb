@@ -165,8 +165,15 @@ SELECT id FROM lance_fts('fts_ns.main.t', '{"boolean": {"should": [], "must": [{
 1
 2
 
+query I
+SELECT id FROM lance_fts('fts_ns.main.t', '{"match": {"column": "txt", "terms": "fox"}}') ORDER BY id;
+----
+0
+1
+2
+
 statement error
-SELECT * FROM lance_fts('fts_ns.main.t', '{"match": {"column": "txt", "terms": "fox"}}');
+SELECT * FROM lance_fts('fts_ns.main.t', '{"match": {"column": "txt", "terms": "fox", "fuzziness": null}}');
 ----
 must set fuzziness
 
