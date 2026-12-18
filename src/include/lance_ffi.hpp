@@ -588,8 +588,9 @@ struct LanceHybridQuery {
   const char *distance_type;
   uint8_t prefilter;
   uint8_t use_index;
-  uint8_t fast_search;
   uint32_t oversample_factor;
+  uint8_t vector_fast_search;
+  uint8_t fts_fast_search;
 };
 
 // Plan lists contain the vector candidate plan followed by the full-text plan.

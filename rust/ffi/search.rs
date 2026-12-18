@@ -320,8 +320,9 @@ pub struct LanceHybridQuery {
     distance_type: *const c_char,
     prefilter: u8,
     use_index: u8,
-    fast_search: u8,
     oversample_factor: u32,
+    vector_fast_search: u8,
+    fts_fast_search: u8,
 }
 
 #[no_mangle]
@@ -471,7 +472,7 @@ fn hybrid_scanners(
         vector_scan.distance_metric(distance_type);
     }
     vector_scan.use_index(options.use_index != 0);
-    if options.fast_search != 0 {
+    if options.vector_fast_search != 0 {
         vector_scan.fast_search();
     }
     vector_scan.with_row_id();
@@ -514,7 +515,7 @@ fn hybrid_scanners(
             format!("hybrid fts search: {err}"),
         )
     })?;
-    if options.fast_search != 0 {
+    if options.fts_fast_search != 0 {
         fts_scan.fast_search();
     }
     fts_scan.with_row_id();

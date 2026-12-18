@@ -413,7 +413,7 @@ Named parameters:
 - `version` (optional): Uses the same numeric versions and named references as `lance_vector_search`. Both FTS signatures compute `_score` using the selected snapshot's text columns, index and term statistics. Omit `version` to search the current table.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
-- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments (skipping unindexed data; returns empty if no eligible index exists, except structured `combined_fields` queries which still require an inverted index).
+- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments (skipping unindexed data). When target columns are resolved, returns empty if no eligible inverted index exists; structured `combined_fields` queries and structured `match`/`phrase` queries that omit `column` still require an inverted index and fail when none exists.
 - `filter` (VARCHAR, optional): Filter expression for an attached Lance table.
 
 Output:
@@ -484,7 +484,7 @@ Named parameters:
 - `distance_type` (VARCHAR, optional): Distance metric of the vector branch, as for `lance_vector_search`.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
 - `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage for the vector branch when available. If `false`, the vector branch runs exact KNN. See [stable row IDs after compaction](#stable-row-ids-after-compaction).
-- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments in both vector and full-text branches (skipping unindexed data; returns empty for a branch without an eligible index, except structured `combined_fields` FTS queries which still require an inverted index). Matches Lance's `Scanner::fast_search()`, which re-enables vector index usage even when `use_index = false`.
+- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments in both vector and full-text branches (skipping unindexed data). Returns empty for a branch without an eligible index once target columns are resolved, except structured `combined_fields` FTS queries and structured `match`/`phrase` queries that omit `column`, which still require an inverted index and fail when none exists. Matches Lance's `Scanner::fast_search()`, which re-enables vector index usage even when `use_index = false`.
 - `alpha` (FLOAT, default `0.5`): Vector/text mixing weight. Larger values weigh vector similarity more heavily.
 - `oversample_factor` (INTEGER, default `4`): Oversample factor for candidate generation. If provided, must be > 0.
 

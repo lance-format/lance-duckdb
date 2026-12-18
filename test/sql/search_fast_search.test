@@ -138,6 +138,18 @@ physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "true"[\s\S]*
 
 query II
 EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Use Index": "false"[\s\S]*"Lance Fast Search": "true"[\s\S]*ANNSubIndex[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+physical_plan	<!REGEX>:[\s\S]*KNNVectorDistance[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
 SELECT id FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5, fast_search = true);
 ----
 physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "true"[\s\S]*
@@ -158,13 +170,25 @@ query II
 EXPLAIN (FORMAT JSON)
 SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true);
 ----
-physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "true"[\s\S]*
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Fast Search": "true"[\s\S]*"Lance FTS Fast Search": "true"[\s\S]*
 
 query II
 EXPLAIN (FORMAT JSON)
 SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true);
 ----
 physical_plan	<!REGEX>:[\s\S]*FlatMatchQuery[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Use Index": "false"[\s\S]*"Lance Vector Fast Search": "true"[\s\S]*"Lance FTS Fast Search": "true"[\s\S]*ANNSubIndex[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
+----
+physical_plan	<!REGEX>:[\s\S]*(KNNVectorDistance|FlatMatchQuery)[\s\S]*
 
 # Directory namespace vector search forwards fast_search through query_table.
 statement ok
