@@ -1,0 +1,80 @@
+# name: test/sql/search_embedded_nul.test
+# description: Preserve the complete search query and filter across the FFI
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/search_nul' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.docs AS
+SELECT id, body, [id, 0]::FLOAT[2] AS vec
+FROM (VALUES (1, 'orchid'), (2, 'fir'), (3, 'orchid fir'), (4, 'cedar')) t(id, body);
+
+statement ok
+CREATE INDEX docs_text ON ns.main.docs (body) USING INVERTED;
+
+# An escaped JSON string carries the same terms as the bound VARCHAR.
+statement ok
+PREPARE hits AS SELECT a.id, a._score = b._score
+FROM lance_fts('ns.main.docs', 'body', ?, version=2) a
+JOIN lance_fts('ns.main.docs', '{"match":{"column":"body","terms":"orchid\u0000fir","fuzziness":0}}', version=2) b USING (id)
+ORDER BY a.id;
+
+query II
+EXECUTE hits('orchid' || chr(0) || 'fir');
+----
+1	true
+2	true
+3	true
+
+query II
+SELECT id, _score IS NOT NULL
+FROM lance_hybrid_search('{TEST_DIR}/search_nul/docs.lance', 'vec', [0,0]::FLOAT[2], 'body', 'orchid' || chr(0) || 'fir', k=4)
+ORDER BY _hybrid_score DESC, id;
+----
+3	true
+1	true
+2	true
+4	false
+
+statement error
+SELECT * FROM lance_fts('ns.main.docs', '{"match":{"column":"body","terms":"orchid","fuzziness":0}}' || chr(0) || 'junk');
+----
+invalid full-text query JSON
+
+statement error
+SELECT * FROM lance_hybrid_search('ns.main.docs', 'vec', [0,0], '{"match":{"column":"body","terms":"orchid"}}' || chr(0));
+----
+invalid full-text query JSON
+
+# A zero byte in a quoted value is data. The suffix still constrains the hits.
+query I
+SELECT id FROM lance_fts('ns.main.docs', 'body', 'orchid' || chr(0) || 'fir',
+    filter='body != ''orchid' || chr(0) || 'fir'' AND id = 2');
+----
+2
+
+# The explicit filter must survive a retry without the pushed regex.
+query I
+SELECT id FROM lance_vector_search('ns.main.docs', 'vec', [0,0], version=2,
+    filter='body != ''orchid' || chr(0) || 'fir'' AND id = 3')
+WHERE regexp_matches(body, 'f.r', 'p');
+----
+3
+
+statement error
+SELECT * FROM lance_fts('ns.main.docs', 'body' || chr(0) || 'suffix', 'fir');
+----
+NUL byte
+
+statement error
+SELECT * FROM lance_vector_search('ns.main.docs', 'vec', [0,0], distance_type='l2' || chr(0) || 'suffix');
+----
+NUL byte
+
+statement error
+SELECT * FROM lance_fts('{TEST_DIR}/search_nul/docs.lance' || chr(0) || 'suffix', 'body', 'fir');
+----
+NUL byte

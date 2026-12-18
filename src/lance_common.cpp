@@ -114,7 +114,9 @@ void FillLanceNamespaceQueryConfig(
   out_config.table_id = cfg.table_id.c_str();
   out_config.k = k;
   out_config.prefilter = prefilter ? 1 : 0;
-  out_config.filter = filter.empty() ? nullptr : filter.c_str();
+  if (!filter.empty()) {
+    out_config.filter = {filter.data(), filter.size()};
+  }
 
   BuildStringPointerArray(columns, column_ptrs);
   out_config.columns = column_ptrs.empty() ? nullptr : column_ptrs.data();

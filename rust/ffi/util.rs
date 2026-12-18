@@ -182,6 +182,28 @@ pub(crate) fn canonicalize_lance_field_path(
     })
 }
 
+#[repr(C)]
+pub struct LanceStringView {
+    data: *const c_char,
+    len: usize,
+}
+
+impl LanceStringView {
+    /// The caller keeps the complete byte range alive for the borrow.
+    pub(super) unsafe fn as_str(&self, name: &'static str) -> FfiResult<&str> {
+        let bytes = unsafe { slice_from_ptr(self.data.cast::<u8>(), self.len, name)? };
+        std::str::from_utf8(bytes)
+            .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("{name} utf8: {err}")))
+    }
+
+    pub(super) unsafe fn filter_sql(&self) -> FfiResult<Option<&str>> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        unsafe { self.as_str("filter") }.map(Some)
+    }
+}
+
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const c_char, what: &'static str) -> FfiResult<&'a str> {
     if ptr.is_null() {
         return Err(FfiError::new(

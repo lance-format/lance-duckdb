@@ -10,8 +10,8 @@ use super::query_vector::{validate_query_vector, LanceKnnQuery};
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
     apply_scanner_filter, cstr_to_str, nonzero_u64_to_usize, optional_cstr_array,
-    optional_cstr_to_str, optional_distance_type, parse_optional_filter_ir, to_c_string, FfiError,
-    FfiResult,
+    optional_distance_type, parse_optional_filter_ir, to_c_string, FfiError, FfiResult,
+    LanceStringView,
 };
 
 /// Returns Lance's name for a vector search distance type, or null with the
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
 ) -> *mut c_void {
@@ -190,7 +190,7 @@ fn create_knn_stream_ir_inner(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
 ) -> FfiResult<StreamHandle> {
@@ -209,7 +209,7 @@ fn create_knn_stream_ir_inner(
     let distance_type = unsafe { optional_distance_type(distance_type)? };
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let filter_sql = unsafe { optional_cstr_to_str(filter_sql, "filter_sql")? };
+    let filter_sql = unsafe { filter_sql.filter_sql()? };
     projection_columns.push(crate::constants::DISTANCE_COLUMN.to_string());
     projection_columns.push(crate::constants::ROW_ID_COLUMN.to_string());
 
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn lance_explain_knn_scan_ir(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
     verbose: u8,
@@ -335,7 +335,7 @@ fn explain_knn_scan_ir_inner(
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
     verbose: u8,
@@ -354,7 +354,7 @@ fn explain_knn_scan_ir_inner(
     let distance_type = unsafe { optional_distance_type(distance_type)? };
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let filter_sql = unsafe { optional_cstr_to_str(filter_sql, "filter_sql")? };
+    let filter_sql = unsafe { filter_sql.filter_sql()? };
     let mut scan = handle.dataset.scan();
     scan.prefilter(prefilter != 0);
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
