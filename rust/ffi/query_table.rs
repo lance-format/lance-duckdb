@@ -29,7 +29,7 @@ use super::search::parse_fts_query_json;
 use super::types::StreamHandle;
 use super::util::{
     cstr_to_str, optional_cstr_to_str, optional_distance_type, parse_optional_filter_ir,
-    slice_from_ptr, FfiError, FfiResult,
+    slice_from_ptr, FfiError, FfiResult, LanceStringView,
 };
 
 const NAMESPACE_KIND_DIRECTORY: u8 = 0;
@@ -50,7 +50,7 @@ pub struct LanceNamespaceQueryConfig {
     headers_tsv: *const c_char,
     columns: *const *const c_char,
     columns_len: usize,
-    filter: *const c_char,
+    filter: LanceStringView,
     k: u64,
     prefilter: u8,
 }
@@ -71,7 +71,7 @@ pub struct LanceNamespaceVectorSearchOptions {
 #[repr(C)]
 pub struct LanceNamespaceFtsSearchOptions {
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     with_row_id: u8,
 }
 
@@ -173,7 +173,7 @@ unsafe fn parse_config(
     let config = unsafe { &*config };
     let table_id = unsafe { cstr_to_str(config.table_id, "table_id")? }.to_string();
     let columns = unsafe { parse_string_array(config.columns, config.columns_len, "columns")? };
-    let filter = unsafe { optional_cstr_to_string(config.filter, "filter")? };
+    let filter = unsafe { config.filter.filter_sql()? }.map(str::to_owned);
     let k = if config.k > i32::MAX as u64 {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -824,7 +824,7 @@ unsafe fn create_namespace_fts_search_stream_inner(
     }
     let options = unsafe { &*options };
     let text_column = unsafe { optional_cstr_to_str(options.text_column, "text_column")? };
-    let query = unsafe { cstr_to_str(options.query, "query")? };
+    let query = unsafe { options.query.as_str("query")? };
 
     let filter_expr = unsafe {
         parse_optional_filter_ir(

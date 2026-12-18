@@ -82,6 +82,16 @@ def main():
                 sql(f"ATTACH 'default' AS ns (TYPE lance, ENDPOINT 'http://127.0.0.1:{server.server_port}')")
                 knn = "lance_vector_search('ns.main.items', 'vec', [0,0,0,0], use_index=false"
                 fts = "lance_fts('ns.main.items', 'text', 'puppy'"
+                expect_error(
+                    sql,
+                    f"SELECT id FROM {fts} || chr(0) || 'cat', filter='text = ''a' || chr(0) || 'b''')",
+                    "query endpoint disabled",
+                )
+                assert queries[0]["full_text_query"]["string_query"]["query"] == "puppy\0cat", queries
+                assert queries[0]["filter"] == "text = 'a\0b'", queries
+                queries.clear()
+                expect_error(sql, f"SELECT id FROM {knn}, filter='id = 1' || chr(0) || ' AND false')", "NUL byte")
+                assert not queries, queries
                 for search, metric in ((knn, "_distance=9"), (fts, "_score>0")):
                     query = (
                         f"SELECT id, _rowid, {metric} FROM {search}, "

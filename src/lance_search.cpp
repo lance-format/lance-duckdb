@@ -42,6 +42,19 @@
 
 namespace duckdb {
 
+static LanceStringView SearchString(const string &value) {
+  return {value.data(), value.size()};
+}
+
+// Names still cross the FFI as C strings. Never resolve a different target.
+static const string &SearchName(const Value &arg, const char *name) {
+  const auto &value = StringValue::Get(arg);
+  if (value.find('\0') != string::npos) {
+    throw InvalidInputException("%s cannot contain a NUL byte", name);
+  }
+  return value;
+}
+
 struct LanceQueryVector {
   vector<float> float32_values;
   vector<uint8_t> uint8_values;
@@ -112,8 +125,8 @@ static bool TryLanceExplainKnn(
       refine_factor, ef,
       distance_type.empty() ? nullptr : distance_type.c_str(), columns_arg,
       columns_len, filter_ptr, NumericCast<size_t>(filter_len),
-      filter_sql.empty() ? nullptr : filter_sql.c_str(), prefilter ? 1 : 0,
-      use_index ? 1 : 0, verbose ? 1 : 0);
+      SearchString(filter_sql), prefilter ? 1 : 0, use_index ? 1 : 0,
+      verbose ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -266,8 +279,7 @@ static string ParseDistanceType(const TableFunctionBindInput &input,
   if (it == input.named_parameters.end() || it->second.IsNull()) {
     return string();
   }
-  auto value =
-      it->second.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
+  const auto &value = SearchName(it->second, "distance_type");
   auto *name = lance_normalize_distance_type(value.c_str());
   if (!name) {
     throw InvalidInputException("%s: invalid distance_type '%s'%s",
@@ -702,6 +714,7 @@ static LanceResolvedDataset
 ResolveSearchDataset(ClientContext &context, const Value &target,
                      const string &function_name,
                      optional_ptr<BoundAtClause> at) {
+  SearchName(target, "dataset path or table name");
   auto scope = at && LanceTableEntry::IsNumericAtVersion(*at)
                    ? LanceVersionScope::ALL_NAMESPACES
                    : LanceVersionScope::DIRECTORY;
@@ -761,7 +774,7 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
   }
 
   auto result = make_uniq<LanceKnnBindData>();
-  result->vector_column = input.inputs[1].GetValue<string>();
+  result->vector_column = SearchName(input.inputs[1], "vector_column");
   result->query = ParseQueryVector(input.inputs[2], "lance_vector_search");
   result->prefilter = false;
   result->namespace_filter = ParseOptionalNamedString(input, "filter");
@@ -1085,9 +1098,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
                                             : bind_data.distance_type.c_str(),
             native_column_ptrs.empty() ? nullptr : native_column_ptrs.data(),
             native_column_ptrs.size(), ir, ir_len,
-            bind_data.namespace_filter.empty()
-                ? nullptr
-                : bind_data.namespace_filter.c_str(),
+            SearchString(bind_data.namespace_filter),
             bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0);
       });
   if (!result->stream) {
@@ -1478,7 +1489,7 @@ struct LanceSearchBindData : public TableFunctionData {
     return {vector_column.c_str(),
             vector_query.knn_query(),
             TextColumnArg(),
-            text_query.c_str(),
+            SearchString(text_query),
             k,
             nprobes,
             refine_factor,
@@ -1556,7 +1567,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
           option_value_ptrs, column_ptrs, bearer_token, api_key, config);
       LanceNamespaceFtsSearchOptions options;
       options.text_column = bind_data.TextColumnArg();
-      options.query = bind_data.query.c_str();
+      options.query = SearchString(bind_data.query);
       options.with_row_id = global.with_row_id ? 1 : 0;
       local_state.stream = CreateLanceSearchStreamWithFallback(
           global, local_state, bind_data.prefilter,
@@ -1582,14 +1593,12 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
           [&](const uint8_t *ir, size_t ir_len) -> void * {
             if (bind_data.mode == LanceSearchMode::Fts) {
               return lance_create_fts_stream_ir(
-                  dataset, bind_data.TextColumnArg(), bind_data.query.c_str(),
-                  bind_data.k,
+                  dataset, bind_data.TextColumnArg(),
+                  SearchString(bind_data.query), bind_data.k,
                   native_column_ptrs.empty() ? nullptr
                                              : native_column_ptrs.data(),
                   native_column_ptrs.size(), ir, ir_len,
-                  bind_data.namespace_filter.empty()
-                      ? nullptr
-                      : bind_data.namespace_filter.c_str(),
+                  SearchString(bind_data.namespace_filter),
                   bind_data.prefilter ? 1 : 0);
             }
             auto *out_plans =
@@ -1662,7 +1671,7 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
   result->mode = LanceSearchMode::Fts;
   result->structured_query = structured_query;
   if (!structured_query) {
-    result->text_column = input.inputs[1].GetValue<string>();
+    result->text_column = SearchName(input.inputs[1], "text_column");
   }
   result->query = input.inputs.back().GetValue<string>();
   result->namespace_filter = ParseOptionalNamedString(input, "filter");
@@ -1726,7 +1735,7 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
   }
 
   auto *schema_handle = lance_get_fts_schema(
-      result->dataset, result->TextColumnArg(), result->query.c_str(),
+      result->dataset, result->TextColumnArg(), SearchString(result->query),
       result->k, result->prefilter ? 1 : 0);
   if (!schema_handle) {
     throw IOException("Failed to get Lance FTS schema: " + result->file_path +
@@ -1787,7 +1796,7 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
 
   auto result = make_uniq<LanceSearchBindData>();
   result->mode = LanceSearchMode::Hybrid;
-  result->vector_column = input.inputs[1].GetValue<string>();
+  result->vector_column = SearchName(input.inputs[1], "vector_column");
   result->vector_query =
       ParseQueryVector(input.inputs[2], "lance_hybrid_search");
   auto version = BindSearchVersion(input);
@@ -1806,7 +1815,7 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   result->structured_query = structured_query;
   if (!structured_query) {
-    result->text_column = input.inputs[3].GetValue<string>();
+    result->text_column = SearchName(input.inputs[3], "text_column");
   }
   result->text_query = input.inputs.back().GetValue<string>();
 
@@ -1977,8 +1986,9 @@ LanceSearchInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     PopulatePinnedSearchSchema(
         context,
         lance_get_fts_schema(global.pinned_dataset->Handle(),
-                             bind_data.TextColumnArg(), bind_data.query.c_str(),
-                             bind_data.k, bind_data.prefilter ? 1 : 0),
+                             bind_data.TextColumnArg(),
+                             SearchString(bind_data.query), bind_data.k,
+                             bind_data.prefilter ? 1 : 0),
         "lance_fts", bind_data.target.identifier, bind_data.names,
         bind_data.types, global.column_ids, global.pinned_schema_root,
         global.pinned_arrow_table);
@@ -2200,13 +2210,12 @@ static bool TryLanceExplainFts(void *dataset,
     column_ptrs.push_back(name.c_str());
   }
   auto *plan_ptr = lance_explain_fts_scan_ir(
-      dataset, bind_data.TextColumnArg(), bind_data.query.c_str(), bind_data.k,
-      column_ptrs.empty() ? nullptr : column_ptrs.data(), column_ptrs.size(),
+      dataset, bind_data.TextColumnArg(), SearchString(bind_data.query),
+      bind_data.k, column_ptrs.empty() ? nullptr : column_ptrs.data(),
+      column_ptrs.size(),
       filter_ir.empty() ? nullptr
                         : reinterpret_cast<const uint8_t *>(filter_ir.data()),
-      filter_ir.size(),
-      bind_data.namespace_filter.empty() ? nullptr
-                                         : bind_data.namespace_filter.c_str(),
+      filter_ir.size(), SearchString(bind_data.namespace_filter),
       bind_data.prefilter ? 1 : 0);
   if (!plan_ptr) {
     out_error = LanceConsumeLastError();

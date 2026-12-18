@@ -23,13 +23,14 @@ use super::util::{
     apply_scanner_filter, cstr_to_str, export_string_list, nonzero_u64_to_i64,
     nonzero_u64_to_usize, optional_cstr_array, optional_cstr_to_str, optional_distance_type,
     parse_optional_filter_ir, to_c_string, write_string_list, FfiError, FfiResult, LanceStringList,
+    LanceStringView,
 };
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_get_fts_schema(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     prefilter: u8,
 ) -> *mut c_void {
@@ -48,12 +49,12 @@ pub unsafe extern "C" fn lance_get_fts_schema(
 fn get_fts_schema_inner(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     prefilter: u8,
 ) -> FfiResult<SchemaHandle> {
     let text_column = unsafe { optional_cstr_to_str(text_column, "text_column")? };
-    let query = unsafe { cstr_to_str(query, "query")? };
+    let query = unsafe { query.as_str("query")? };
     let k_i64 = nonzero_u64_to_i64(k, "k")?;
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
@@ -84,13 +85,13 @@ fn get_fts_schema_inner(
 pub unsafe extern "C" fn lance_create_fts_stream_ir(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
 ) -> *mut c_void {
     match create_fts_stream_ir_inner(
@@ -122,25 +123,25 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
 fn fts_scanner(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
     code: ErrorCode,
 ) -> FfiResult<Scanner> {
     let text_column = unsafe { optional_cstr_to_str(text_column, "text_column")? };
-    let query = unsafe { cstr_to_str(query, "query")? };
+    let query = unsafe { query.as_str("query")? };
     let mut projection_columns = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
     let filter =
         unsafe { parse_optional_filter_ir(filter_ir, filter_ir_len, code, "fts filter_ir")? };
     let k_i64 = nonzero_u64_to_i64(k, "k")?;
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let filter_sql = unsafe { optional_cstr_to_str(filter_sql, "filter_sql")? };
+    let filter_sql = unsafe { filter_sql.filter_sql()? };
     let fts_query = build_fts_query(text_column, query)
         .map_err(|err| FfiError::new(code, format!("fts query: {err}")))?
         .limit(Some(k_i64));
@@ -170,13 +171,13 @@ fn fts_scanner(
 fn create_fts_stream_ir_inner(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
 ) -> FfiResult<StreamHandle> {
     let scan = fts_scanner(
@@ -208,13 +209,13 @@ fn create_fts_stream_ir_inner(
 pub unsafe extern "C" fn lance_explain_fts_scan_ir(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
 ) -> *const c_char {
     match explain_fts_scan_ir_inner(
@@ -244,13 +245,13 @@ pub unsafe extern "C" fn lance_explain_fts_scan_ir(
 fn explain_fts_scan_ir_inner(
     dataset: *mut c_void,
     text_column: *const c_char,
-    query: *const c_char,
+    query: LanceStringView,
     k: u64,
     columns: *const *const c_char,
     columns_len: usize,
     filter_ir: *const u8,
     filter_ir_len: usize,
-    filter_sql: *const c_char,
+    filter_sql: LanceStringView,
     prefilter: u8,
 ) -> FfiResult<String> {
     let scan = fts_scanner(
@@ -300,7 +301,7 @@ pub struct LanceHybridQuery {
     vector_column: *const c_char,
     vector: LanceKnnQuery,
     text_column: *const c_char,
-    text_query: *const c_char,
+    text_query: LanceStringView,
     k: u64,
     nprobes: u64,
     refine_factor: u64,
@@ -413,7 +414,7 @@ fn hybrid_scanners(
     let vector_column = unsafe { cstr_to_str(options.vector_column, "vector_column")? };
     let query = unsafe { options.vector.into_array()? };
     let text_column = unsafe { optional_cstr_to_str(options.text_column, "text_column")? };
-    let text_query = unsafe { cstr_to_str(options.text_query, "text_query")? };
+    let text_query = unsafe { options.text_query.as_str("text_query")? };
     let distance_type = unsafe { optional_distance_type(options.distance_type)? };
     let filter = unsafe {
         parse_optional_filter_ir(

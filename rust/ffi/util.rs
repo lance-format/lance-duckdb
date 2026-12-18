@@ -6,6 +6,8 @@ use anyhow::Context;
 use arrow::array::RecordBatch;
 use arrow::datatypes::Schema;
 use datafusion_expr::Expr;
+use datafusion_sql::sqlparser::dialect::{Dialect, GenericDialect};
+use datafusion_sql::sqlparser::tokenizer::{Token, Tokenizer};
 use lance::dataset::scanner::Scanner;
 use lance::session::Session;
 use lance_arrow::json::lance_json_to_arrow_json;
@@ -180,6 +182,67 @@ pub(crate) fn canonicalize_lance_field_path(
             format!("{what} path normalize: {err}"),
         )
     })
+}
+
+// Match the tokenizer settings of lance-datafusion's private LanceDialect.
+// GenericDialect alone allows nested comments and can hide a stray NUL.
+#[derive(Debug)]
+struct SearchFilterDialect;
+
+impl Dialect for SearchFilterDialect {
+    fn dialect(&self) -> std::any::TypeId {
+        GenericDialect.dialect()
+    }
+
+    fn is_identifier_start(&self, ch: char) -> bool {
+        GenericDialect.is_identifier_start(ch)
+    }
+
+    fn is_identifier_part(&self, ch: char) -> bool {
+        GenericDialect.is_identifier_part(ch)
+    }
+
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        ch == '`'
+    }
+}
+
+#[repr(C)]
+pub struct LanceStringView {
+    data: *const c_char,
+    len: usize,
+}
+
+impl LanceStringView {
+    /// The caller keeps the complete byte range alive for the borrow.
+    pub(super) unsafe fn as_str(&self, name: &'static str) -> FfiResult<&str> {
+        let bytes = unsafe { slice_from_ptr(self.data.cast::<u8>(), self.len, name)? };
+        std::str::from_utf8(bytes)
+            .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("{name} utf8: {err}")))
+    }
+
+    pub(super) unsafe fn filter_sql(&self) -> FfiResult<Option<&str>> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        let sql = unsafe { self.as_str("filter")? };
+        // Lance can finish parsing a predicate before a stray NUL token.
+        // Leave quoted literals intact and avoid tokenizing ordinary filters twice.
+        if sql.contains('\0') {
+            let tokens = Tokenizer::new(&SearchFilterDialect, sql)
+                .tokenize()
+                .map_err(|err| {
+                    FfiError::new(ErrorCode::InvalidArgument, format!("invalid filter: {err}"))
+                })?;
+            if tokens.contains(&Token::Char('\0')) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "unexpected NUL byte in filter expression",
+                ));
+            }
+        }
+        Ok(Some(sql))
+    }
 }
 
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const c_char, what: &'static str) -> FfiResult<&'a str> {
