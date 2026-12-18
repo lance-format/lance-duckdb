@@ -66,6 +66,7 @@ pub struct LanceNamespaceVectorSearchOptions {
     distance_type: *const c_char,
     use_index: u8,
     with_row_id: u8,
+    fast_search: u8,
 }
 
 #[repr(C)]
@@ -73,6 +74,7 @@ pub struct LanceNamespaceFtsSearchOptions {
     text_column: *const c_char,
     query: *const c_char,
     with_row_id: u8,
+    fast_search: u8,
 }
 
 enum NamespaceBackend {
@@ -779,6 +781,7 @@ fn apply_vector_search_options(
         request.distance_type = Some(distance_type.to_string());
     }
     request.bypass_vector_index = Some(options.use_index == 0);
+    request.fast_search = Some(options.fast_search != 0);
     Ok(())
 }
 
@@ -838,10 +841,20 @@ unsafe fn create_namespace_fts_search_stream_inner(
     let mut request = QueryTableRequest::new(config.k, QueryTableRequestVector::new());
     apply_base_request(&config, &mut request);
     apply_filter_expr(&mut request, filter_expr.as_ref())?;
-
-    request.full_text_query = Some(Box::new(namespace_full_text_query(text_column, query)?));
+    apply_fts_search_options(&mut request, text_column, query, options)?;
 
     execute_search_to_stream(config, request, options.with_row_id != 0)
+}
+
+fn apply_fts_search_options(
+    request: &mut QueryTableRequest,
+    text_column: Option<&str>,
+    query: &str,
+    options: &LanceNamespaceFtsSearchOptions,
+) -> FfiResult<()> {
+    request.full_text_query = Some(Box::new(namespace_full_text_query(text_column, query)?));
+    request.fast_search = Some(options.fast_search != 0);
+    Ok(())
 }
 
 /// The full-text query of a namespace search: `query` matched against
@@ -1023,6 +1036,7 @@ mod tests {
             distance_type: std::ptr::null(),
             use_index: 1,
             with_row_id: 0,
+            fast_search: 0,
         }
     }
 
@@ -1034,10 +1048,14 @@ mod tests {
         assert_eq!(request.nprobes, Some(3));
         assert_eq!(request.refine_factor, Some(2));
         assert_eq!(request.bypass_vector_index, Some(false));
+        assert_eq!(request.fast_search, Some(false));
 
+        let mut options = vector_options(0);
+        options.fast_search = 1;
         let mut request = QueryTableRequest::new(5, QueryTableRequestVector::new());
-        apply_vector_search_options(&mut request, &vector_options(0)).unwrap();
+        apply_vector_search_options(&mut request, &options).unwrap();
         assert_eq!(request.ef, None);
+        assert_eq!(request.fast_search, Some(true));
     }
 
     #[test]
@@ -1101,6 +1119,24 @@ mod tests {
         let string_query = query.string_query.unwrap();
         assert_eq!(string_query.query, "quick brown");
         assert_eq!(string_query.columns, Some(vec!["txt".to_string()]));
+    }
+
+    #[test]
+    fn namespace_fts_request_forwards_fast_search() {
+        let mut options = LanceNamespaceFtsSearchOptions {
+            text_column: std::ptr::null(),
+            query: std::ptr::null(),
+            with_row_id: 0,
+            fast_search: 0,
+        };
+        let mut request = QueryTableRequest::new(5, QueryTableRequestVector::new());
+        apply_fts_search_options(&mut request, Some("txt"), "quick brown", &options).unwrap();
+        assert_eq!(request.fast_search, Some(false));
+
+        options.fast_search = 1;
+        let mut request = QueryTableRequest::new(5, QueryTableRequestVector::new());
+        apply_fts_search_options(&mut request, Some("txt"), "quick brown", &options).unwrap();
+        assert_eq!(request.fast_search, Some(true));
     }
 
     #[test]

@@ -349,10 +349,11 @@ Named parameters:
 - `version` (optional): A positive integer in the `BIGINT` range selects the same snapshot as `AT (VERSION => n)` on an attached table. Numeric REST searches require direct access to that snapshot regardless of `lance_namespace_query_table`. Paths, object store URIs and directory-attached names also accept case-sensitive references such as `'tag:release'`, `'branch:dev'` or `'branch:dev:3'`. The snapshot supplies the index, output columns, row IDs and distances. Omit `version` to search the current table. A new statement resolves a named reference again.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage when available.
+- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments (skipping unindexed data; returns empty if no eligible index exists). Matches Lance's `Scanner::fast_search()`, which re-enables vector index usage even when `use_index = false`.
 - `nprobs` (BIGINT, optional): Number of IVF partitions to probe when using a vector index. Must be > 0. Only affects IVF-based vector indices.
 - `refine_factor` (BIGINT, optional): Over-fetch factor for re-ranking using original vectors. Must be > 0. A value of `1` still enables re-ranking.
 - `ef` (BIGINT, optional): Search-time candidate list size for HNSW sub-indexes (for example `IVF_HNSW_SQ`). Must be > 0 and at least `k * refine_factor`, otherwise Lance fails the query with `ef must be greater than or equal to k`. The Lance default is `1.5 * k * refine_factor`, which can give poor recall on large partitions; raise it (for example `ef = 200`) to trade latency for recall. Ignored by index types without an HNSW graph.
-- `distance_type` (VARCHAR, optional): Distance metric of `_distance`: `l2` (or `euclidean`), `cosine`, `dot`, or `hamming`, case-insensitive. If unset, a search that uses a vector index ranks by the index's metric, while an exact search (`use_index = false`, or no index) uses Lance's default for the column type (`l2` for floating-point vectors, `hamming` for binary vectors). Set it to the index's `metric_type` to compare ANN results with exact ones. Lance does not use an index built with a different metric; it runs an exact search instead.
+- `distance_type` (VARCHAR, optional): Distance metric of `_distance`: `l2` (or `euclidean`), `cosine`, `dot`, or `hamming`, case-insensitive. If unset, a search that uses a vector index ranks by the index's metric, while an exact search (`use_index = false` or no index, with `fast_search = false`) uses Lance's default for the column type (`l2` for floating-point vectors, `hamming` for binary vectors). Set it to the index's `metric_type` to compare ANN results with exact ones. Lance does not use an index built with a different metric; with `fast_search = false` it runs an exact search instead, while with `fast_search = true` it returns no rows.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
 - `explain_verbose` (BOOLEAN, default `false`): Emit a more verbose Lance plan in `EXPLAIN` output.
 - `filter` (VARCHAR, optional): Filter expression for an attached Lance table. An explicit `filter` and pushed `WHERE` predicates combine with `AND`.
@@ -423,7 +424,7 @@ across deletion and compaction. This can happen even when enough live rows
 qualify. On the same dataset, `lance_hybrid_search` can fail while assembling
 the result batch.
 
-Set `use_index = false` to scan the vectors exactly in either function. Set
+Set `use_index = false` (with `fast_search = false`) to scan the vectors exactly in either function. Set
 `distance_type` to the index's metric to preserve the ranking metric. The
 exact scan reads the candidate vectors and can cost more than an index lookup.
 In hybrid search, this option applies only to the vector branch. If text
@@ -453,6 +454,7 @@ Named parameters:
 - `version` (optional): Uses the same numeric versions and named references as `lance_vector_search`. Both FTS signatures compute `_score` using the selected snapshot's text columns, index and term statistics. Omit `version` to search the current table.
 - `k` (BIGINT, default `10`): Number of results to return. Must be > 0.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
+- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments (skipping unindexed data). When target columns are resolved, returns empty if no eligible inverted index exists; structured `combined_fields` queries and structured `match`/`phrase` queries that omit `column` still require an inverted index and fail when none exists.
 - `filter` (VARCHAR, optional): Filter expression for an attached Lance table.
 
 Output:
@@ -522,7 +524,8 @@ Named parameters:
 - `ef` (BIGINT, optional): HNSW search-time candidate list size for the vector branch. Must be > 0 and at least `k * oversample_factor` (times `refine_factor` if set), otherwise Lance fails the query with `ef must be greater than or equal to k`.
 - `distance_type` (VARCHAR, optional): Distance metric of the vector branch, as for `lance_vector_search`.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
-- `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage for the vector branch when available. If `false`, the vector branch runs exact KNN. See [stable row IDs after compaction](#stable-row-ids-after-compaction).
+- `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage for the vector branch when available. If `false` (with `fast_search = false`), the vector branch runs exact KNN. See [stable row IDs after compaction](#stable-row-ids-after-compaction).
+- `fast_search` (BOOLEAN, default `false`): If `true`, search only indexed fragments in both vector and full-text branches (skipping unindexed data). Returns empty for a branch without an eligible index once target columns are resolved, except structured `combined_fields` FTS queries and structured `match`/`phrase` queries that omit `column`, which still require an inverted index and fail when none exists. Matches Lance's `Scanner::fast_search()`, which re-enables vector index usage even when `use_index = false`.
 - `alpha` (FLOAT, default `0.5`): Vector/text mixing weight. Larger values weigh vector similarity more heavily.
 - `oversample_factor` (INTEGER, default `4`): Oversample factor for candidate generation. If provided, must be > 0.
 

@@ -92,6 +92,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    fast_search: u8,
 ) -> *mut c_void {
     match create_fts_stream_ir_inner(
         dataset,
@@ -104,6 +105,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
         filter_ir_len,
         filter_sql,
         prefilter,
+        fast_search,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -130,6 +132,7 @@ fn fts_scanner(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    fast_search: u8,
     code: ErrorCode,
 ) -> FfiResult<Scanner> {
     let text_column = unsafe { optional_cstr_to_str(text_column, "text_column")? };
@@ -152,6 +155,9 @@ fn fts_scanner(
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
     scan.full_text_search(fts_query)
         .map_err(|err| FfiError::new(code, format!("fts scan search: {err}")))?;
+    if fast_search != 0 {
+        scan.fast_search();
+    }
     scan.with_row_id();
     let filter = apply_scanner_filter(&mut scan, filter, filter_sql, code, "fts filter_sql")?;
     if let Some(filter) = &filter {
@@ -178,6 +184,7 @@ fn create_fts_stream_ir_inner(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    fast_search: u8,
 ) -> FfiResult<StreamHandle> {
     let scan = fts_scanner(
         dataset,
@@ -190,6 +197,7 @@ fn create_fts_stream_ir_inner(
         filter_ir_len,
         filter_sql,
         prefilter,
+        fast_search,
         ErrorCode::FtsStreamCreate,
     )?;
     let handle = unsafe { super::util::dataset_handle(dataset)? };
@@ -216,6 +224,7 @@ pub unsafe extern "C" fn lance_explain_fts_scan_ir(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    fast_search: u8,
 ) -> *const c_char {
     match explain_fts_scan_ir_inner(
         dataset,
@@ -228,6 +237,7 @@ pub unsafe extern "C" fn lance_explain_fts_scan_ir(
         filter_ir_len,
         filter_sql,
         prefilter,
+        fast_search,
     ) {
         Ok(plan) => {
             clear_last_error();
@@ -252,6 +262,7 @@ fn explain_fts_scan_ir_inner(
     filter_ir_len: usize,
     filter_sql: *const c_char,
     prefilter: u8,
+    fast_search: u8,
 ) -> FfiResult<String> {
     let scan = fts_scanner(
         dataset,
@@ -264,6 +275,7 @@ fn explain_fts_scan_ir_inner(
         filter_ir_len,
         filter_sql,
         prefilter,
+        fast_search,
         ErrorCode::ExplainPlan,
     )?;
     match runtime::block_on(scan.explain_plan(false)) {
@@ -309,6 +321,8 @@ pub struct LanceHybridQuery {
     prefilter: u8,
     use_index: u8,
     oversample_factor: u32,
+    vector_fast_search: u8,
+    fts_fast_search: u8,
 }
 
 #[no_mangle]
@@ -458,6 +472,9 @@ fn hybrid_scanners(
         vector_scan.distance_metric(distance_type);
     }
     vector_scan.use_index(options.use_index != 0);
+    if options.vector_fast_search != 0 {
+        vector_scan.fast_search();
+    }
     vector_scan.with_row_id();
     vector_scan.disable_scoring_autoprojection();
     vector_scan
@@ -498,6 +515,9 @@ fn hybrid_scanners(
             format!("hybrid fts search: {err}"),
         )
     })?;
+    if options.fts_fast_search != 0 {
+        fts_scan.fast_search();
+    }
     fts_scan.with_row_id();
     fts_scan.disable_scoring_autoprojection();
     fts_scan

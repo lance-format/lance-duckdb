@@ -1,0 +1,231 @@
+# name: test/sql/search_fast_search.test
+# description: fast_search option across vector, FTS, and hybrid search
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (
+  SELECT i::BIGINT AS id,
+         CASE WHEN i < 16 THEN 'orchid' ELSE 'pine' END AS body,
+         [i::FLOAT, 0.0::FLOAT, 0.0::FLOAT, 0.0::FLOAT]::FLOAT[4] AS vec
+  FROM range(32) t(i)
+) TO '{TEST_DIR}/fast_search.lance' (FORMAT lance);
+
+# Unindexed dataset: default (false) returns hits, fast_search = true returns 0 rows.
+query I
+SELECT count(*) > 0
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], k = 5);
+----
+true
+
+query I
+SELECT count(*) > 0
+FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5);
+----
+true
+
+query I
+SELECT count(*) > 0
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], 'body', 'orchid', k = 5);
+----
+true
+
+query I
+SELECT count(*)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], k = 5, fast_search = true);
+----
+0
+
+query I
+SELECT count(*)
+FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5, fast_search = true);
+----
+0
+
+query I
+SELECT count(*)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true);
+----
+0
+
+# fast_search = true follows Lance's Scanner::fast_search() and re-enables index usage even with use_index = false.
+query I
+SELECT count(*)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], k = 5, fast_search = true, use_index = false);
+----
+0
+
+query I
+SELECT count(*)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [0, 0, 0, 0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
+----
+0
+
+# Build vector and FTS indexes on initial fragment (ids 0..31), then append unindexed rows (ids 100..101).
+statement ok
+CREATE INDEX vec_idx ON '{TEST_DIR}/fast_search.lance' (vec)
+USING IVF_FLAT WITH (num_partitions = 1, metric_type = 'l2');
+
+statement ok
+CREATE INDEX fts_idx ON '{TEST_DIR}/fast_search.lance' (body) USING INVERTED;
+
+statement ok
+COPY (
+  SELECT 100::BIGINT AS id, 'orchid' AS body, [100.0, 0.0, 0.0, 0.0]::FLOAT[4] AS vec
+  UNION ALL
+  SELECT 101::BIGINT AS id, 'orchid' AS body, [101.0, 0.0, 0.0, 0.0]::FLOAT[4] AS vec
+) TO '{TEST_DIR}/fast_search.lance' (FORMAT lance, mode 'append');
+
+# With fast_search = true, indexed hits are returned and unindexed appended rows (100, 101) are skipped.
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true);
+----
+[30, 31]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+[30, 31]
+
+query III
+SELECT count(*), min(id), max(id)
+FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 50, fast_search = true);
+----
+16	0	15
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE id >= 100)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = true);
+----
+true	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE id >= 100)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = true, use_index = false);
+----
+true	0
+
+# With fast_search = false (default), unindexed appended rows (100, 101) are found.
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = false);
+----
+[100, 101]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 50, fast_search = false)
+WHERE id >= 100;
+----
+[100, 101]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 50, fast_search = false)
+WHERE id >= 100;
+----
+[100, 101]
+
+# EXPLAIN metadata and native plans reflect fast_search across vector, FTS, and hybrid.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "true"[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Use Index": "false"[\s\S]*"Lance Fast Search": "true"[\s\S]*ANNSubIndex[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+physical_plan	<!REGEX>:[\s\S]*KNNVectorDistance[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5, fast_search = true);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "true"[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5, fast_search = true);
+----
+physical_plan	<!REGEX>:[\s\S]*FlatMatchQuery[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_fts('{TEST_DIR}/fast_search.lance', 'body', 'orchid', k = 5, fast_search = false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Fast Search": "false"[\s\S]*FlatMatchQuery[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Vector Fast Search": "true"[\s\S]*"Lance FTS Fast Search": "true"[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true);
+----
+physical_plan	<!REGEX>:[\s\S]*FlatMatchQuery[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Use Index": "false"[\s\S]*"Lance Vector Fast Search": "true"[\s\S]*"Lance FTS Fast Search": "true"[\s\S]*ANNSubIndex[\s\S]*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('{TEST_DIR}/fast_search.lance', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], 'body', 'orchid', k = 5, fast_search = true, use_index = false);
+----
+physical_plan	<!REGEX>:[\s\S]*(KNNVectorDistance|FlatMatchQuery)[\s\S]*
+
+# Directory namespace vector search forwards fast_search through query_table.
+statement ok
+ATTACH '{TEST_DIR}/fast_search_ns' AS fs_ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE fs_ns.main.docs AS
+SELECT i::BIGINT AS id,
+       [i::FLOAT, 0.0::FLOAT, 0.0::FLOAT, 0.0::FLOAT]::FLOAT[4] AS vec
+FROM range(32) t(i);
+
+statement ok
+CREATE INDEX ns_vec_idx ON fs_ns.main.docs (vec)
+USING IVF_FLAT WITH (num_partitions = 1, metric_type = 'l2');
+
+statement ok
+INSERT INTO fs_ns.main.docs VALUES
+  (100, [100.0, 0.0, 0.0, 0.0]::FLOAT[4]),
+  (101, [101.0, 0.0, 0.0, 0.0]::FLOAT[4]);
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true);
+----
+[30, 31]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = true, use_index = false);
+----
+[30, 31]
+
+query T
+SELECT list(id ORDER BY id)
+FROM lance_vector_search('fs_ns.main.docs', 'vec', [100.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 2, fast_search = false);
+----
+[100, 101]
+
+statement ok
+DETACH fs_ns;
