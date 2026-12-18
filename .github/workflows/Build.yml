@@ -138,6 +138,9 @@ jobs:
       - name: Check aggregate memory lifecycle
         run: python3 test/scripts/check_exec_memory_lifecycle.py --library build/release/src/libduckdb.so
 
+      - name: Check Blob range read cancellation
+        run: python3 test/scripts/check_blob_range_interrupt.py --library build/release/src/libduckdb.so
+
       - name: Check DML RETURNING lifecycle
         run: python3 test/scripts/check_dml_returning_lifecycle.py --library build/release/src/libduckdb.so
 
