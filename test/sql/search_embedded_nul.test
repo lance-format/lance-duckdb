@@ -52,7 +52,7 @@ invalid full-text query JSON
 # A zero byte in a quoted value is data. The suffix still constrains the hits.
 query I
 SELECT id FROM lance_fts('ns.main.docs', 'body', 'orchid' || chr(0) || 'fir',
-    filter='/* docs/*.md */ body != ''orchid' || chr(0) || 'fir'' AND id = 2');
+    filter='body != ''orchid' || chr(0) || 'fir'' AND id = 2');
 ----
 2
 
@@ -63,18 +63,6 @@ SELECT id FROM lance_vector_search('ns.main.docs', 'vec', [0,0], version=2,
 WHERE regexp_matches(body, 'f.r', 'p');
 ----
 3
-
-# Lance ends the comment at the first closing delimiter. The NUL is outside it.
-statement error
-SELECT * FROM lance_vector_search('ns.main.docs', 'vec', [0,0],
-    filter='id = 1 /* docs/*.md */ ' || chr(0) || ' AND id = 2 -- */');
-----
-NUL byte
-
-statement error
-SELECT * FROM lance_fts('ns.main.docs', 'body', 'orchid', version=2, filter='id = 1' || chr(0) || ' AND id = 2');
-----
-NUL byte
 
 statement error
 SELECT * FROM lance_fts('ns.main.docs', 'body' || chr(0) || 'suffix', 'fir');

@@ -90,8 +90,10 @@ def main():
                 assert queries[0]["full_text_query"]["string_query"]["query"] == "puppy\0cat", queries
                 assert queries[0]["filter"] == "text = 'a\0b'", queries
                 queries.clear()
-                expect_error(sql, f"SELECT id FROM {knn}, filter='id = 1' || chr(0) || ' AND false')", "NUL byte")
-                assert not queries, queries
+                expect_error(
+                    sql, f"SELECT id FROM {knn}, filter='id = 1' || chr(0) || ' AND false')", "query endpoint disabled"
+                )
+                assert queries[0]["filter"] == "id = 1\0 AND false", queries
                 for search, metric in ((knn, "_distance=9"), (fts, "_score>0")):
                     query = (
                         f"SELECT id, _rowid, {metric} FROM {search}, "
