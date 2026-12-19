@@ -2,6 +2,7 @@
 
 #include "duckdb.hpp"
 
+struct ArrowSchema;
 struct LanceNamespaceQueryConfig;
 struct LanceStringList;
 
@@ -11,7 +12,27 @@ class LogicalTopN;
 void LancePushdownVersionHistoryTopN(LogicalTopN &top);
 bool LanceNamespaceQueryTableEnabled(ClientContext &context);
 
+constexpr int32_t LANCE_FFI_PANIC = 70;
+struct LanceErrorSnapshot {
+  int32_t code;
+  string message;
+};
+
+// Keeps a panic distinguishable through local catches that skip ordinary
+// unreadable datasets. DuckDB still sees an IO error.
+class LancePanicIOException final : public IOException {
+public:
+  explicit LancePanicIOException(const string &message)
+      : IOException(message) {}
+};
+
+LanceErrorSnapshot LanceTakeError();
+void LanceCheckFallback(const LanceErrorSnapshot &error, const string &context);
+string LanceConsumeLastError(const LanceErrorSnapshot &error);
 string LanceConsumeLastError();
+string LanceFormatErrorSuffix(const LanceErrorSnapshot &error);
+// Takes ownership of schema. The caller supplies an empty Arrow wrapper.
+void LanceExportSchema(void *schema, ArrowSchema &out, const char *context);
 string LanceFormatErrorSuffix();
 vector<string> LanceConsumeStringList(LanceStringList &list);
 

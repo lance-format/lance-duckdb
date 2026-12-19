@@ -12,6 +12,8 @@ class LanceDatasetCacheEntry {
 public:
   LanceDatasetCacheEntry(void *dataset_p, string display_uri_p);
   ~LanceDatasetCacheEntry();
+  static shared_ptr<LanceDatasetCacheEntry> Adopt(void *dataset,
+                                                  const string &uri);
 
   void *Handle() const { return dataset; }
   const string &DisplayUri() const { return display_uri; }

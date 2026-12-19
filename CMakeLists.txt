@@ -144,9 +144,12 @@ set(RUST_RELEASE_LIB
 # Cargo discovers Rust modules; CMake must notice changes to every module before
 # deciding whether to invoke Cargo, including newly added FFI modules.
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/rust/*.rs")
-set(RUST_FFI_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/Cargo.toml
-                     ${CMAKE_CURRENT_LIST_DIR}/Cargo.lock ${RUST_SOURCES})
+     "${CMAKE_CURRENT_LIST_DIR}/rust/*.rs"
+     "${CMAKE_CURRENT_LIST_DIR}/ffi_guard_macros/src/*.rs")
+set(RUST_FFI_DEPENDS
+    ${CMAKE_CURRENT_LIST_DIR}/Cargo.toml
+    ${CMAKE_CURRENT_LIST_DIR}/ffi_guard_macros/Cargo.toml
+    ${CMAKE_CURRENT_LIST_DIR}/Cargo.lock ${RUST_SOURCES})
 
 set(RUST_CARGO_ENV CARGO_TARGET_DIR=${RUST_TARGET_DIR}
                    MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})

@@ -428,6 +428,16 @@ OpenNamespaceDataset(void *session, const string &endpoint,
 using LanceDatasetRevalidateFn = std::function<int32_t(
     void *dataset, void **out_new_dataset, string &out_new_display_uri)>;
 
+// Hold the raw result until both the URI copy and cache allocation succeed.
+shared_ptr<LanceDatasetCacheEntry>
+LanceDatasetCacheEntry::Adopt(void *dataset, const string &uri) {
+  std::unique_ptr<void, decltype(&lance_close_dataset)> owner(
+      dataset, lance_close_dataset);
+  auto entry = make_shared_ptr<LanceDatasetCacheEntry>(dataset, uri);
+  owner.release();
+  return entry;
+}
+
 // Default revalidation: compare the cached handle's manifest identity with the
 // latest committed manifest at the dataset's resolved URI.
 static int32_t RevalidateDatasetHandle(void *dataset, void **out_new_dataset,
@@ -458,13 +468,26 @@ static shared_ptr<LanceDatasetCacheEntry> RevalidateDatasetCacheEntry(
   state.RecordRevalidation();
   void *refreshed_dataset = nullptr;
   string refreshed_display_uri;
-  if (revalidate(entry->Handle(), &refreshed_dataset, refreshed_display_uri) !=
-      0) {
+  int32_t status;
+  try {
+    status =
+        revalidate(entry->Handle(), &refreshed_dataset, refreshed_display_uri);
+  } catch (const LancePanicIOException &) {
+    // The namespace callback can fail while creating its source session,
+    // before returning a revalidation status.
+    state.Invalidate(cache_key);
+    throw;
+  }
+  if (status != 0) {
     // The entry can no longer be trusted (e.g. the dataset was dropped by an
     // external writer); drop it so the next access retries a fresh open.
+    auto error = LanceTakeError();
     state.Invalidate(cache_key);
+    LanceCheckFallback(error,
+                       "Failed to check latest version of Lance dataset: " +
+                           entry->DisplayUri());
     throw IOException("Failed to check latest version of Lance dataset: " +
-                      entry->DisplayUri() + LanceFormatErrorSuffix());
+                      entry->DisplayUri() + LanceFormatErrorSuffix(error));
   }
   if (!refreshed_dataset) {
     // Already at the latest committed version.
@@ -475,10 +498,9 @@ static shared_ptr<LanceDatasetCacheEntry> RevalidateDatasetCacheEntry(
   // the refreshed handle. The old entry stays alive for existing holders via
   // shared ownership. The display URI only changes when the revalidation
   // resolved a new physical location (namespace-backed tables).
-  auto refreshed_entry = make_shared_ptr<LanceDatasetCacheEntry>(
-      refreshed_dataset, refreshed_display_uri.empty()
-                             ? entry->DisplayUri()
-                             : std::move(refreshed_display_uri));
+  auto refreshed_entry = LanceDatasetCacheEntry::Adopt(
+      refreshed_dataset, refreshed_display_uri.empty() ? entry->DisplayUri()
+                                                       : refreshed_display_uri);
   state.Replace(cache_key, refreshed_entry);
   out_refreshed = true;
   return refreshed_entry;
@@ -552,7 +574,7 @@ static shared_ptr<LanceDatasetCacheEntry> GetOrOpenPathDataset(
         if (!dataset) {
           return shared_ptr<LanceDatasetCacheEntry>();
         }
-        return make_shared_ptr<LanceDatasetCacheEntry>(dataset, display_uri);
+        return LanceDatasetCacheEntry::Adopt(dataset, display_uri);
       },
       out_cache_hit);
 }
@@ -736,8 +758,10 @@ static void *CheckoutNamedSnapshot(void *source, const string &reference,
   void *snapshot = nullptr;
   if (lance_dataset_checkout_named_ref(source, reference.c_str(), &snapshot) <
       0) {
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to open Lance snapshot");
     throw IOException("Failed to open snapshot '%s' of Lance dataset %s%s",
-                      reference, uri, LanceFormatErrorSuffix());
+                      reference, uri, LanceFormatErrorSuffix(error));
   }
   return snapshot;
 }
@@ -755,8 +779,7 @@ GetNamedSnapshot(ClientContext &context, string key, const string &reference,
   auto source = open_source();
   auto *snapshot =
       CheckoutNamedSnapshot(source->Handle(), reference, source->DisplayUri());
-  auto pinned =
-      make_shared_ptr<LanceDatasetCacheEntry>(snapshot, source->DisplayUri());
+  auto pinned = LanceDatasetCacheEntry::Adopt(snapshot, source->DisplayUri());
   state->PinSnapshot(key, pinned);
   return pinned;
 }

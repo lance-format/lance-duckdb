@@ -40,53 +40,14 @@ pub struct LanceStringList {
     pub lengths: *mut usize,
 }
 
-/// Export each value as a boxed byte slice with its own length, so embedded NULs
-/// cross the boundary unchanged. No C string is involved in the transfer.
-pub(crate) unsafe fn write_string_list(
-    values: Vec<String>,
-    out: *mut LanceStringList,
-) -> FfiResult<()> {
-    if out.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "string list output is null",
-        ));
-    }
-
-    unsafe {
-        ptr::write_unaligned(out, empty_string_list());
-    }
-    if values.is_empty() {
-        return Ok(());
-    }
-
-    let count = values.len();
-    let mut pointers = Vec::with_capacity(count);
-    let mut lengths = Vec::with_capacity(count);
-    for value in values {
-        let mut bytes = value.into_bytes().into_boxed_slice();
-        lengths.push(bytes.len());
-        pointers.push(bytes.as_mut_ptr() as *const c_char);
-        std::mem::forget(bytes);
-    }
-    let mut items = pointers.into_boxed_slice();
-    let mut lens = lengths.into_boxed_slice();
-    unsafe {
-        ptr::write_unaligned(
-            out,
-            LanceStringList {
-                items: items.as_mut_ptr(),
-                count,
-                lengths: lens.as_mut_ptr(),
-            },
-        );
-    }
-    std::mem::forget(items);
-    std::mem::forget(lens);
-    Ok(())
+/// Holds every boxed byte slice plus the pointer and length arrays until publication.
+pub(super) struct PreparedStringList {
+    bytes: Vec<Box<[u8]>>,
+    items: Box<[*const c_char]>,
+    lengths: Box<[usize]>,
 }
 
-fn empty_string_list() -> LanceStringList {
+pub(super) fn empty_string_list() -> LanceStringList {
     LanceStringList {
         items: ptr::null_mut(),
         count: 0,
@@ -94,9 +55,68 @@ fn empty_string_list() -> LanceStringList {
     }
 }
 
-pub(crate) unsafe fn export_string_list(
-    result: FfiResult<Vec<String>>,
+/// Convert values into owned boxed slices. Does not write `out` or touch TLS.
+/// Input bytes are moved, never copied. Pointer slots stay null until publication.
+pub(super) fn prepare_string_list(values: Vec<String>) -> PreparedStringList {
+    let mut bytes = Vec::with_capacity(values.len());
+    let mut lengths = Vec::with_capacity(values.len());
+    for value in values {
+        let boxed = value.into_bytes().into_boxed_slice();
+        lengths.push(boxed.len());
+        bytes.push(boxed);
+        #[cfg(lance_ffi_fault)]
+        if bytes.len() == 1 {
+            super::fault::hit(2);
+        }
+    }
+    PreparedStringList {
+        items: vec![ptr::null(); bytes.len()].into_boxed_slice(),
+        lengths: lengths.into_boxed_slice(),
+        bytes,
+    }
+}
+
+/// Transfer prepared owners to `out`. The last action is the raw write.
+pub(super) unsafe fn publish_string_list(prepared: PreparedStringList, out: *mut LanceStringList) {
+    let PreparedStringList {
+        bytes,
+        mut items,
+        lengths,
+    } = prepared;
+    let count = lengths.len();
+    if count == 0 {
+        // SAFETY: caller checked `out` is writable. Empty lists stay null.
+        unsafe {
+            ptr::write_unaligned(out, empty_string_list());
+        }
+        return;
+    }
+
+    // `Box::into_raw` and writes into preallocated slots cannot panic. The zip
+    // visits exactly the slots that match the prepared buffers.
+    for (slot, boxed) in items.iter_mut().zip(bytes) {
+        *slot = Box::into_raw(boxed) as *mut u8 as *const c_char;
+    }
+    let items = Box::into_raw(items) as *mut *const c_char;
+    let lengths = Box::into_raw(lengths) as *mut usize;
+    // SAFETY: caller checked `out` is writable; `items` and `lengths` now own
+    // `count` leaked buffers, and this write is the last publication step.
+    unsafe {
+        ptr::write_unaligned(
+            out,
+            LanceStringList {
+                items,
+                count,
+                lengths,
+            },
+        );
+    }
+}
+
+/// Check `out`, initialize it empty, then run `produce` once and publish on success.
+pub(crate) unsafe fn export_string_list_with(
     out: *mut LanceStringList,
+    produce: impl FnOnce() -> FfiResult<Vec<String>>,
 ) -> i32 {
     if out.is_null() {
         let err = FfiError::new(ErrorCode::InvalidArgument, "string list output is null");
@@ -105,13 +125,19 @@ pub(crate) unsafe fn export_string_list(
     }
 
     // Every call starts with a valid empty output, including all error paths.
+    // SAFETY: caller provided a writable LanceStringList.
     unsafe {
         ptr::write_unaligned(out, empty_string_list());
     }
 
-    match result.and_then(|values| unsafe { write_string_list(values, out) }) {
-        Ok(()) => {
+    match produce() {
+        Ok(values) => {
+            let prepared = prepare_string_list(values);
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: `out` is non-null, initialized empty, and TLS is already clear.
+            unsafe { publish_string_list(prepared, out) };
             0
         }
         Err(err) => {
@@ -121,19 +147,32 @@ pub(crate) unsafe fn export_string_list(
     }
 }
 
+pub(crate) unsafe fn export_string_list(
+    result: FfiResult<Vec<String>>,
+    out: *mut LanceStringList,
+) -> i32 {
+    // SAFETY: same `out` contract as `export_string_list_with`.
+    unsafe { export_string_list_with(out, || result) }
+}
+
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_string_list(list: *mut LanceStringList) {
     if list.is_null() {
         return;
     }
 
+    // SAFETY: `list` is non-null; the caller provided exclusive writable storage.
     let list = unsafe { &mut *list };
     if !list.items.is_null() && !list.lengths.is_null() {
+        // SAFETY: a published list stores `count` items allocated as `Box<[*const c_char]>`.
         let items = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(list.items, list.count)) };
+        // SAFETY: the same publication stores `count` lengths as `Box<[usize]>`.
         let lengths =
             unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(list.lengths, list.count)) };
         for (item, len) in items.iter().copied().zip(lengths.iter().copied()) {
             if !item.is_null() {
+                // SAFETY: each non-null item was leaked as `Box<[u8]>` with this length.
                 unsafe {
                     drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
                         item as *mut u8,
@@ -143,6 +182,7 @@ pub unsafe extern "C" fn lance_free_string_list(list: *mut LanceStringList) {
             }
         }
     }
+    // SAFETY: `list` remains exclusive writable storage after reclaiming owners.
     unsafe { ptr::write_unaligned(list, empty_string_list()) };
 }
 
@@ -422,4 +462,96 @@ pub(crate) fn schema_to_ffi_arrow_schema(
     let data_type = arrow::datatypes::DataType::Struct(fields.into());
     arrow::ffi::FFI_ArrowSchema::try_from(&data_type)
         .map_err(|err| FfiError::new(ErrorCode::SchemaExport, format!("schema export: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::lance_last_error_code;
+    use std::cell::Cell;
+
+    unsafe fn owned_bytes(list: &LanceStringList) -> Vec<Vec<u8>> {
+        if list.count == 0 {
+            assert!(list.items.is_null() && list.lengths.is_null());
+            return Vec::new();
+        }
+        // SAFETY: a successful export publishes `count` live item pointers.
+        let items = unsafe { std::slice::from_raw_parts(list.items, list.count) };
+        // SAFETY: the same list publishes `count` lengths.
+        let lengths = unsafe { std::slice::from_raw_parts(list.lengths, list.count) };
+        items
+            .iter()
+            .zip(lengths)
+            .map(|(&ptr, &len)| {
+                // SAFETY: each published item covers `len` bytes until free.
+                unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn export_roundtrip_keeps_embedded_nul_and_frees_once() {
+        clear_last_error();
+        let mut out = empty_string_list();
+        // SAFETY: `out` is writable stack storage for this call.
+        let rc = unsafe {
+            export_string_list_with(&mut out, || Ok(vec!["a\0b".into(), "plain".into()]))
+        };
+        assert_eq!((rc, lance_last_error_code()), (0, 0));
+        // SAFETY: a successful export published live buffers into `out`.
+        assert_eq!(
+            unsafe { owned_bytes(&out) },
+            [b"a\0b".to_vec(), b"plain".to_vec()]
+        );
+        // SAFETY: `out` owns the published list until this matching free.
+        unsafe { lance_free_string_list(&mut out) };
+        // SAFETY: free reset `out` to the empty null list.
+        assert!(unsafe { owned_bytes(&out) }.is_empty());
+    }
+
+    #[test]
+    fn empty_list_stays_null_and_clears_error() {
+        set_last_error(ErrorCode::Runtime, "stale");
+        let mut out = empty_string_list();
+        // SAFETY: `out` is writable stack storage for this call.
+        let rc = unsafe { export_string_list_with(&mut out, || Ok(Vec::new())) };
+        assert_eq!((rc, lance_last_error_code()), (0, 0));
+        // SAFETY: empty success leaves `out` as the null empty list.
+        assert!(unsafe { owned_bytes(&out) }.is_empty());
+        // SAFETY: freeing an empty list is defined and keeps it null.
+        unsafe { lance_free_string_list(&mut out) };
+    }
+
+    #[test]
+    fn produce_error_leaves_empty_out_and_records_code() {
+        clear_last_error();
+        let mut out = empty_string_list();
+        // SAFETY: `out` is writable stack storage for this call.
+        let rc = unsafe {
+            export_string_list_with(&mut out, || {
+                Err(FfiError::new(ErrorCode::Runtime, "list failed"))
+            })
+        };
+        assert_eq!(rc, -1);
+        // SAFETY: the error path leaves `out` as the initialized empty list.
+        assert!(unsafe { owned_bytes(&out) }.is_empty());
+        assert_eq!(lance_last_error_code(), ErrorCode::Runtime as i32);
+        clear_last_error();
+    }
+
+    #[test]
+    fn null_out_skips_produce_and_records_invalid_argument() {
+        clear_last_error();
+        let calls = Cell::new(0);
+        // SAFETY: null `out` is an allowed invalid argument for this helper.
+        let rc = unsafe {
+            export_string_list_with(ptr::null_mut(), || {
+                calls.set(calls.get() + 1);
+                Ok(vec!["unused".into()])
+            })
+        };
+        assert_eq!((rc, calls.get()), (-1, 0));
+        assert_eq!(lance_last_error_code(), ErrorCode::InvalidArgument as i32);
+        clear_last_error();
+    }
 }

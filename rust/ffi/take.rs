@@ -64,6 +64,7 @@ fn row_address_is_in_range(fragment_row_counts: &[(u64, usize)], row_id: u64) ->
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_dataset_take_stream(
     dataset: *mut c_void,
     row_ids: *const u64,
@@ -91,6 +92,7 @@ pub unsafe extern "C" fn lance_create_dataset_take_stream(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_dataset_take_stream_unfiltered(
     dataset: *mut c_void,
     row_ids: *const u64,

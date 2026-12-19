@@ -509,6 +509,7 @@ fn cast_outputs(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_exec_schema(
     dataset: *mut c_void,
     exec_ir: *const u8,
@@ -585,6 +586,7 @@ pub struct ExecPlanHandle {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_exec_plan(
     dataset: *mut c_void,
     exec_ir: *const u8,
@@ -617,6 +619,8 @@ fn create_exec_plan_inner(
     // context. The caller must not use or release the pool after this call.
     let exec_ctx = unsafe { ptr::read(exec_ctx) };
     let pool = Arc::new(exec_ctx.memory_pool);
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
     let handle = unsafe { dataset_handle(dataset)? };
     let bytes = unsafe { slice_from_ptr(exec_ir, exec_ir_len, "exec_ir")? };
 
@@ -637,17 +641,25 @@ fn create_exec_plan_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_exec_plan_partition_count(plan: *mut c_void) -> usize {
-    if plan.is_null() {
-        return 0;
-    }
-    let plan = unsafe { &*(plan as *const ExecPlanHandle) };
-    plan.plan.output_partitioning().partition_count()
+    let count = if plan.is_null() {
+        0
+    } else {
+        // SAFETY: a non-null plan is live for the duration of this call.
+        let plan = unsafe { &*(plan as *const ExecPlanHandle) };
+        plan.plan.output_partitioning().partition_count()
+    };
+    clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    count
 }
 
 /// A stream over one output partition. Streams keep what they read alive, so
 /// they may outlive the plan handle.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_exec_plan_execute(
     plan: *mut c_void,
     partition: usize,
@@ -688,6 +700,7 @@ pub unsafe extern "C" fn lance_exec_plan_execute(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_exec_plan(plan: *mut c_void) {
     if !plan.is_null() {
         drop(unsafe { Box::from_raw(plan as *mut ExecPlanHandle) });
@@ -779,6 +792,93 @@ mod tests {
         }
         for child in plan.children() {
             aggregate_modes(child, modes);
+        }
+    }
+
+    #[test]
+    fn exec_pool_lives_until_last_stream_and_releases_on_parse_error() {
+        use std::ffi::c_char;
+        use std::mem::ManuallyDrop;
+        use std::sync::mpsc::{channel, Sender};
+        use std::time::Duration;
+
+        use crate::error::lance_last_error_code;
+        use crate::ffi::arrow_export::lance_free_batch;
+        use crate::ffi::stream::{lance_close_stream, lance_stream_next};
+
+        unsafe extern "C" fn resize(_: *mut c_void, _: usize) {}
+        unsafe extern "C" fn try_grow(
+            _: *mut c_void,
+            _: usize,
+            _: u8,
+            _: *mut c_char,
+            _: usize,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn reserved(_: *mut c_void) -> usize {
+            0
+        }
+        unsafe extern "C" fn limit(_: *mut c_void) -> usize {
+            1 << 30
+        }
+        unsafe extern "C" fn release(pool: *mut c_void) {
+            // SAFETY: every pool transfers one boxed sender to the callback table.
+            let sender = unsafe { Box::from_raw(pool.cast::<Sender<()>>()) };
+            let _ = sender.send(());
+        }
+
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let mut handle = write_dataset(&dir.path_str(), 100, 10);
+        let dataset = ptr::from_mut(&mut handle).cast();
+        set_last_error(ErrorCode::Runtime, "stale");
+        // SAFETY: a null plan is a valid zero-partition query.
+        assert_eq!(
+            unsafe { lance_exec_plan_partition_count(ptr::null_mut()) },
+            0
+        );
+        assert_eq!(lance_last_error_code(), 0);
+        for ir in [vec![0], sum_count_by_g()] {
+            let (sender, released) = channel::<()>();
+            let context = ManuallyDrop::new(LanceExecContext {
+                threads: 1,
+                memory_pool: LanceMemoryPoolCallbacks {
+                    pool: Box::into_raw(Box::new(sender)).cast(),
+                    grow: resize,
+                    shrink: resize,
+                    try_grow,
+                    reserved,
+                    memory_limit: limit,
+                    release,
+                },
+            });
+            // SAFETY: the dataset and bytes remain live. The call takes ownership
+            // of the callbacks, and each successful handle is returned once.
+            unsafe {
+                let plan = lance_create_exec_plan(dataset, ir.as_ptr(), ir.len(), &*context);
+                if ir == [0] {
+                    assert!(plan.is_null());
+                    assert_eq!(lance_last_error_code(), ErrorCode::Exec as i32);
+                } else {
+                    assert!(!plan.is_null());
+                    assert!(lance_exec_plan_partition_count(plan) > 0);
+                    assert_eq!(lance_last_error_code(), 0);
+                    let stream = lance_exec_plan_execute(plan, 0);
+                    assert!(!stream.is_null());
+                    lance_free_exec_plan(plan);
+                    assert!(released.try_recv().is_err());
+                    let mut batch = ptr::null_mut();
+                    assert_eq!(lance_stream_next(stream, &mut batch), 0);
+                    assert!(!batch.is_null());
+                    lance_free_batch(batch);
+                    assert_eq!(lance_stream_next(stream, &mut batch), 1);
+                    assert!(batch.is_null());
+                    lance_close_stream(stream);
+                }
+            }
+            // A runtime worker may release the last reference.
+            released.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(released.try_recv().is_err());
         }
     }
 

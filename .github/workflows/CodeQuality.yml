@@ -37,7 +37,12 @@ jobs:
         with:
           components: rustfmt
       - name: Check Rust formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
+      - name: Check FFI coverage and guard policies
+        run: |
+          python3 scripts/check_ffi_guard.py
+          python3 scripts/test_check_ffi_guard.py
+          cargo test --locked -p ffi_guard_macros
       - name: Install Rust build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
       - name: Test Rust FFI and namespace behavior

@@ -324,50 +324,71 @@ fn create_index_list_stream_inner(
     Ok(StreamHandle::Batches(vec![batch].into_iter()))
 }
 
+// The ABI sees a char **. Each element retains its CString ownership while
+// the list is built, including if a later name fails to convert.
+#[repr(transparent)]
+struct ColumnName(*mut c_char);
+
+impl Drop for ColumnName {
+    fn drop(&mut self) {
+        // SAFETY: each name is a unique CString transferred below.
+        drop(unsafe { std::ffi::CString::from_raw(self.0) });
+    }
+}
+
 /// Returns an array of column names that have scalar indices.
 /// The caller must free the returned array with `lance_free_scalar_indexed_columns`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_scalar_indexed_columns(
     dataset: *mut c_void,
     out_len: *mut usize,
 ) -> *mut *mut c_char {
+    if out_len.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_len is null");
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller provides writable length storage.
+    unsafe { ptr::write_unaligned(out_len, 0) };
     match list_scalar_indexed_columns_inner(dataset) {
         Ok(cols) => {
-            clear_last_error();
-            unsafe { *out_len = cols.len() };
-            if cols.is_empty() {
-                return std::ptr::null_mut();
+            let len = cols.len();
+            let mut names = Vec::with_capacity(len);
+            for col in cols {
+                names.push(ColumnName(to_c_string(col).into_raw()));
+                #[cfg(lance_ffi_fault)]
+                if names.len() == 1 {
+                    super::fault::hit(2);
+                }
             }
-            let ptrs: Vec<*mut c_char> = cols
-                .into_iter()
-                .map(|s| to_c_string(s).into_raw())
-                .collect();
-            let mut boxed = ptrs.into_boxed_slice();
-            let ptr = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
-            ptr
+            let names = names.into_boxed_slice();
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if len == 0 {
+                return ptr::null_mut();
+            }
+            // SAFETY: the same writable output receives the published array length.
+            unsafe { ptr::write_unaligned(out_len, len) };
+            Box::into_raw(names).cast()
         }
         Err(err) => {
             set_last_error(err.code, err.message);
-            unsafe { *out_len = 0 };
-            std::ptr::null_mut()
+            ptr::null_mut()
         }
     }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_scalar_indexed_columns(ptr: *mut *mut c_char, len: usize) {
     if ptr.is_null() {
         return;
     }
-    unsafe {
-        let slice = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
-        for &p in slice.iter() {
-            if !p.is_null() {
-                drop(std::ffi::CString::from_raw(p));
-            }
-        }
-    }
+    // SAFETY: ColumnName has the layout of a single pointer. The caller
+    // returns the array unmodified, exactly once, with the published length.
+    let names = ptr::slice_from_raw_parts_mut(ptr.cast::<ColumnName>(), len);
+    drop(unsafe { Box::from_raw(names) });
 }
 
 fn list_scalar_indexed_columns_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {
@@ -1330,6 +1351,67 @@ fn index_list_schema() -> SchemaHandle {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+
+    #[test]
+    fn scalar_index_list_distinguishes_empty_and_failure() {
+        use crate::error::lance_last_error_code;
+        use crate::ffi::types::DatasetHandle;
+        use arrow::array::{Int32Array, RecordBatchIterator};
+
+        let mut len = 42;
+        // SAFETY: null handles and null outputs are checked by the export.
+        unsafe {
+            assert!(
+                lance_dataset_list_scalar_indexed_columns(ptr::null_mut(), ptr::null_mut())
+                    .is_null()
+            );
+            assert!(lance_dataset_list_scalar_indexed_columns(ptr::null_mut(), &mut len).is_null());
+        }
+        assert_eq!(
+            (len, lance_last_error_code()),
+            (0, ErrorCode::InvalidArgument as i32)
+        );
+
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = runtime::block_on(Dataset::write(reader, "memory://scalar-list", None))
+            .unwrap()
+            .unwrap();
+        let mut handle = DatasetHandle::new(Arc::new(dataset.clone()));
+        len = 42;
+        // SAFETY: the handle and length remain live through the call.
+        let empty = unsafe {
+            lance_dataset_list_scalar_indexed_columns(ptr::from_mut(&mut handle).cast(), &mut len)
+        };
+        assert!(empty.is_null());
+        assert_eq!((len, lance_last_error_code()), (0, 0));
+
+        runtime::block_on(dataset.create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        ))
+        .unwrap()
+        .unwrap();
+        let mut indexed = DatasetHandle::new(Arc::new(dataset));
+        // SAFETY: the handle and length remain live through the call.
+        let names = unsafe {
+            lance_dataset_list_scalar_indexed_columns(ptr::from_mut(&mut indexed).cast(), &mut len)
+        };
+        assert!(!names.is_null());
+        assert_eq!((len, lance_last_error_code()), (1, 0));
+        // SAFETY: the array owns one NUL-terminated name until its matching free.
+        unsafe {
+            assert_eq!(CStr::from_ptr(*names), c"id");
+            lance_free_scalar_indexed_columns(names, len);
+        }
+    }
 
     #[test]
     fn if_clause_turns_only_typed_preconditions_into_no_ops() {

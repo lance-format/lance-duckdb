@@ -4,6 +4,7 @@
 #include "lance_common.hpp"
 
 #include "lance_ffi.hpp"
+#include "lance_interrupt.hpp"
 #include "lance_session_state.hpp"
 #include "lance_source_resolver.hpp"
 #include "lance_table_entry.hpp"
@@ -30,14 +31,20 @@ bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
          enabled.GetValue<bool>();
 }
 
-string LanceConsumeLastError() {
-  auto code = lance_last_error_code();
-  string message;
-  if (auto *ptr = lance_last_error_message()) {
-    message = ptr;
-    lance_free_string(ptr);
-  }
+LanceErrorSnapshot LanceTakeError() {
+  const auto code = lance_last_error_code();
+  std::unique_ptr<const char, decltype(&lance_free_string)> message(
+      lance_last_error_message(), lance_free_string);
+  return {code, message ? message.get() : ""};
+}
 
+string LanceConsumeLastError() {
+  return LanceConsumeLastError(LanceTakeError());
+}
+
+string LanceConsumeLastError(const LanceErrorSnapshot &error) {
+  const auto code = error.code;
+  const auto &message = error.message;
   if (code == 0 && message.empty()) {
     return "";
   }
@@ -51,26 +58,36 @@ string LanceConsumeLastError() {
 }
 
 string LanceFormatErrorSuffix() {
-  auto err = LanceConsumeLastError();
+  return LanceFormatErrorSuffix(LanceTakeError());
+}
+
+string LanceFormatErrorSuffix(const LanceErrorSnapshot &error) {
+  auto err = LanceConsumeLastError(error);
   if (err.empty()) {
     return "";
   }
   return " (Lance error: " + err + ")";
 }
 
-static int32_t LanceIsInterrupted(void *context) {
-  // Also covers `max_execution_time`. The hook is called from Rust and must
-  // not let an exception cross the FFI boundary.
-  try {
-    static_cast<ClientContext *>(context)->BlockingInterruptCheck();
-  } catch (const InterruptException &) {
-    return 1;
+void LanceCheckFallback(const LanceErrorSnapshot &error,
+                        const string &context) {
+  if (error.code == LANCE_FFI_PANIC) {
+    throw LancePanicIOException(context + LanceFormatErrorSuffix(error));
   }
-  return 0;
+}
+
+void LanceExportSchema(void *schema, ArrowSchema &out, const char *context) {
+  std::unique_ptr<void, decltype(&lance_free_schema)> owner(schema,
+                                                            lance_free_schema);
+  if (lance_schema_to_arrow(schema, &out) != 0) {
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, context);
+    throw IOException(string(context) + LanceFormatErrorSuffix(error));
+  }
 }
 
 LanceInterruptScope::LanceInterruptScope(ClientContext &context) {
-  lance_set_interrupt_check(LanceIsInterrupted, &context);
+  lance_set_interrupt_check(LanceIsInterrupted<ClientContext>, &context);
 }
 
 LanceInterruptScope::~LanceInterruptScope() {

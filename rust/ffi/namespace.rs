@@ -44,8 +44,8 @@ use super::source_resolver::{
 };
 use super::types::DatasetHandle;
 use super::util::{
-    cstr_to_str, export_string_list, optional_session_handle, schema_to_ffi_arrow_schema,
-    to_c_string, FfiError, FfiResult, LanceStringList,
+    cstr_to_str, export_string_list, export_string_list_with, optional_session_handle,
+    schema_to_ffi_arrow_schema, to_c_string, FfiError, FfiResult, LanceStringList,
 };
 
 unsafe fn optional_cstr_to_string(
@@ -599,6 +599,9 @@ fn list_tables_inner(
     let api_key = unsafe { optional_cstr_to_string(api_key, "api_key")? };
     let headers_tsv = unsafe { optional_cstr_to_string(headers_tsv, "headers_tsv")? };
 
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+
     let delimiter = delimiter.unwrap_or_else(|| "$".to_string());
     let namespace_parts = split_id(&namespace_id, &delimiter);
     let namespace = build_config(
@@ -638,6 +641,7 @@ fn list_tables_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_list_tables(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -647,8 +651,10 @@ pub unsafe extern "C" fn lance_namespace_list_tables(
     headers_tsv: *const c_char,
     out: *mut LanceStringList,
 ) -> i32 {
+    // SAFETY: caller keeps input C strings live; `out` is null or writable
+    // `LanceStringList` storage.
     unsafe {
-        export_string_list(
+        export_string_list_with(out, || {
             list_tables_inner(
                 endpoint,
                 namespace_id,
@@ -656,9 +662,8 @@ pub unsafe extern "C" fn lance_namespace_list_tables(
                 api_key,
                 delimiter,
                 headers_tsv,
-            ),
-            out,
-        )
+            )
+        })
     }
 }
 
@@ -681,6 +686,10 @@ fn list_namespaces_inner(
             headers_tsv,
         )
     }?;
+
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+
     let namespace = build_namespace(&connection);
 
     let values = runtime::block_on(async move {
@@ -729,6 +738,7 @@ fn list_namespaces_inner(
 /// Each input pointer must be null or point to a valid NUL-terminated string.
 /// `out` must be null or point to writable storage for a `LanceStringList`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_list_namespaces(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -738,9 +748,10 @@ pub unsafe extern "C" fn lance_namespace_list_namespaces(
     headers_tsv: *const c_char,
     out: *mut LanceStringList,
 ) -> i32 {
-    // SAFETY: out is the writable list storage promised by this function's contract.
+    // SAFETY: caller keeps input C strings live; `out` is null or writable
+    // `LanceStringList` storage promised by this function's contract.
     unsafe {
-        export_string_list(
+        export_string_list_with(out, || {
             list_namespaces_inner(
                 endpoint,
                 namespace_id,
@@ -748,9 +759,8 @@ pub unsafe extern "C" fn lance_namespace_list_namespaces(
                 api_key,
                 delimiter,
                 headers_tsv,
-            ),
-            out,
-        )
+            )
+        })
     }
 }
 

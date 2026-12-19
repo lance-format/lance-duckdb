@@ -416,11 +416,13 @@ static OperatorResultType LanceBlobRangeReadFunc(ExecutionContext &context,
         bind_data.dataset->Handle(), bind_data.column.c_str(),
         bind_data.selector, requests.data(), requests.size(),
         &result_guard.results, &result_guard.results_len);
-    context.client.BlockingInterruptCheck();
     if (status != 0) {
+      auto error = LanceTakeError();
+      context.client.BlockingInterruptCheck();
       throw IOException("Lance blob range read failed: " +
-                        LanceConsumeLastError());
+                        LanceConsumeLastError(error));
     }
+    context.client.BlockingInterruptCheck();
   }
   const size_t results_len = result_guard.results_len;
   const LanceBlobRangeResult *results = result_guard.results;

@@ -20,7 +20,7 @@ use super::session::record_dataset_open;
 use super::source_resolver::activate_source_resolution_for_session;
 use super::types::DatasetHandle;
 use super::util::{
-    cstr_to_str, export_string_list, optional_session_handle, slice_from_ptr, to_c_string,
+    cstr_to_str, export_string_list_with, optional_session_handle, slice_from_ptr, to_c_string,
     FfiError, FfiResult, LanceStringList,
 };
 
@@ -192,6 +192,9 @@ fn dir_namespace_list_tables_inner(
     let root = unsafe { cstr_to_str(root, "root")? };
     let storage_options = parse_storage_options(option_keys, option_values, options_len)?;
 
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+
     let tables = runtime::block_on(async move {
         let mut builder = DirectoryNamespaceBuilder::new(root).manifest_enabled(false);
         if !storage_options.is_empty() {
@@ -220,6 +223,7 @@ fn dir_namespace_list_tables_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dir_namespace_list_tables(
     root: *const c_char,
     option_keys: *const *const c_char,
@@ -227,11 +231,12 @@ pub unsafe extern "C" fn lance_dir_namespace_list_tables(
     options_len: usize,
     out: *mut LanceStringList,
 ) -> i32 {
+    // SAFETY: caller keeps `root` and option arrays live for `options_len`;
+    // `out` is null or writable `LanceStringList` storage.
     unsafe {
-        export_string_list(
-            dir_namespace_list_tables_inner(root, option_keys, option_values, options_len),
-            out,
-        )
+        export_string_list_with(out, || {
+            dir_namespace_list_tables_inner(root, option_keys, option_values, options_len)
+        })
     }
 }
 

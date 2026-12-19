@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -128,15 +129,18 @@ static bool TryLanceExplainKnn(
       SearchString(filter_sql), prefilter ? 1 : 0, use_index ? 1 : 0,
       verbose ? 1 : 0);
   if (!plan_ptr) {
-    out_error = LanceConsumeLastError();
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to explain Lance KNN scan");
+    out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
     }
     return false;
   }
 
-  out_plan = plan_ptr;
-  lance_free_string(plan_ptr);
+  std::unique_ptr<const char, decltype(&lance_free_string)> plan(
+      plan_ptr, lance_free_string);
+  out_plan = plan.get();
   return true;
 }
 
@@ -285,9 +289,9 @@ static string ParseDistanceType(const TableFunctionBindInput &input,
     throw InvalidInputException("%s: invalid distance_type '%s'%s",
                                 function_name, value, LanceFormatErrorSuffix());
   }
-  string result = name;
-  lance_free_string(name);
-  return result;
+  std::unique_ptr<const char, decltype(&lance_free_string)> owner(
+      name, lance_free_string);
+  return owner.get();
 }
 
 static string RequireNamespaceSearchColumn(const LanceTableEntry &table,
@@ -419,20 +423,20 @@ GetSearchPinnedDataset(ClientContext &context,
 // columns, and each column the search reads must have the type it was bound
 // with; anything else is an error rather than a misread.
 static void PopulatePinnedSearchSchema(
-    ClientContext &context, void *schema_handle, const string &function_name,
+    ClientContext &context, void *schema_handle, const char *function_name,
     const string &table_name, const vector<string> &names,
     const vector<LogicalType> &types, const vector<column_t> &column_ids,
     ArrowSchemaWrapper &schema_root, ArrowTableSchema &arrow_table) {
   if (!schema_handle) {
-    throw IOException("Failed to get the " + function_name +
+    throw IOException(string("Failed to get the ") + function_name +
                       " schema of the statement's pinned dataset" +
                       LanceFormatErrorSuffix());
   }
-  memset(&schema_root.arrow_schema, 0, sizeof(schema_root.arrow_schema));
-  auto rc = lance_schema_to_arrow(schema_handle, &schema_root.arrow_schema);
-  lance_free_schema(schema_handle);
-  if (rc != 0) {
-    throw IOException("Failed to export the " + function_name +
+  std::unique_ptr<void, decltype(&lance_free_schema)> owner(schema_handle,
+                                                            lance_free_schema);
+  schema_root.arrow_schema = {};
+  if (lance_schema_to_arrow(owner.get(), &schema_root.arrow_schema) != 0) {
+    throw IOException(string("Failed to export the ") + function_name +
                       " schema to Arrow C Data Interface" +
                       LanceFormatErrorSuffix());
   }
@@ -558,6 +562,7 @@ static void *CreateLanceSearchStreamWithFallback(GLOBAL &global, LOCAL &local,
           : reinterpret_cast<const uint8_t *>(global.lance_filter_ir.data());
   auto *stream = create(filter_ir, global.lance_filter_ir.size());
   if (!stream && filter_ir && !prefilter) {
+    LanceCheckFallback(LanceTakeError(), "Lance search filter pushdown failed");
     global.filter_pushdown_fallbacks.fetch_add(1);
     global.filter_pushed_down = false;
     local.filter_pushed_down = false;
@@ -749,7 +754,7 @@ OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
                       static_cast<unsigned long long>(version), target.path,
                       LanceFormatErrorSuffix());
   }
-  return make_shared_ptr<LanceDatasetCacheEntry>(dataset, target.path);
+  return LanceDatasetCacheEntry::Adopt(dataset, target.path);
 }
 
 static unique_ptr<FunctionData>
@@ -913,14 +918,9 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
 
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance KNN schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance KNN schema to Arrow C Data Interface");
   auto schema_coercion =
       LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
@@ -1744,14 +1744,9 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
 
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance FTS schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance FTS schema to Arrow C Data Interface");
   auto schema_coercion =
       LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
@@ -1813,6 +1808,13 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
                         result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
+  // Distance parsing also uses the FFI. Preserve the original open error
+  // while keeping ordinary argument validation ahead of reporting it.
+  LanceErrorSnapshot open_error{};
+  if (!result->dataset) {
+    open_error = LanceTakeError();
+    LanceCheckFallback(open_error, "Failed to open Lance dataset");
+  }
   result->structured_query = structured_query;
   if (!structured_query) {
     result->text_column = SearchName(input.inputs[3], "text_column");
@@ -1910,7 +1912,7 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
 
   if (!result->dataset) {
     throw IOException("Failed to open Lance dataset: " + result->file_path +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(open_error));
   }
 
   auto *schema_handle = lance_get_hybrid_schema(result->dataset);
@@ -1921,14 +1923,9 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
 
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance hybrid schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance hybrid schema to Arrow C Data Interface");
   auto schema_coercion =
       LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
@@ -2218,14 +2215,17 @@ static bool TryLanceExplainFts(void *dataset,
       filter_ir.size(), SearchString(bind_data.namespace_filter),
       bind_data.prefilter ? 1 : 0);
   if (!plan_ptr) {
-    out_error = LanceConsumeLastError();
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to explain Lance FTS scan");
+    out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
     }
     return false;
   }
-  out_plan = plan_ptr;
-  lance_free_string(plan_ptr);
+  std::unique_ptr<const char, decltype(&lance_free_string)> plan(
+      plan_ptr, lance_free_string);
+  out_plan = plan.get();
   return true;
 }
 
@@ -2251,7 +2251,9 @@ LanceSearchToString(TableFunctionToStringInput &input) {
       result["Lance Vector Plan (Bind)"] = std::move(pair[0]);
       result["Lance FTS Plan (Bind)"] = std::move(pair[1]);
     } else {
-      result["Lance Plan Error (Bind)"] = LanceConsumeLastError();
+      auto error = LanceTakeError();
+      LanceCheckFallback(error, "Failed to explain Lance hybrid scan");
+      result["Lance Plan Error (Bind)"] = LanceConsumeLastError(error);
     }
     return result;
   }

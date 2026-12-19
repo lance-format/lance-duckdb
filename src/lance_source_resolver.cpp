@@ -55,13 +55,15 @@ LanceCreateSourceSession(ClientContext &context,
   if (!resolver) {
     return nullptr;
   }
+  auto *parent = LanceGetSessionHandle(context);
   auto *owned = new LanceSourceResolver(*resolver);
   auto callbacks = LanceBuildSourceResolverCallbacks(owned);
-  auto *session =
-      lance_create_source_session(LanceGetSessionHandle(context), &callbacks);
+  auto *session = lance_create_source_session(parent, &callbacks);
   if (!session) {
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to create Lance source session");
     throw IOException("Failed to create Lance source session" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   return session;
 }
@@ -84,7 +86,7 @@ static int32_t ResolveSourceCallback(void *opaque, const char *uri,
                                      const char ***out_keys,
                                      const char ***out_values,
                                      size_t *out_count,
-                                     const char **out_error) {
+                                     const char **out_error) noexcept {
   if (!out_keys || !out_values || !out_count || !out_error) {
     return -1;
   }
@@ -93,8 +95,7 @@ static int32_t ResolveSourceCallback(void *opaque, const char *uri,
   *out_count = 0;
   *out_error = nullptr;
   if (!opaque || !uri) {
-    SOURCE_CALLBACK_RESULT.error = "Invalid source resolver callback input";
-    *out_error = SOURCE_CALLBACK_RESULT.error.c_str();
+    *out_error = "Invalid source resolver callback input";
     return -1;
   }
 
@@ -129,17 +130,24 @@ static int32_t ResolveSourceCallback(void *opaque, const char *uri,
     }
     return 0;
   } catch (std::exception &ex) {
-    SOURCE_CALLBACK_RESULT.error = ex.what();
-    *out_error = SOURCE_CALLBACK_RESULT.error.c_str();
+    try {
+      SOURCE_CALLBACK_RESULT.error = ex.what();
+      *out_error = SOURCE_CALLBACK_RESULT.error.c_str();
+    } catch (...) {
+      *out_error = "Source resolution failed";
+    }
+    return -1;
+  } catch (...) {
+    *out_error = "Source resolution failed";
     return -1;
   }
 }
 
-static void DestroySourceResolverCallback(void *opaque) {
+static void DestroySourceResolverCallback(void *opaque) noexcept {
   delete static_cast<LanceSourceResolver *>(opaque);
 }
 
-static void ReleaseSourceCallback(void *) {
+static void ReleaseSourceCallback(void *) noexcept {
   SOURCE_CALLBACK_RESULT = LanceSourceCallbackResult();
 }
 

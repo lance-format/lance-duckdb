@@ -60,6 +60,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -258,6 +259,8 @@ LanceScanCardinality(ClientContext &context, const FunctionData *bind_data_p) {
     }
     auto rows = lance_dataset_count_rows(bind_data.dataset);
     if (rows < 0) {
+      LanceCheckFallback(LanceTakeError(),
+                         "Failed to estimate Lance row count");
       return nullptr;
     }
     count = NumericCast<idx_t>(rows);
@@ -374,6 +377,8 @@ LanceScanGetPartitionStats(ClientContext &context,
     }
     auto rows = lance_dataset_count_rows(bind_data.dataset);
     if (rows < 0) {
+      LanceCheckFallback(LanceTakeError(),
+                         "Failed to estimate Lance row count");
       return {};
     }
     count = NumericCast<idx_t>(rows);
@@ -604,15 +609,18 @@ static bool TryLanceExplainDatasetScan(
       nested_projection, filter_ptr, NumericCast<size_t>(filter_len), limit_i64,
       offset_i64, verbose ? 1 : 0);
   if (!plan_ptr) {
-    out_error = LanceConsumeLastError();
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to explain Lance dataset scan");
+    out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
     }
     return false;
   }
 
-  out_plan = plan_ptr;
-  lance_free_string(plan_ptr);
+  std::unique_ptr<const char, decltype(&lance_free_string)> plan(
+      plan_ptr, lance_free_string);
+  out_plan = plan.get();
   return true;
 }
 
@@ -1266,23 +1274,17 @@ static unique_ptr<FunctionData> LanceScanBind(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
 
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   auto *schema_handle = lance_get_schema(result->dataset);
   if (!schema_handle) {
     throw IOException("Failed to get schema from Lance dataset: " +
                       result->file_path + LanceFormatErrorSuffix());
   }
 
-  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   memset(&result->schema_root->arrow_schema, 0,
          sizeof(result->schema_root->arrow_schema));
-  if (lance_schema_to_arrow(schema_handle,
-                            &result->schema_root->arrow_schema) != 0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(schema_handle, result->schema_root->arrow_schema,
+                    "Failed to export Lance schema to Arrow C Data Interface");
   auto schema_coercion =
       LanceCoerceArrowSchemaForDuckDB(&result->schema_root->arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
@@ -1301,14 +1303,9 @@ static unique_ptr<FunctionData> LanceScanBind(ClientContext &context,
   }
   memset(&result->scan_schema_root.arrow_schema, 0,
          sizeof(result->scan_schema_root.arrow_schema));
-  if (lance_schema_to_arrow(scan_schema_handle,
-                            &result->scan_schema_root.arrow_schema) != 0) {
-    lance_free_schema(scan_schema_handle);
-    throw IOException(
-        "Failed to export Lance scan schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(scan_schema_handle);
+  LanceExportSchema(
+      scan_schema_handle, result->scan_schema_root.arrow_schema,
+      "Failed to export Lance scan schema to Arrow C Data Interface");
   LanceCoerceArrowSchemaForDuckDB(&result->scan_schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->scan_arrow_table, result->scan_schema_root.arrow_schema);
@@ -1370,6 +1367,7 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
                       result->file_path + LanceFormatErrorSuffix());
   }
 
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   auto *schema_handle = lance_get_schema(result->dataset);
   if (!schema_handle) {
     throw IOException(
@@ -1377,17 +1375,10 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
         result->file_path + LanceFormatErrorSuffix());
   }
 
-  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   memset(&result->schema_root->arrow_schema, 0,
          sizeof(result->schema_root->arrow_schema));
-  if (lance_schema_to_arrow(schema_handle,
-                            &result->schema_root->arrow_schema) != 0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(schema_handle, result->schema_root->arrow_schema,
+                    "Failed to export Lance schema to Arrow C Data Interface");
   auto schema_coercion =
       LanceCoerceArrowSchemaForDuckDB(&result->schema_root->arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
@@ -1407,14 +1398,9 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
   }
   memset(&result->scan_schema_root.arrow_schema, 0,
          sizeof(result->scan_schema_root.arrow_schema));
-  if (lance_schema_to_arrow(scan_schema_handle,
-                            &result->scan_schema_root.arrow_schema) != 0) {
-    lance_free_schema(scan_schema_handle);
-    throw IOException(
-        "Failed to export Lance scan schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(scan_schema_handle);
+  LanceExportSchema(
+      scan_schema_handle, result->scan_schema_root.arrow_schema,
+      "Failed to export Lance scan schema to Arrow C Data Interface");
   LanceCoerceArrowSchemaForDuckDB(&result->scan_schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->scan_arrow_table, result->scan_schema_root.arrow_schema);
@@ -1646,14 +1632,9 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                         display_uri + LanceFormatErrorSuffix());
     }
     scan_state.native_schema_root.arrow_schema = {};
-    if (lance_schema_to_arrow(
-            schema_handle, &scan_state.native_schema_root.arrow_schema) != 0) {
-      lance_free_schema(schema_handle);
-      throw IOException(
-          "Failed to export Lance schema to Arrow C Data Interface" +
-          LanceFormatErrorSuffix());
-    }
-    lance_free_schema(schema_handle);
+    LanceExportSchema(
+        schema_handle, scan_state.native_schema_root.arrow_schema,
+        "Failed to export Lance schema to Arrow C Data Interface");
     LanceCoerceArrowSchemaForDuckDB(
         &scan_state.native_schema_root.arrow_schema);
     ArrowTableFunction::PopulateArrowTableSchema(
@@ -1667,15 +1648,9 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                         display_uri + LanceFormatErrorSuffix());
     }
     scan_state.native_scan_schema_root.arrow_schema = {};
-    if (lance_schema_to_arrow(
-            scan_schema_handle,
-            &scan_state.native_scan_schema_root.arrow_schema) != 0) {
-      lance_free_schema(scan_schema_handle);
-      throw IOException(
-          "Failed to export Lance scan schema to Arrow C Data Interface" +
-          LanceFormatErrorSuffix());
-    }
-    lance_free_schema(scan_schema_handle);
+    LanceExportSchema(
+        scan_schema_handle, scan_state.native_scan_schema_root.arrow_schema,
+        "Failed to export Lance scan schema to Arrow C Data Interface");
     LanceCoerceArrowSchemaForDuckDB(
         &scan_state.native_scan_schema_root.arrow_schema);
     ArrowTableFunction::PopulateArrowTableSchema(
@@ -1934,6 +1909,11 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     // Detect heavy columns: stats-based with type-based fallback.
     unordered_set<string> heavy_columns;
     auto total_rows = lance_dataset_count_rows(dataset);
+    if (total_rows < 0) {
+      LanceCheckFallback(
+          LanceTakeError(),
+          "Failed to count Lance rows for deferred materialization");
+    }
     if (total_rows > 0) {
       size_t stats_len = 0;
       vector<const char *> paths;
@@ -1943,7 +1923,15 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       auto stats = lance_dataset_list_named_field_stats(
           dataset, paths.data(), paths.size(), &stats_len);
       unordered_set<string> stats_covered;
-      if (stats) {
+      if (!stats) {
+        LanceCheckFallback(LanceTakeError(),
+                           "Failed to read Lance field statistics");
+      } else {
+        auto free_stats = [stats_len](LanceNamedFieldStats *ptr) {
+          lance_free_named_field_stats_list(ptr, stats_len);
+        };
+        std::unique_ptr<LanceNamedFieldStats, decltype(free_stats)> owner(
+            stats, free_stats);
         for (size_t i = 0; i < stats_len; i++) {
           if (!stats[i].name) {
             continue;
@@ -1956,7 +1944,6 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
             heavy_columns.insert(col_name);
           }
         }
-        lance_free_named_field_stats_list(stats, stats_len);
       }
       for (idx_t ci = 0; ci < scan_state.scan_column_names.size(); ci++) {
         auto &name = scan_state.scan_column_names[ci];
@@ -2123,6 +2110,21 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       size_t indexed_cols_len = 0;
       auto indexed_cols_ptr =
           lance_dataset_list_scalar_indexed_columns(dataset, &indexed_cols_len);
+      if (!indexed_cols_ptr) {
+        // An empty index list is also returned as null, with a clear error
+        // slot.
+        LanceCheckFallback(LanceTakeError(),
+                           "Failed to list Lance scalar indexes");
+        if (indexed_cols_len) {
+          throw InternalException(
+              "Lance returned null scalar indexes with a nonzero count");
+        }
+      }
+      auto free_columns = [indexed_cols_len](char **ptr) {
+        lance_free_scalar_indexed_columns(ptr, indexed_cols_len);
+      };
+      std::unique_ptr<char *, decltype(free_columns)> owner(indexed_cols_ptr,
+                                                            free_columns);
       bool has_indexed_filter = false;
       for (size_t i = 0; i < indexed_cols_len; i++) {
         if (indexed_cols_ptr[i] &&
@@ -2131,7 +2133,6 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
           break;
         }
       }
-      lance_free_scalar_indexed_columns(indexed_cols_ptr, indexed_cols_len);
       if (has_indexed_filter) {
         scan_state.use_dataset_scanner = true;
         scan_state.max_threads = 1;
@@ -2334,6 +2335,8 @@ static bool LanceScanOpenStream(ClientContext &context,
       }
       // Without a pushed LIMIT, retrying without the remote filter preserves
       // correctness because DuckDB still evaluates the predicate locally.
+      LanceCheckFallback(LanceTakeError(),
+                         "Lance namespace query_table filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_namespace_scan_stream_ir(
@@ -2370,6 +2373,8 @@ static bool LanceScanOpenStream(ClientContext &context,
       }
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
+      LanceCheckFallback(LanceTakeError(),
+                         "Lance dataset scan filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_dataset_stream_ir(
@@ -2389,6 +2394,8 @@ static bool LanceScanOpenStream(ClientContext &context,
     if (!stream && filter_ir) {
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
+      LanceCheckFallback(LanceTakeError(),
+                         "Lance fragment scan filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_fragment_stream_ir(
@@ -2548,8 +2555,13 @@ static void LanceFillDeferredColumns(ClientContext &context,
   // batch).
   void *extra_batch = nullptr;
   auto extra_rc = lance_stream_next(take_stream, &extra_batch);
-  if (extra_rc == 0 && extra_batch) {
-    lance_free_batch(extra_batch);
+  std::unique_ptr<void, decltype(&lance_free_batch)> extra_owner(
+      extra_batch, lance_free_batch);
+  if (extra_rc != 0 && extra_rc != 1) {
+    throw IOException("Failed to finish deferred take stream" +
+                      LanceFormatErrorSuffix());
+  }
+  if (extra_rc != 1 || extra_batch) {
     throw InternalException(
         "Deferred take returned multiple batches (expected one)");
   }
@@ -3799,24 +3811,22 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
               : reinterpret_cast<const uint8_t *>(exec_bind->exec_ir.data()),
           exec_bind->exec_ir.size());
       if (!schema_handle) {
+        auto error = LanceTakeError();
+        LanceCheckFallback(error, "Failed to validate Lance exec IR");
         throw IOException("Failed to validate Lance exec IR: " +
-                          LanceConsumeLastError());
+                          LanceConsumeLastError(error));
       }
       memset(&exec_bind->schema_root.arrow_schema, 0,
              sizeof(exec_bind->schema_root.arrow_schema));
-      if (lance_schema_to_arrow(schema_handle,
-                                &exec_bind->schema_root.arrow_schema) != 0) {
-        lance_free_schema(schema_handle);
-        throw IOException(
-            "Failed to export exec schema to Arrow C interface: " +
-            LanceFormatErrorSuffix());
-      }
-      lance_free_schema(schema_handle);
+      LanceExportSchema(schema_handle, exec_bind->schema_root.arrow_schema,
+                        "Failed to export exec schema to Arrow C interface: ");
       LanceCoerceArrowSchemaForDuckDB(&exec_bind->schema_root.arrow_schema);
       ArrowTableFunction::PopulateArrowTableSchema(
           context, exec_bind->arrow_table, exec_bind->schema_root.arrow_schema);
       exec_names = exec_bind->arrow_table.GetNames();
       exec_types = exec_bind->arrow_table.GetTypes();
+    } catch (const LancePanicIOException &) {
+      throw;
     } catch (...) {
       if (failfast()) {
         throw;
@@ -4063,13 +4073,18 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
     }
 
     auto path = get.parameters[0].GetValue<string>();
-    auto *dataset = LanceOpenDataset(context, path);
+    std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
+        LanceOpenDataset(context, path), lance_close_dataset);
     if (!dataset) {
+      LanceCheckFallback(
+          LanceTakeError(),
+          "Failed to open Lance dataset for cardinality estimation");
       return op;
     }
-    auto rows = lance_dataset_count_rows(dataset);
-    lance_close_dataset(dataset);
+    auto rows = lance_dataset_count_rows(dataset.get());
     if (rows < 0) {
+      LanceCheckFallback(LanceTakeError(),
+                         "Failed to estimate Lance row count");
       return op;
     }
     LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));
@@ -4088,6 +4103,7 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
 
   auto rows = lance_dataset_count_rows(scan_bind.dataset);
   if (rows < 0) {
+    LanceCheckFallback(LanceTakeError(), "Failed to estimate Lance row count");
     return op;
   }
   LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));
@@ -4297,9 +4313,9 @@ struct LanceExecGlobalState : public GlobalTableFunctionState {
 [[noreturn]] static void ThrowLanceExecError(const string &message) {
   // Mirrored by ErrorCode::OutOfMemory in rust/error.rs.
   static constexpr int32_t LANCE_FFI_OUT_OF_MEMORY = 65;
-  auto code = lance_last_error_code();
-  auto suffix = LanceFormatErrorSuffix();
-  if (code == LANCE_FFI_OUT_OF_MEMORY) {
+  auto error = LanceTakeError();
+  auto suffix = LanceFormatErrorSuffix(error);
+  if (error.code == LANCE_FFI_OUT_OF_MEMORY) {
     throw OutOfMemoryException(message + suffix);
   }
   throw IOException(message + suffix);
@@ -4356,14 +4372,9 @@ static unique_ptr<FunctionData> LanceExecBind(ClientContext &context,
 
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance exec schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance exec schema to Arrow C Data Interface");
   LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->arrow_table, result->schema_root.arrow_schema);
@@ -4407,6 +4418,9 @@ LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     ThrowLanceExecError("Failed to plan Lance exec");
   }
   global.partition_count = lance_exec_plan_partition_count(global.plan);
+  if (!global.partition_count && lance_last_error_code() != 0) {
+    ThrowLanceExecError("Failed to count Lance exec partitions");
+  }
   return state;
 }
 
@@ -4650,23 +4664,17 @@ LanceTableEntry::GetScanFunction(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
 
+  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   auto *schema_handle = lance_get_schema(result->dataset);
   if (!schema_handle) {
     throw IOException("Failed to get schema from Lance dataset: " +
                       result->file_path + LanceFormatErrorSuffix());
   }
 
-  result->schema_root = make_shared_ptr<ArrowSchemaWrapper>();
   memset(&result->schema_root->arrow_schema, 0,
          sizeof(result->schema_root->arrow_schema));
-  if (lance_schema_to_arrow(schema_handle,
-                            &result->schema_root->arrow_schema) != 0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(schema_handle, result->schema_root->arrow_schema,
+                    "Failed to export Lance schema to Arrow C Data Interface");
   auto live = LanceTableSchema::FromArrow(
       context, result->schema_root->arrow_schema, result->arrow_table);
   result->names =
@@ -4684,14 +4692,9 @@ LanceTableEntry::GetScanFunction(ClientContext &context,
   }
   memset(&result->scan_schema_root.arrow_schema, 0,
          sizeof(result->scan_schema_root.arrow_schema));
-  if (lance_schema_to_arrow(scan_schema_handle,
-                            &result->scan_schema_root.arrow_schema) != 0) {
-    lance_free_schema(scan_schema_handle);
-    throw IOException(
-        "Failed to export Lance scan schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(scan_schema_handle);
+  LanceExportSchema(
+      scan_schema_handle, result->scan_schema_root.arrow_schema,
+      "Failed to export Lance scan schema to Arrow C Data Interface");
   LanceCoerceArrowSchemaForDuckDB(&result->scan_schema_root.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->scan_arrow_table, result->scan_schema_root.arrow_schema);

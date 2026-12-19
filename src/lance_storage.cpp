@@ -342,6 +342,8 @@ static LanceTableSchema ReadDirectoryInventorySchema(ClientContext &context,
                                                      void *dataset) {
   try {
     return LanceTableSchema::FromDataset(context, dataset);
+  } catch (const LancePanicIOException &) {
+    throw;
   } catch (const Exception &ex) {
     switch (ErrorData(ex).Type()) {
     case ExceptionType::NOT_IMPLEMENTED:
@@ -1527,6 +1529,8 @@ public:
     try {
       found->second =
           shared_ptr<CatalogEntry>(table.Rebuild(*transaction.context));
+    } catch (const LancePanicIOException &) {
+      throw;
     } catch (IOException &) {
       return false;
     }
@@ -1757,6 +1761,8 @@ private:
           found->second = shared_ptr<CatalogEntry>(
               table.Rebuild(*transaction.context, read_schema));
         }
+      } catch (const LancePanicIOException &) {
+        throw;
       } catch (IOException &) {
         // Preserve metadata access and DROP when storage is unavailable.
         // Scan and DML binding still validate the live schema and fail closed.

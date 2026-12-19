@@ -16,8 +16,10 @@ LanceSharedSessionEntry::LanceSharedSessionEntry() {
   session_id = LANCE_SHARED_SESSION_ID_GEN.fetch_add(1);
   session = lance_create_session(0, 0);
   if (!session) {
+    auto error = LanceTakeError();
+    LanceCheckFallback(error, "Failed to create Lance session");
     throw IOException("Failed to create Lance session" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
 }
 
@@ -77,6 +79,10 @@ void LanceSessionState::WriteProfilingInformation(std::ostream &ss) {
     return;
   }
 
+  if (session) {
+    // Optional profiling must not leak a failed stats request to the next call.
+    lance_free_string(lance_last_error_message());
+  }
   ss << "Lance Session Cache: scope=database_shared shared_session_id="
      << (shared_session ? shared_session->Id() : 0)
      << " object_cache_hit=" << (shared_session_cache_hit ? "true" : "false")
