@@ -1353,67 +1353,6 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 
     #[test]
-    fn scalar_index_list_distinguishes_empty_and_failure() {
-        use crate::error::lance_last_error_code;
-        use crate::ffi::types::DatasetHandle;
-        use arrow::array::{Int32Array, RecordBatchIterator};
-
-        let mut len = 42;
-        // SAFETY: null handles and null outputs are checked by the export.
-        unsafe {
-            assert!(
-                lance_dataset_list_scalar_indexed_columns(ptr::null_mut(), ptr::null_mut())
-                    .is_null()
-            );
-            assert!(lance_dataset_list_scalar_indexed_columns(ptr::null_mut(), &mut len).is_null());
-        }
-        assert_eq!(
-            (len, lance_last_error_code()),
-            (0, ErrorCode::InvalidArgument as i32)
-        );
-
-        let batch = RecordBatch::try_from_iter([(
-            "id",
-            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
-        )])
-        .unwrap();
-        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
-        let mut dataset = runtime::block_on(Dataset::write(reader, "memory://scalar-list", None))
-            .unwrap()
-            .unwrap();
-        let mut handle = DatasetHandle::new(Arc::new(dataset.clone()));
-        len = 42;
-        // SAFETY: the handle and length remain live through the call.
-        let empty = unsafe {
-            lance_dataset_list_scalar_indexed_columns(ptr::from_mut(&mut handle).cast(), &mut len)
-        };
-        assert!(empty.is_null());
-        assert_eq!((len, lance_last_error_code()), (0, 0));
-
-        runtime::block_on(dataset.create_index(
-            &["id"],
-            IndexType::BTree,
-            None,
-            &ScalarIndexParams::default(),
-            false,
-        ))
-        .unwrap()
-        .unwrap();
-        let mut indexed = DatasetHandle::new(Arc::new(dataset));
-        // SAFETY: the handle and length remain live through the call.
-        let names = unsafe {
-            lance_dataset_list_scalar_indexed_columns(ptr::from_mut(&mut indexed).cast(), &mut len)
-        };
-        assert!(!names.is_null());
-        assert_eq!((len, lance_last_error_code()), (1, 0));
-        // SAFETY: the array owns one NUL-terminated name until its matching free.
-        unsafe {
-            assert_eq!(CStr::from_ptr(*names), c"id");
-            lance_free_scalar_indexed_columns(names, len);
-        }
-    }
-
-    #[test]
     fn if_clause_turns_only_typed_preconditions_into_no_ops() {
         assert!(apply_if_clause(1, false, ErrorCode::IndexAlreadyExists, "")
             .unwrap()

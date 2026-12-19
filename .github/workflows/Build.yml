@@ -104,7 +104,7 @@ jobs:
           mkdir -p build/ffi-fault
           mv build/release/cargo build/ffi-fault/abort
           mv build/unwind/cargo build/ffi-fault/unwind
-          python3 test/ffi/build_namespace_boundary.py
+          python3 test/ffi/check_read_boundary.py
 
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && success()

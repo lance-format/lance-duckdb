@@ -468,90 +468,68 @@ pub(crate) fn schema_to_ffi_arrow_schema(
 mod tests {
     use super::*;
     use crate::error::lance_last_error_code;
-    use std::cell::Cell;
 
-    unsafe fn owned_bytes(list: &LanceStringList) -> Vec<Vec<u8>> {
-        if list.count == 0 {
-            assert!(list.items.is_null() && list.lengths.is_null());
-            return Vec::new();
-        }
-        // SAFETY: a successful export publishes `count` live item pointers.
-        let items = unsafe { std::slice::from_raw_parts(list.items, list.count) };
-        // SAFETY: the same list publishes `count` lengths.
-        let lengths = unsafe { std::slice::from_raw_parts(list.lengths, list.count) };
-        items
-            .iter()
-            .zip(lengths)
-            .map(|(&ptr, &len)| {
-                // SAFETY: each published item covers `len` bytes until free.
-                unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
-            })
-            .collect()
+    fn assert_empty(out: &LanceStringList) {
+        assert_eq!(out.count, 0);
+        assert!(out.items.is_null() && out.lengths.is_null());
     }
 
     #[test]
     fn export_roundtrip_keeps_embedded_nul_and_frees_once() {
-        clear_last_error();
+        let expected = ["a\0b", "plain"];
         let mut out = empty_string_list();
         // SAFETY: `out` is writable stack storage for this call.
-        let rc = unsafe {
-            export_string_list_with(&mut out, || Ok(vec!["a\0b".into(), "plain".into()]))
-        };
-        assert_eq!((rc, lance_last_error_code()), (0, 0));
-        // SAFETY: a successful export published live buffers into `out`.
+        let rc =
+            unsafe { export_string_list_with(&mut out, || Ok(expected.map(String::from).into())) };
         assert_eq!(
-            unsafe { owned_bytes(&out) },
-            [b"a\0b".to_vec(), b"plain".to_vec()]
+            (rc, lance_last_error_code(), out.count),
+            (0, 0, expected.len())
         );
-        // SAFETY: `out` owns the published list until this matching free.
-        unsafe { lance_free_string_list(&mut out) };
-        // SAFETY: free reset `out` to the empty null list.
-        assert!(unsafe { owned_bytes(&out) }.is_empty());
+        assert!(!out.items.is_null() && !out.lengths.is_null());
+        // SAFETY: all count entries and their bytes stay live until the matching free.
+        unsafe {
+            for (i, text) in expected.iter().enumerate() {
+                let bytes = (*out.items.add(i)).cast::<u8>();
+                assert!(!bytes.is_null());
+                assert_eq!(*out.lengths.add(i), text.len());
+                assert_eq!(
+                    std::slice::from_raw_parts(bytes, text.len()),
+                    text.as_bytes()
+                );
+            }
+            lance_free_string_list(&mut out);
+        }
+        assert_empty(&out);
     }
 
     #[test]
-    fn empty_list_stays_null_and_clears_error() {
-        set_last_error(ErrorCode::Runtime, "stale");
+    fn producer_error_and_empty_success_reset_output() {
         let mut out = empty_string_list();
-        // SAFETY: `out` is writable stack storage for this call.
-        let rc = unsafe { export_string_list_with(&mut out, || Ok(Vec::new())) };
-        assert_eq!((rc, lance_last_error_code()), (0, 0));
-        // SAFETY: empty success leaves `out` as the null empty list.
-        assert!(unsafe { owned_bytes(&out) }.is_empty());
-        // SAFETY: freeing an empty list is defined and keeps it null.
-        unsafe { lance_free_string_list(&mut out) };
-    }
+        out.count = 42;
+        let fail = || Err(FfiError::new(ErrorCode::Runtime, "list failed"));
+        // SAFETY: both calls have writable storage and neither publishes an owner.
+        unsafe {
+            assert_eq!(export_string_list_with(&mut out, fail), -1);
+            assert_eq!(lance_last_error_code(), ErrorCode::Runtime as i32);
+            assert_empty(&out);
 
-    #[test]
-    fn produce_error_leaves_empty_out_and_records_code() {
-        clear_last_error();
-        let mut out = empty_string_list();
-        // SAFETY: `out` is writable stack storage for this call.
-        let rc = unsafe {
-            export_string_list_with(&mut out, || {
-                Err(FfiError::new(ErrorCode::Runtime, "list failed"))
-            })
-        };
-        assert_eq!(rc, -1);
-        // SAFETY: the error path leaves `out` as the initialized empty list.
-        assert!(unsafe { owned_bytes(&out) }.is_empty());
-        assert_eq!(lance_last_error_code(), ErrorCode::Runtime as i32);
-        clear_last_error();
+            out.count = 42;
+            assert_eq!(export_string_list_with(&mut out, || Ok(Vec::new())), 0);
+            assert_eq!(lance_last_error_code(), 0);
+            assert_empty(&out);
+            lance_free_string_list(&mut out);
+        }
+        assert_empty(&out);
     }
 
     #[test]
     fn null_out_skips_produce_and_records_invalid_argument() {
-        clear_last_error();
-        let calls = Cell::new(0);
-        // SAFETY: null `out` is an allowed invalid argument for this helper.
-        let rc = unsafe {
-            export_string_list_with(ptr::null_mut(), || {
-                calls.set(calls.get() + 1);
-                Ok(vec!["unused".into()])
-            })
-        };
-        assert_eq!((rc, calls.get()), (-1, 0));
-        assert_eq!(lance_last_error_code(), ErrorCode::InvalidArgument as i32);
+        // SAFETY: null is an allowed invalid argument for this helper.
+        let rc = unsafe { export_string_list_with(ptr::null_mut(), || panic!("producer called")) };
+        assert_eq!(
+            (rc, lance_last_error_code()),
+            (-1, ErrorCode::InvalidArgument as i32)
+        );
         clear_last_error();
     }
 }

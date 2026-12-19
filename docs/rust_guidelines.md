@@ -31,7 +31,7 @@ as additional arguments on Linux to check their symbols. Review parameter
 and return types separately whenever changing the ABI.
 
 After `GEN=ninja make release` on Linux x86-64, run
-`python3 test/ffi/build_namespace_boundary.py` for both panic strategies.
+`python3 test/ffi/check_read_boundary.py` for both panic strategies.
 The script builds private drivers with `--cfg lance_ffi_fault` applied only
 to the FFI crate. The tests use subprocesses and a loopback HTTP fixture.
 Keep this cfg out of distribution builds.

@@ -90,7 +90,7 @@ fn record_last_error_panic(name: &'static str) {
 fn report_panic(name: &'static str, _policy: Policy) {
     if let Err(payload) = std::panic::catch_unwind(|| {
         #[cfg(test)]
-        if FAIL_REPORTER.get() {
+        if name == "reporter_probe" {
             panic!("test reporter failure");
         }
         use std::io::Write;
@@ -98,11 +98,6 @@ fn report_panic(name: &'static str, _policy: Policy) {
     }) {
         dispose_panic_payload(payload);
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static FAIL_REPORTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, panic = "unwind"))]
@@ -114,24 +109,16 @@ mod tests {
     };
     use std::ffi::CStr;
 
-    fn take_message() -> String {
-        let ptr = lance_last_error_message();
-        if ptr.is_null() {
-            return String::new();
-        }
-        // SAFETY: taking the message transfers this live CString to the caller.
-        let text = unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: release the transferred message exactly once after copying.
-        unsafe { lance_free_string(ptr) };
-        text
-    }
-
     fn assert_error(code: ErrorCode, message: &str) {
         assert_eq!(lance_last_error_code(), code as i32);
         assert_eq!(lance_last_error_code(), code as i32);
-        assert_eq!(take_message(), message);
+        let ptr = lance_last_error_message();
+        assert!(!ptr.is_null());
+        // SAFETY: taking the error transfers a live CString. Read it before freeing it once.
+        unsafe {
+            assert_eq!(CStr::from_ptr(ptr).to_bytes(), message.as_bytes());
+            lance_free_string(ptr);
+        }
         assert_eq!(lance_last_error_code(), 0);
         assert!(lance_last_error_message().is_null());
     }
@@ -143,17 +130,18 @@ mod tests {
         })
     }
 
-    fn panic_error() -> i32 {
-        call("panic_probe", -1, Policy::LastError, || {
+    fn panic_error(name: &'static str) -> i32 {
+        call(name, -1, Policy::LastError, || {
             panic!("secret payload");
         })
     }
 
     #[test]
-    fn ordinary_error_replaces_panic() {
-        assert_eq!(panic_error(), -1);
+    fn ordinary_error_replaces_panic_and_survives_cleanup_fault() {
+        assert_eq!(panic_error("panic_probe"), -1);
         assert_eq!(lance_last_error_code(), ErrorCode::FfiPanic as i32);
         assert_eq!(ordinary_error(), -1);
+        call("cleanup_probe", (), Policy::Cleanup, || panic!("cleanup"));
         assert_error(ErrorCode::InvalidArgument, "bad argument");
     }
 
@@ -161,18 +149,15 @@ mod tests {
     fn success_returns_original_value() {
         set_last_error(ErrorCode::Runtime, "preserved");
         assert_eq!(call("success_probe", -1, Policy::LastError, || 7), 7);
-        assert_eq!(take_message(), "preserved");
+        assert_error(ErrorCode::Runtime, "preserved");
     }
 
     #[test]
-    fn panic_records_fixed_message_and_fallback() {
+    fn reporter_failure_preserves_panic_message_and_fallback() {
         assert_eq!(ordinary_error(), -1);
         assert_eq!(lance_last_error_code(), ErrorCode::InvalidArgument as i32);
-        FAIL_REPORTER.set(true);
-        let rc = panic_error();
-        FAIL_REPORTER.set(false);
-        assert_eq!(rc, -1);
-        assert_error(ErrorCode::FfiPanic, "panic_probe panicked");
+        assert_eq!(panic_error("reporter_probe"), -1);
+        assert_error(ErrorCode::FfiPanic, "reporter_probe panicked");
     }
 
     #[test]
@@ -185,7 +170,7 @@ mod tests {
                 assert_eq!(rc, -1);
                 assert_error(ErrorCode::InvalidArgument, "bad argument");
             });
-            let rc = panic_error();
+            let rc = panic_error("panic_probe");
             ready.wait();
             assert_eq!(rc, -1);
             assert_error(ErrorCode::FfiPanic, "panic_probe panicked");
@@ -197,7 +182,7 @@ mod tests {
         assert_eq!(ordinary_error(), -1);
         let previous = lance_last_error_message();
         assert!(!previous.is_null());
-        assert_eq!(panic_error(), -1);
+        assert_eq!(panic_error("panic_probe"), -1);
         // SAFETY: the prior take transferred this live CString to the caller.
         unsafe { lance_free_string(previous) };
         assert_error(ErrorCode::FfiPanic, "panic_probe panicked");
@@ -217,13 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_fault_preserves_the_callers_error() {
-        assert_eq!(ordinary_error(), -1);
-        call("cleanup_probe", (), Policy::Cleanup, || panic!("cleanup"));
-        assert_error(ErrorCode::InvalidArgument, "bad argument");
-    }
-
-    #[test]
     fn drop_panic_payload_is_forgotten() {
         struct PanicOnDrop;
         impl Drop for PanicOnDrop {
@@ -237,7 +215,6 @@ mod tests {
             std::panic::panic_any(PanicOnDrop);
         });
         assert_eq!(rc, -1);
-        assert_eq!(lance_last_error_code(), ErrorCode::FfiPanic as i32);
-        assert_eq!(take_message(), "drop_probe panicked");
+        assert_error(ErrorCode::FfiPanic, "drop_probe panicked");
     }
 }

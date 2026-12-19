@@ -3,38 +3,46 @@
 use std::cell::Cell;
 use std::ffi::{c_char, CStr};
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::thread::{self, ThreadId};
 
-static SELECTED: Mutex<String> = Mutex::new(String::new());
-static STAGE: AtomicU32 = AtomicU32::new(0);
-static NTH: AtomicU32 = AtomicU32::new(0);
-static CALLS: AtomicU32 = AtomicU32::new(0);
-static HITS: AtomicU32 = AtomicU32::new(0);
+// Update the selection and both counters under one lock. Never panic while
+// holding it, since the next query uses the same probe.
+#[derive(Default)]
+struct Probe {
+    name: String,
+    stage: u32,
+    nth: u32,
+    calls: u32,
+    hits: u32,
+}
+
+static PROBE: LazyLock<Mutex<Probe>> = LazyLock::new(Mutex::default);
+type Entry = (&'static str, ThreadId);
 thread_local! {
-    static CURRENT: Cell<Option<(u32, ThreadId)>> = const { Cell::new(None) };
+    static CURRENT: Cell<Option<Entry>> = const { Cell::new(None) };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_test_arm(name: *const c_char, stage: u32, nth: u32) {
     // SAFETY: the test driver passes a live NUL-terminated symbol name.
-    let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
-    *SELECTED.lock().unwrap() = name.to_owned();
-    HITS.store(0, SeqCst);
-    CALLS.store(0, SeqCst);
-    NTH.store(nth, SeqCst);
-    STAGE.store(stage, SeqCst);
+    let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap().to_owned();
+    *PROBE.lock().unwrap() = Probe {
+        name,
+        stage,
+        nth,
+        ..Probe::default()
+    };
 }
 
 #[no_mangle]
 pub extern "C" fn lance_test_hits() -> u32 {
-    HITS.load(SeqCst)
+    PROBE.lock().unwrap().hits
 }
 
 #[no_mangle]
 pub extern "C" fn lance_test_calls() -> u32 {
-    CALLS.load(SeqCst)
+    PROBE.lock().unwrap().calls
 }
 
 #[no_mangle]
@@ -42,7 +50,7 @@ pub extern "C" fn lance_test_unwind() -> bool {
     cfg!(panic = "unwind")
 }
 
-pub(super) struct Scope(Option<(u32, ThreadId)>);
+pub(super) struct Scope(Option<Entry>);
 
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -50,17 +58,8 @@ impl Drop for Scope {
     }
 }
 
-pub(super) fn enter(name: &str) -> Scope {
-    if *SELECTED.lock().unwrap() != name {
-        return Scope(CURRENT.replace(None));
-    }
-    let operation = match name {
-        "lance_dir_namespace_list_tables" => 1,
-        "lance_namespace_list_tables" => 2,
-        "lance_namespace_list_namespaces" => 3,
-        _ => 4,
-    };
-    Scope(CURRENT.replace(Some((operation, thread::current().id()))))
+pub(super) fn enter(name: &'static str) -> Scope {
+    Scope(CURRENT.replace(Some((name, thread::current().id()))))
 }
 
 pub(super) fn before_call(name: &str) {
@@ -85,25 +84,27 @@ pub(super) fn hit(stage: u32) {
 }
 
 fn triggered(stage: u32) -> bool {
-    let Some((operation, entry)) = CURRENT.get() else {
+    let Some((name, entry)) = CURRENT.get() else {
         return false;
     };
-    if STAGE.load(SeqCst) != stage {
+    let mut probe = PROBE.lock().unwrap();
+    if probe.stage != stage || probe.name != name {
         return false;
     }
-    // Disarm only the fault. Keep counting through any implicit retries.
-    let call = CALLS.fetch_add(1, SeqCst) + 1;
-    if NTH.compare_exchange(call, 0, SeqCst, SeqCst).is_ok() {
-        let here = thread::current().id();
-        assert_eq!(entry, here);
-        HITS.fetch_add(1, SeqCst);
-        let _ = writeln!(
-            std::io::stderr(),
-            "lance-ffi-fault:{operation}:{stage} entry={entry:?} hit={here:?}"
-        );
-        return true;
+    // Only the nth call fires. Continue counting to detect implicit retries.
+    probe.calls += 1;
+    if probe.calls != probe.nth {
+        return false;
     }
-    false
+    probe.hits += 1;
+    drop(probe);
+    let here = thread::current().id();
+    assert_eq!(entry, here);
+    let _ = writeln!(
+        std::io::stderr(),
+        "lance-ffi-fault:{name}:{stage} entry={entry:?} hit={here:?}"
+    );
+    true
 }
 
 // Real take streams produce exactly one batch. Replace the first EOF with

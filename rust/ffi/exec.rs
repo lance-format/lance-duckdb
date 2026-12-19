@@ -799,27 +799,21 @@ mod tests {
     fn exec_pool_lives_until_last_stream_and_releases_on_parse_error() {
         use std::ffi::c_char;
         use std::mem::ManuallyDrop;
-        use std::sync::mpsc::{channel, Sender};
+        use std::sync::mpsc::{channel, Sender, TryRecvError};
         use std::time::Duration;
 
         use crate::error::lance_last_error_code;
         use crate::ffi::arrow_export::lance_free_batch;
         use crate::ffi::stream::{lance_close_stream, lance_stream_next};
 
-        unsafe extern "C" fn resize(_: *mut c_void, _: usize) {}
-        unsafe extern "C" fn try_grow(
-            _: *mut c_void,
-            _: usize,
-            _: u8,
-            _: *mut c_char,
-            _: usize,
-        ) -> i32 {
+        extern "C" fn resize(_: *mut c_void, _: usize) {}
+        extern "C" fn try_grow(_: *mut c_void, _: usize, _: u8, _: *mut c_char, _: usize) -> i32 {
             0
         }
-        unsafe extern "C" fn reserved(_: *mut c_void) -> usize {
+        extern "C" fn reserved(_: *mut c_void) -> usize {
             0
         }
-        unsafe extern "C" fn limit(_: *mut c_void) -> usize {
+        extern "C" fn limit(_: *mut c_void) -> usize {
             1 << 30
         }
         unsafe extern "C" fn release(pool: *mut c_void) {
@@ -833,12 +827,11 @@ mod tests {
         let dataset = ptr::from_mut(&mut handle).cast();
         set_last_error(ErrorCode::Runtime, "stale");
         // SAFETY: a null plan is a valid zero-partition query.
-        assert_eq!(
-            unsafe { lance_exec_plan_partition_count(ptr::null_mut()) },
-            0
-        );
-        assert_eq!(lance_last_error_code(), 0);
-        for ir in [vec![0], sum_count_by_g()] {
+        let partitions = unsafe { lance_exec_plan_partition_count(ptr::null_mut()) };
+        assert_eq!((partitions, lance_last_error_code()), (0, 0));
+
+        let valid = sum_count_by_g();
+        for ir in [&[0][..], valid.as_slice()] {
             let (sender, released) = channel::<()>();
             let context = ManuallyDrop::new(LanceExecContext {
                 threads: 1,
@@ -866,7 +859,7 @@ mod tests {
                     let stream = lance_exec_plan_execute(plan, 0);
                     assert!(!stream.is_null());
                     lance_free_exec_plan(plan);
-                    assert!(released.try_recv().is_err());
+                    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
                     let mut batch = ptr::null_mut();
                     assert_eq!(lance_stream_next(stream, &mut batch), 0);
                     assert!(!batch.is_null());

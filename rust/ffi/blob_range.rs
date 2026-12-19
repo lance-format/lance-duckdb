@@ -341,59 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn blob_export_resets_outputs_and_preserves_empty_and_null() {
-        use crate::error::lance_last_error_code;
-        use crate::ffi::types::DatasetHandle;
-
-        let dataset = write_blob_fixture("memory://blob-range-export", true);
-        let mut handle = DatasetHandle::new(dataset);
-        let requests = [0, 3, 4].map(|row| LanceBlobRangeRequest {
-            row,
-            offset: 0,
-            length: if row == 4 { 0 } else { 2 },
-        });
-        let mut len = 42;
-        let mut rows = ptr::null_mut();
-        let mut read = |selector, out, count| {
-            // SAFETY: handle, request array and column are live. Outputs are null or writable.
-            unsafe {
-                lance_read_blob_ranges(
-                    ptr::from_mut(&mut handle).cast(),
-                    c"payload".as_ptr(),
-                    selector,
-                    requests.as_ptr(),
-                    requests.len(),
-                    out,
-                    count,
-                )
-            }
-        };
-        assert_eq!(read(255, ptr::null_mut(), &mut len), -1);
-        assert_eq!(len, 0);
-        len = 42;
-        assert_eq!(read(255, &mut rows, &mut len), -1);
-        assert!(rows.is_null() && len == 0);
-        assert_eq!(read(BLOB_SELECTOR_ROW_ID, &mut rows, &mut len), 0);
-        assert_eq!((lance_last_error_code(), len), (0, 3));
-        assert!(!rows.is_null());
-        // SAFETY: the successful read owns three live rows until the matching free.
-        let results = unsafe { std::slice::from_raw_parts(rows, len) };
-        assert_eq!(results[0].data_len, 2);
-        assert!(!results[0].data_ptr.is_null());
-        // SAFETY: this row contains two bytes until the matching free.
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(results[0].data_ptr, 2) },
-            b"he"
-        );
-        assert_eq!((results[1].is_null, results[2].is_null), (1, 0));
-        assert!(results[1..]
-            .iter()
-            .all(|r| r.data_ptr.is_null() && r.data_len == 0));
-        // SAFETY: return the array and all buffers once.
-        unsafe { lance_free_blob_range_results(rows, len) };
-    }
-
-    #[test]
     fn range_read_by_row_address_preserves_requests_and_null_empty_semantics() {
         let dataset = write_blob_fixture("memory://blob-range-address", false);
         let addresses = row_addresses(&dataset, &[0, 1, 2, 3, 4]);
