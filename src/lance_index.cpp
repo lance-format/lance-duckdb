@@ -902,7 +902,8 @@ LanceIndexListInitLocal(ExecutionContext &context,
       throw IOException("Failed to open Lance dataset: " + display_uri +
                         LanceFormatErrorSuffix());
     }
-    pinned = LanceDatasetCacheEntry::Adopt(handle, display_uri);
+    pinned = make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle),
+                                                     display_uri);
   }
   result->stream = lance_create_index_list_stream(pinned->Handle(), pending);
   if (!result->stream) {
@@ -1336,7 +1337,8 @@ static void ExecuteIndexMutation(ClientContext &context,
     throw IOException("Failed to open Lance dataset: " + uri +
                       LanceFormatErrorSuffix());
   }
-  auto dataset = LanceDatasetCacheEntry::Adopt(handle, uri);
+  auto dataset =
+      make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle), uri);
   void *pending = nullptr;
   int32_t status;
   {

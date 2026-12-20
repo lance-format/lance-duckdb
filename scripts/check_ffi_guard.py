@@ -126,6 +126,8 @@ def rust_exports(files):
             continue
         if path != "rust/ffi/guard.rs":
             require(not RUNTIME_REFERENCE.search(text), f"{path}: direct guard reference outside the macro")
+            if EXPORT.search(text):
+                require(not re.search(r"\bcatch_unwind\b", text), f"{path}: nested catch outside guard")
         unknown = UNCLASSIFIED.search(EXPORT.sub("", text))
         if unknown:
             raise ValueError(f"{path}: unclassified export: {unknown[0]}")
@@ -134,8 +136,6 @@ def rust_exports(files):
             require(path in registered, f"{path}: unregistered export {name}")
             require(name not in names, f"{path}: duplicate {name}")
             require(not name.startswith("lance_test_"), f"{path}: test export {name}")
-            body = text[match.end() : block_end(text, match.end())]
-            require(not re.search(r"\bcatch_unwind\b", body), f"{path}: nested catch in {name}")
             # The macro checks general return types. Only one symbol may use zero for failure.
             require(((result or "").strip() == "usize") == (name == PARTITIONS), f"{path}: unexpected usize on {name}")
             names.add(name)

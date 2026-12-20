@@ -11,12 +11,13 @@ class GuardChecks(unittest.TestCase):
         stream = "rust/ffi/stream.rs"
         guard = "#[ffi_guard_macros::ffi_guard]"
         export = '#[no_mangle] pub extern "C" fn lance_added() -> i32 { 0 }'
-        files[stream] += f'''
+        ignored = f'''
 // {export}
 const TEXT: &str = r#"{export}"#;
-#[cfg(test)] mod probe {{ use super::guard; {export} }}
+#[cfg(test)] mod probe {{ use super::guard; use std::panic::catch_unwind; {export} }}
 fn local() {{ let guard = lock(); drop(guard); }}
 '''
+        files[stream] += ignored
         check_sources(files)
         for path, old, replacement in [
             (stream, guard, ""),
@@ -30,6 +31,7 @@ fn local() {{ let guard = lock(); drop(guard); }}
             (stream, "lance_close_stream(", "lance_stream_next("),
             (stream, "", export),
             (stream, "", export.replace("lance_added", "lance_test_added")),
+            (stream, "", "use std::panic::catch_unwind as attempt;"),
             (stream, "", "use super::guard as nested;"),
             (stream, "", "use super::{guard as nested};"),
             (stream, "", "fn nested() { guard::call(); }"),

@@ -60,8 +60,7 @@ LanceCreateSourceSession(ClientContext &context,
   auto callbacks = LanceBuildSourceResolverCallbacks(owned);
   auto *session = lance_create_source_session(parent, &callbacks);
   if (!session) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, "Failed to create Lance source session");
+    auto error = LanceTakeCheckedError("Failed to create Lance source session");
     throw IOException("Failed to create Lance source session" +
                       LanceFormatErrorSuffix(error));
   }
@@ -71,15 +70,9 @@ LanceCreateSourceSession(ClientContext &context,
 void *LanceOpenDatasetWithSourceSession(
     ClientContext &context, const shared_ptr<LanceSourceResolver> &resolver,
     const std::function<void *(void *session)> &open) {
-  auto *session = LanceCreateSourceSession(context, resolver);
-  try {
-    auto *dataset = open(session);
-    lance_close_session(session);
-    return dataset;
-  } catch (...) {
-    lance_close_session(session);
-    throw;
-  }
+  std::unique_ptr<void, decltype(&lance_close_session)> session(
+      LanceCreateSourceSession(context, resolver), lance_close_session);
+  return open(session.get());
 }
 
 static int32_t ResolveSourceCallback(void *opaque, const char *uri,

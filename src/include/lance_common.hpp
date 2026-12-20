@@ -27,7 +27,9 @@ public:
 };
 
 LanceErrorSnapshot LanceTakeError();
-void LanceCheckFallback(const LanceErrorSnapshot &error, const string &context);
+// Before reclassifying, delaying or discarding an error, propagate a panic
+// as IO and return the original snapshot for ordinary failures.
+LanceErrorSnapshot LanceTakeCheckedError(const string &context);
 string LanceConsumeLastError(const LanceErrorSnapshot &error);
 string LanceConsumeLastError();
 string LanceFormatErrorSuffix(const LanceErrorSnapshot &error);
@@ -123,6 +125,9 @@ bool TryLanceNamespaceListTables(ClientContext &context, const string &endpoint,
 bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
                                     vector<string> &out_tables,
                                     string &out_error);
+
+// Consume both outputs, including a URI returned without a dataset.
+void *LanceTakeDatasetWithUri(void *dataset, const char *uri, string &out_uri);
 
 void *LanceOpenDatasetInNamespace(
     ClientContext &context, const string &endpoint, const string &table_id,

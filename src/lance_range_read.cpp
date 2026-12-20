@@ -250,13 +250,11 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
     string display_uri;
     result->dataset = target.GetOrOpenCached(context, display_uri, nullptr);
   } else {
-    std::unique_ptr<void, decltype(&lance_close_dataset)> handle(
-        LanceOpenDatasetAtVersion(context, target.path, version),
-        lance_close_dataset);
+    LanceDatasetHandle handle(
+        LanceOpenDatasetAtVersion(context, target.path, version));
     if (handle) {
-      result->dataset =
-          make_shared_ptr<LanceDatasetCacheEntry>(handle.get(), target.path);
-      handle.release();
+      result->dataset = make_shared_ptr<LanceDatasetCacheEntry>(
+          std::move(handle), target.path);
     }
   }
   if (!result->dataset) {

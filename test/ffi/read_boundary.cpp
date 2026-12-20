@@ -79,7 +79,8 @@ void ExpectSqlPanic(duckdb::Connection &con, const std::string &name,
   CheckHit(name, nth);
   Check(result->HasError() &&
             result->GetErrorType() == duckdb::ExceptionType::IO &&
-            result->GetError().find(name + " panicked") != std::string::npos,
+            result->GetError().find(name + " panicked (code=70)") !=
+                std::string::npos,
         sql + ": expected " + name + " IO failure, got " +
             (result->HasError() ? result->GetError() : "success"));
   Check(Query(con, "SELECT 1") == Names{"1"}, "SELECT 1 after " + sql);
@@ -187,6 +188,21 @@ void Rest(const char *endpoint) {
     }
     Query(con, "DETACH ns");
   }
+
+  const auto scan = std::string("SELECT id FROM __lance_namespace_scan('") +
+                    endpoint +
+                    "', 'default$alpha', '$') WHERE age > 30 ORDER BY id";
+  const Names expected{"3", "4", "5"};
+  Check(Query(con, scan) == expected, "namespace fixture");
+  LanceDebugCounters before{}, after{};
+  Check(!lance_debug_get_counters(&before) && Query(con, scan) == expected &&
+            !lance_debug_get_counters(&after) &&
+            after.dataset_open_count == before.dataset_open_count,
+        "expected namespace cache hit before fault");
+  ExpectSqlPanic(con, "lance_create_source_session", scan, PREPARE);
+  Check(Query(con, scan) == expected && !lance_debug_get_counters(&after) &&
+            after.dataset_open_count == before.dataset_open_count + 1,
+        "expected fresh open on namespace retry");
 
   LanceStringList out{};
   Check(lance_namespace_list_namespaces(endpoint, "unsupported", nullptr,
@@ -390,11 +406,19 @@ void CheckReadSql(const char *root) {
   Check(lance_test_calls() == 2 && !recovered.str().empty() &&
             recovered.str().find("unavailable") == std::string::npos,
         "statistics did not recover");
+  const auto table = std::string("'") + root + "/alpha.lance'";
+  const auto scan = "SELECT id FROM " + table + " WHERE age > 30";
   // Only replay reads. Namespace DDL tests check their own postconditions.
   auto fail = [&](const char *name, const std::string &sql,
                   uint32_t stage = INNER, uint32_t nth = 1) {
     ExpectSqlPanic(con, name, sql, stage, nth);
-    run(sql);
+    return Query(con, sql);
+  };
+  auto fail_scan = [&](const char *name, uint32_t stage = INNER) {
+    auto rows = fail(name, scan, stage);
+    std::sort(rows.begin(), rows.end());
+    Check(rows == Names{"3", "4", "5"},
+          std::string(name) + ": wrong IDs on retry");
   };
   // The last single-threaded ANALYZE invocation builds execution metrics.
   // Count first since profiling can request bind information more than once.
@@ -408,10 +432,8 @@ void CheckReadSql(const char *root) {
     fail(name, analyze, INNER, calls);
   };
 
-  const auto table = std::string("'") + root + "/alpha.lance'";
-  const auto scan = "SELECT id FROM " + table + " WHERE age > 30";
-  fail("lance_create_source_session", scan, PREPARE);
-  fail("lance_dataset_checkout_latest_if_stale", scan, PUBLISH);
+  fail_scan("lance_create_source_session", PREPARE);
+  fail_scan("lance_dataset_checkout_latest_if_stale", PUBLISH);
   Check(lance_test_calls() == 1,
         "retry revalidated the invalidated cache entry");
 
@@ -422,12 +444,12 @@ void CheckReadSql(const char *root) {
 
   fail("lance_dataset_count_rows", "WITH a AS (SELECT id FROM " + table +
                                        ") SELECT * FROM a JOIN a b USING (id)");
-  fail("lance_dataset_list_fragment_stats", scan, PUBLISH);
-  fail("lance_dataset_list_scalar_indexed_columns", scan, PUBLISH);
-  fail("lance_create_fragment_stream_ir", scan);
-  fail("lance_stream_next", scan, PUBLISH);
-  fail("lance_batch_to_arrow", scan, PREPARE);
-  fail("lance_batch_to_arrow", scan, PUBLISH);
+  fail_scan("lance_dataset_list_fragment_stats", PUBLISH);
+  fail_scan("lance_dataset_list_scalar_indexed_columns", PUBLISH);
+  fail_scan("lance_create_fragment_stream_ir");
+  fail_scan("lance_stream_next", PUBLISH);
+  fail_scan("lance_batch_to_arrow", PREPARE);
+  fail_scan("lance_batch_to_arrow", PUBLISH);
   explain("lance_explain_dataset_scan_ir", scan);
 
   auto aggregate = "SELECT age, sum(score) FROM " + table + " GROUP BY age";
@@ -445,7 +467,8 @@ void CheckReadSql(const char *root) {
   fail("lance_dataset_list_named_field_stats", deferred, PREPARE);
   fail("lance_create_dataset_take_stream_unfiltered", deferred);
   // One scan batch, one take batch, then the take stream's mandatory EOF.
-  fail("lance_stream_next", deferred, INNER, 3);
+  Check(fail("lance_stream_next", deferred, INNER, 3) == Names{"3"},
+        "deferred take returned wrong IDs on retry");
 
   // A protocol violation raises an internal error, invalidating that database.
   duckdb::DuckDB isolated(nullptr);
@@ -463,11 +486,13 @@ void CheckReadSql(const char *root) {
   auto vector = search + "'vec', [0,0,0,0]::FLOAT[4], ";
   auto filter = "k=3, prefilter=false) WHERE label >= 3";
   auto knn = "SELECT id FROM lance_vector_search(" + vector +
-             "use_index=false, " + filter;
+             "use_index=false, distance_type='l2', " + filter;
   auto fts =
       "SELECT id FROM lance_fts(" + search + "'text', 'puppy', " + filter;
   auto hybrid = "SELECT id FROM lance_hybrid_search(" + vector +
-                "'text', 'puppy', k=3, prefilter=false)";
+                "'text', 'puppy', k=3, prefilter=false, distance_type='l2')";
+  fail("lance_normalize_distance_type", knn);
+  fail("lance_normalize_distance_type", hybrid);
   fail("lance_create_knn_stream_ir", knn);
   fail("lance_create_fts_stream_ir", fts);
   explain("lance_explain_knn_scan_ir", knn);

@@ -16,8 +16,7 @@ LanceSharedSessionEntry::LanceSharedSessionEntry() {
   session_id = LANCE_SHARED_SESSION_ID_GEN.fetch_add(1);
   session = lance_create_session(0, 0);
   if (!session) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, "Failed to create Lance session");
+    auto error = LanceTakeCheckedError("Failed to create Lance session");
     throw IOException("Failed to create Lance session" +
                       LanceFormatErrorSuffix(error));
   }

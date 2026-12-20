@@ -129,8 +129,7 @@ static bool TryLanceExplainKnn(
       SearchString(filter_sql), prefilter ? 1 : 0, use_index ? 1 : 0,
       verbose ? 1 : 0);
   if (!plan_ptr) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, "Failed to explain Lance KNN scan");
+    auto error = LanceTakeCheckedError("Failed to explain Lance KNN scan");
     out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
@@ -286,8 +285,11 @@ static string ParseDistanceType(const TableFunctionBindInput &input,
   const auto &value = SearchName(it->second, "distance_type");
   auto *name = lance_normalize_distance_type(value.c_str());
   if (!name) {
+    auto error = LanceTakeCheckedError(function_name +
+                                       ": failed to normalize distance_type");
     throw InvalidInputException("%s: invalid distance_type '%s'%s",
-                                function_name, value, LanceFormatErrorSuffix());
+                                function_name, value,
+                                LanceFormatErrorSuffix(error));
   }
   std::unique_ptr<const char, decltype(&lance_free_string)> owner(
       name, lance_free_string);
@@ -562,7 +564,7 @@ static void *CreateLanceSearchStreamWithFallback(GLOBAL &global, LOCAL &local,
           : reinterpret_cast<const uint8_t *>(global.lance_filter_ir.data());
   auto *stream = create(filter_ir, global.lance_filter_ir.size());
   if (!stream && filter_ir && !prefilter) {
-    LanceCheckFallback(LanceTakeError(), "Lance search filter pushdown failed");
+    LanceTakeCheckedError("Lance search filter pushdown failed");
     global.filter_pushdown_fallbacks.fetch_add(1);
     global.filter_pushed_down = false;
     local.filter_pushed_down = false;
@@ -754,7 +756,8 @@ OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
                       static_cast<unsigned long long>(version), target.path,
                       LanceFormatErrorSuffix());
   }
-  return LanceDatasetCacheEntry::Adopt(dataset, target.path);
+  return make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(dataset),
+                                                 target.path);
 }
 
 static unique_ptr<FunctionData>
@@ -1812,8 +1815,7 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
   // while keeping ordinary argument validation ahead of reporting it.
   LanceErrorSnapshot open_error{};
   if (!result->dataset) {
-    open_error = LanceTakeError();
-    LanceCheckFallback(open_error, "Failed to open Lance dataset");
+    open_error = LanceTakeCheckedError("Failed to open Lance dataset");
   }
   result->structured_query = structured_query;
   if (!structured_query) {
@@ -2215,8 +2217,7 @@ static bool TryLanceExplainFts(void *dataset,
       filter_ir.size(), SearchString(bind_data.namespace_filter),
       bind_data.prefilter ? 1 : 0);
   if (!plan_ptr) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, "Failed to explain Lance FTS scan");
+    auto error = LanceTakeCheckedError("Failed to explain Lance FTS scan");
     out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
@@ -2251,8 +2252,7 @@ LanceSearchToString(TableFunctionToStringInput &input) {
       result["Lance Vector Plan (Bind)"] = std::move(pair[0]);
       result["Lance FTS Plan (Bind)"] = std::move(pair[1]);
     } else {
-      auto error = LanceTakeError();
-      LanceCheckFallback(error, "Failed to explain Lance hybrid scan");
+      auto error = LanceTakeCheckedError("Failed to explain Lance hybrid scan");
       result["Lance Plan Error (Bind)"] = LanceConsumeLastError(error);
     }
     return result;

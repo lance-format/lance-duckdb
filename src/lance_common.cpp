@@ -3,6 +3,7 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "lance_common.hpp"
 
+#include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_interrupt.hpp"
 #include "lance_session_state.hpp"
@@ -31,10 +32,12 @@ bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
          enabled.GetValue<bool>();
 }
 
+using LanceStringOwner =
+    std::unique_ptr<const char, decltype(&lance_free_string)>;
+
 LanceErrorSnapshot LanceTakeError() {
   const auto code = lance_last_error_code();
-  std::unique_ptr<const char, decltype(&lance_free_string)> message(
-      lance_last_error_message(), lance_free_string);
+  LanceStringOwner message(lance_last_error_message(), lance_free_string);
   return {code, message ? message.get() : ""};
 }
 
@@ -69,19 +72,19 @@ string LanceFormatErrorSuffix(const LanceErrorSnapshot &error) {
   return " (Lance error: " + err + ")";
 }
 
-void LanceCheckFallback(const LanceErrorSnapshot &error,
-                        const string &context) {
+LanceErrorSnapshot LanceTakeCheckedError(const string &context) {
+  auto error = LanceTakeError();
   if (error.code == LANCE_FFI_PANIC) {
     throw LancePanicIOException(context + LanceFormatErrorSuffix(error));
   }
+  return error;
 }
 
 void LanceExportSchema(void *schema, ArrowSchema &out, const char *context) {
   std::unique_ptr<void, decltype(&lance_free_schema)> owner(schema,
                                                             lance_free_schema);
   if (lance_schema_to_arrow(schema, &out) != 0) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, context);
+    auto error = LanceTakeCheckedError(context);
     throw IOException(string(context) + LanceFormatErrorSuffix(error));
   }
 }
@@ -409,10 +412,7 @@ static void ParseStorageOptionsTsv(const char *ptr, vector<string> &out_keys,
   if (!ptr) {
     return;
   }
-  string joined = ptr;
-  lance_free_string(ptr);
-
-  for (auto &line : StringUtil::Split(joined, '\n')) {
+  for (auto &line : StringUtil::Split(ptr, '\n')) {
     if (line.empty()) {
       continue;
     }
@@ -456,11 +456,12 @@ bool TryLanceNamespaceDescribeTable(
     }
     return false;
   }
-  if (location_ptr) {
-    out_location = location_ptr;
-    lance_free_string(location_ptr);
+  LanceStringOwner location(location_ptr, lance_free_string);
+  LanceStringOwner options(options_ptr, lance_free_string);
+  if (location) {
+    out_location = location.get();
   }
-  ParseStorageOptionsTsv(options_ptr, out_option_keys, out_option_values);
+  ParseStorageOptionsTsv(options.get(), out_option_keys, out_option_values);
   return true;
 }
 
@@ -525,6 +526,15 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
   return true;
 }
 
+void *LanceTakeDatasetWithUri(void *dataset, const char *uri, string &out_uri) {
+  LanceDatasetHandle handle(dataset);
+  LanceStringOwner location(uri, lance_free_string);
+  if (location) {
+    out_uri = location.get();
+  }
+  return handle.release();
+}
+
 void *
 LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
                             const string &table_id, const string &bearer_token,
@@ -548,11 +558,7 @@ LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
             version.IsValid() ? NumericCast<int64_t>(version.GetIndex()) : 0,
             tag, &uri_ptr);
       });
-  if (uri_ptr) {
-    out_table_uri = uri_ptr;
-    lance_free_string(uri_ptr);
-  }
-  return dataset;
+  return LanceTakeDatasetWithUri(dataset, uri_ptr, out_table_uri);
 }
 
 void *LanceOpenDataset(ClientContext &context, const string &path) {
@@ -682,11 +688,7 @@ void *LanceOpenDirectoryDataset(void *session, const string &root,
       key_ptrs.empty() ? nullptr : key_ptrs.data(),
       value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size(),
       session, version, &uri_ptr);
-  if (uri_ptr) {
-    out_table_uri = uri_ptr;
-    lance_free_string(uri_ptr);
-  }
-  return dataset;
+  return LanceTakeDatasetWithUri(dataset, uri_ptr, out_table_uri);
 }
 
 void *LanceOpenDatasetForTable(ClientContext &context,
@@ -706,10 +708,11 @@ void *LanceOpenDatasetForTable(ClientContext &context,
                                            cfg.option_keys, cfg.option_values,
                                            out_display_uri);
         });
+    LanceDatasetHandle handle(dataset);
     if (out_display_uri.empty()) {
       out_display_uri = LanceDirectoryNamespaceDatasetUri(cfg);
     }
-    return dataset;
+    return handle.release();
   }
 
   unordered_map<string, Value> overrides = BuildNamespaceAuthOverrideOptions(
@@ -719,16 +722,13 @@ void *LanceOpenDatasetForTable(ClientContext &context,
   ResolveLanceNamespaceAuth(context, cfg.endpoint, overrides, bearer_token,
                             api_key);
 
-  string table_uri;
-  auto *dataset = LanceOpenDatasetInNamespace(
+  LanceDatasetHandle dataset(LanceOpenDatasetInNamespace(
       context, cfg.endpoint, cfg.table_id, bearer_token, api_key, cfg.delimiter,
-      cfg.headers_tsv, table_uri);
-  if (!table_uri.empty()) {
-    out_display_uri = table_uri;
-  } else {
+      cfg.headers_tsv, out_display_uri));
+  if (out_display_uri.empty()) {
     out_display_uri = cfg.endpoint + "/" + cfg.table_id;
   }
-  return dataset;
+  return dataset.release();
 }
 
 void *LanceOpenDatasetForTableAtVersion(ClientContext &context,

@@ -259,8 +259,7 @@ LanceScanCardinality(ClientContext &context, const FunctionData *bind_data_p) {
     }
     auto rows = lance_dataset_count_rows(bind_data.dataset);
     if (rows < 0) {
-      LanceCheckFallback(LanceTakeError(),
-                         "Failed to estimate Lance row count");
+      LanceTakeCheckedError("Failed to estimate Lance row count");
       return nullptr;
     }
     count = NumericCast<idx_t>(rows);
@@ -377,8 +376,7 @@ LanceScanGetPartitionStats(ClientContext &context,
     }
     auto rows = lance_dataset_count_rows(bind_data.dataset);
     if (rows < 0) {
-      LanceCheckFallback(LanceTakeError(),
-                         "Failed to estimate Lance row count");
+      LanceTakeCheckedError("Failed to estimate Lance row count");
       return {};
     }
     count = NumericCast<idx_t>(rows);
@@ -609,8 +607,7 @@ static bool TryLanceExplainDatasetScan(
       nested_projection, filter_ptr, NumericCast<size_t>(filter_len), limit_i64,
       offset_i64, verbose ? 1 : 0);
   if (!plan_ptr) {
-    auto error = LanceTakeError();
-    LanceCheckFallback(error, "Failed to explain Lance dataset scan");
+    auto error = LanceTakeCheckedError("Failed to explain Lance dataset scan");
     out_error = LanceConsumeLastError(error);
     if (out_error.empty()) {
       out_error = "unknown error";
@@ -1910,8 +1907,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     unordered_set<string> heavy_columns;
     auto total_rows = lance_dataset_count_rows(dataset);
     if (total_rows < 0) {
-      LanceCheckFallback(
-          LanceTakeError(),
+      LanceTakeCheckedError(
           "Failed to count Lance rows for deferred materialization");
     }
     if (total_rows > 0) {
@@ -1924,8 +1920,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
           dataset, paths.data(), paths.size(), &stats_len);
       unordered_set<string> stats_covered;
       if (!stats) {
-        LanceCheckFallback(LanceTakeError(),
-                           "Failed to read Lance field statistics");
+        LanceTakeCheckedError("Failed to read Lance field statistics");
       } else {
         auto free_stats = [stats_len](LanceNamedFieldStats *ptr) {
           lance_free_named_field_stats_list(ptr, stats_len);
@@ -2113,8 +2108,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
       if (!indexed_cols_ptr) {
         // An empty index list is also returned as null, with a clear error
         // slot.
-        LanceCheckFallback(LanceTakeError(),
-                           "Failed to list Lance scalar indexes");
+        LanceTakeCheckedError("Failed to list Lance scalar indexes");
         if (indexed_cols_len) {
           throw InternalException(
               "Lance returned null scalar indexes with a nonzero count");
@@ -2335,8 +2329,8 @@ static bool LanceScanOpenStream(ClientContext &context,
       }
       // Without a pushed LIMIT, retrying without the remote filter preserves
       // correctness because DuckDB still evaluates the predicate locally.
-      LanceCheckFallback(LanceTakeError(),
-                         "Lance namespace query_table filter pushdown failed");
+      LanceTakeCheckedError(
+          "Lance namespace query_table filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_namespace_scan_stream_ir(
@@ -2373,8 +2367,7 @@ static bool LanceScanOpenStream(ClientContext &context,
       }
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
-      LanceCheckFallback(LanceTakeError(),
-                         "Lance dataset scan filter pushdown failed");
+      LanceTakeCheckedError("Lance dataset scan filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_dataset_stream_ir(
@@ -2394,8 +2387,7 @@ static bool LanceScanOpenStream(ClientContext &context,
     if (!stream && filter_ir) {
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
-      LanceCheckFallback(LanceTakeError(),
-                         "Lance fragment scan filter pushdown failed");
+      LanceTakeCheckedError("Lance fragment scan filter pushdown failed");
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_fragment_stream_ir(
@@ -3811,8 +3803,7 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
               : reinterpret_cast<const uint8_t *>(exec_bind->exec_ir.data()),
           exec_bind->exec_ir.size());
       if (!schema_handle) {
-        auto error = LanceTakeError();
-        LanceCheckFallback(error, "Failed to validate Lance exec IR");
+        auto error = LanceTakeCheckedError("Failed to validate Lance exec IR");
         throw IOException("Failed to validate Lance exec IR: " +
                           LanceConsumeLastError(error));
       }
@@ -4076,15 +4067,13 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
     std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
         LanceOpenDataset(context, path), lance_close_dataset);
     if (!dataset) {
-      LanceCheckFallback(
-          LanceTakeError(),
+      LanceTakeCheckedError(
           "Failed to open Lance dataset for cardinality estimation");
       return op;
     }
     auto rows = lance_dataset_count_rows(dataset.get());
     if (rows < 0) {
-      LanceCheckFallback(LanceTakeError(),
-                         "Failed to estimate Lance row count");
+      LanceTakeCheckedError("Failed to estimate Lance row count");
       return op;
     }
     LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));
@@ -4103,7 +4092,7 @@ LanceCardinalityFixup(ClientContext &context, unique_ptr<LogicalOperator> op) {
 
   auto rows = lance_dataset_count_rows(scan_bind.dataset);
   if (rows < 0) {
-    LanceCheckFallback(LanceTakeError(), "Failed to estimate Lance row count");
+    LanceTakeCheckedError("Failed to estimate Lance row count");
     return op;
   }
   LanceLowerEstimatedCardinality(get, NumericCast<idx_t>(rows));

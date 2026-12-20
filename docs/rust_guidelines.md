@@ -21,9 +21,15 @@ error access and control operations fatal on panic. A worker panic remains
 subject to its task's join handling.
 
 Keep owners alive until all conversions succeed. Initialize output slots
-before fallible work and publish values together at the end. In C++, take
-the error on the same thread before retrying or calling another operation.
-Check for code 70 before turning an error into an empty result or a fallback.
+before fallible work and publish values together at the end. In C++, own all
+returned handles and strings before copying a URI or allocating a cache entry.
+A pending namespace registration can return a URI without a dataset.
+
+Take the error on the calling thread before another operation can replace it.
+Use `LanceTakeCheckedError` before retrying, falling back, or converting a
+failure into an argument error. It throws an IO exception for code 70 and
+returns the original snapshot for ordinary errors. Format that snapshot once
+the caller has decided which error takes precedence.
 
 Run `python3 scripts/check_ffi_guard.py` to check the Rust and C declarations,
 policy assignments and explicit deferred list. Pass normal static archives

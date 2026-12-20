@@ -47,6 +47,10 @@ typedef struct LanceStringList {
   const size_t *lengths;
 } LanceStringList;
 
+// lance_create_source_session takes ownership of the resolver even on
+// failure. Each resolve_source call is followed by release_source on the
+// same thread, including empty results and errors. destroy runs once after
+// the last use. Callbacks must not throw or overwrite the FFI error slot.
 typedef struct LanceSourceResolverCallbacks {
   void *resolver;
   int32_t (*resolve_source)(void *resolver, const char *uri,
