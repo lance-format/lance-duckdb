@@ -3760,7 +3760,7 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
 
     string exec_ir;
     vector<LanceExecIRAggregate> aggregates;
-    if (!TryEncodeLanceExecIRv1(scan_get, scan_bind, filter_ir_msg,
+    if (!TryEncodeLanceExecIRv1(context, scan_get, scan_bind, filter_ir_msg,
                                 extra_scan_col_ids, projection_stack, agg_op,
                                 exec_ir, aggregates)) {
       if (failfast()) {

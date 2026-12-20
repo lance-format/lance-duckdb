@@ -1,0 +1,56 @@
+# name: test/sql/engine_semantics_cast.test
+# description: Compare DOUBLE to BIGINT casts across DuckDB, Lance readback and direct scans
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE cast_cases AS
+SELECT id, bits, bits::BIT::DOUBLE AS x, duckdb
+FROM read_csv('test/data/semantics/cast.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'bits':'UBIGINT', 'duckdb':'BIGINT', 'arrow':'BIGINT', 'datafusion':'BIGINT'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 31) FROM cast_cases;
+----
+true
+
+query III
+SELECT id, duckdb, TRY_CAST(x AS BIGINT) AS actual
+FROM cast_cases
+WHERE x::BIT::UBIGINT IS DISTINCT FROM bits OR actual IS DISTINCT FROM duckdb;
+----
+
+require lance
+
+statement ok
+COPY (SELECT id, x FROM cast_cases) TO '{TEST_DIR}/cast_cases.lance' (FORMAT lance);
+
+statement ok
+CREATE VIEW cast_scan AS FROM '{TEST_DIR}/cast_cases.lance';
+
+statement ok
+CREATE TEMP TABLE cast_readback AS FROM cast_scan;
+
+foreach source cast_cases cast_readback cast_scan
+
+query ITTI rowsort cast_bits
+SELECT id, typeof(id), typeof(x), x::BIT::UBIGINT FROM {source};
+----
+
+# Use a BIGINT key so the group type itself does not block Exec IR.
+# One group per case keeps MAX from hiding rounding or NULL differences.
+query IITI rowsort cast_grouped
+SELECT id::BIGINT AS k, max(TRY_CAST(x AS BIGINT)) AS result, typeof(result), count(*)
+FROM {source} GROUP BY k;
+----
+
+query II rowsort cast_widening
+SELECT id::BIGINT AS k, count(*) FROM {source} GROUP BY k;
+----
+
+endloop
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id::BIGINT AS k, count(*) FROM cast_scan GROUP BY k;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*

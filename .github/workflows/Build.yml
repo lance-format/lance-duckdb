@@ -148,6 +148,9 @@ jobs:
             exit 1
           fi
 
+      - name: Compare Lance query and write results with DuckDB
+        run: python3 test/scripts/check_engine_semantics.py --library build/release/src/libduckdb.so
+
       - name: Check aggregate memory lifecycle
         run: python3 test/scripts/check_exec_memory_lifecycle.py --library build/release/src/libduckdb.so
 

@@ -1427,17 +1427,44 @@ pub unsafe extern "C" fn lance_dataset_list_config(dataset: *mut c_void) -> *con
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
-pub unsafe extern "C" fn lance_dataset_list_table_metadata(dataset: *mut c_void) -> *const c_char {
-    match dataset_list_kv_inner(dataset, "metadata") {
-        Ok(s) => {
+pub unsafe extern "C" fn lance_dataset_get_table_metadata(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> *const c_char {
+    match dataset_get_table_metadata_inner(dataset, key, out_len) {
+        Ok(value) => {
             clear_last_error();
-            to_c_string(s).into_raw()
+            value
         }
         Err(err) => {
             set_last_error(err.code, err.message);
             std::ptr::null()
         }
     }
+}
+
+fn dataset_get_table_metadata_inner(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> FfiResult<*const c_char> {
+    if out_len.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
+    }
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, 0) };
+    // SAFETY: The caller provides a live dataset handle.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    // SAFETY: The caller keeps the NUL-terminated key valid for this call.
+    let key = unsafe { cstr_to_str(key, "key")? };
+    let Some(value) = handle.dataset.metadata().get(key) else {
+        return Ok(ptr::null());
+    };
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, value.len()) };
+    // The handle owns the value. A present but empty value is still non-null.
+    Ok(value.as_ptr().cast())
 }
 
 #[no_mangle]
@@ -1505,14 +1532,6 @@ fn dataset_list_kv_inner(dataset: *mut c_void, which: &'static str) -> FfiResult
     match which {
         "config" => {
             for (k, v) in ds.config().iter() {
-                out.push_str(k);
-                out.push('\t');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        "metadata" => {
-            for (k, v) in ds.metadata().iter() {
                 out.push_str(k);
                 out.push('\t');
                 out.push_str(v);
@@ -1630,6 +1649,8 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::ffi::CString;
+
+    use crate::error::lance_last_error_code;
 
     #[test]
     fn sql_auto_cleanup_preserves_a_native_retention_schedule() {
@@ -1877,6 +1898,87 @@ mod tests {
         // SAFETY: `entries` and `len` were returned by `lance_dataset_list_config_entries`.
         unsafe { lance_free_config_entries(entries, len) };
         result
+    }
+
+    #[test]
+    fn table_metadata_read_preserves_bytes_and_missing_empty_semantics() {
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let uri = dir.path_str();
+        let handle = create_test_dataset(uri.as_str());
+        let key = CString::new("comment").unwrap();
+
+        let mut len = usize::MAX;
+        // SAFETY: The dataset and key are live, and len is writable.
+        let missing = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(missing.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(lance_last_error_code(), 0);
+
+        let value = CString::new("orders\ncomment\tstatus").unwrap();
+        // SAFETY: The dataset and strings are live for the duration of the call.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), value.as_ptr()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        let c_uri = CString::new(uri.as_str()).unwrap();
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = 0;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let value_ptr = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(!value_ptr.is_null());
+        // SAFETY: The returned bytes are borrowed from the live dataset handle.
+        let bytes = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u8>(), len) };
+        assert_eq!(bytes, b"orders\ncomment\tstatus");
+
+        let empty = CString::new("").unwrap();
+        // SAFETY: The dataset and strings are live for the duration of the call.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), empty.as_ptr()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = usize::MAX;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let empty_ptr = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(!empty_ptr.is_null());
+        assert_eq!(len, 0);
+
+        // SAFETY: The dataset and key are live. A null value removes the key.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), ptr::null()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = usize::MAX;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let deleted = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(deleted.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(lance_last_error_code(), 0);
+
+        // SAFETY: The dataset and key are live, while the null output length is intentional.
+        let invalid =
+            unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), ptr::null_mut()) };
+        assert!(invalid.is_null());
+        assert_ne!(lance_last_error_code(), 0);
+
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
     }
 
     fn update_config_batch_raw(handle: *mut c_void, updates: &[(&str, Option<&str>)]) -> i32 {

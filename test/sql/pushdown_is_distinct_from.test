@@ -109,7 +109,7 @@ LIMIT 1;
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
 
-# DuckDB evaluates NaN comparisons, while infinity comparisons can push down.
+# DuckDB evaluates floating-point comparisons after the scan.
 query I
 SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 IS NOT DISTINCT FROM 'nan'::DOUBLE;
 ----
@@ -147,7 +147,7 @@ SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 IS NOT D
 physical_plan	<!REGEX>:[\s\S]*"Lance Exec IR Bytes"[\s\S]*
 
 query II
-EXPLAIN (ANALYZE, FORMAT JSON)
+EXPLAIN (FORMAT JSON)
 SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 = 'inf'::DOUBLE;
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*"Lance Rows Out"[\s\S]*
+physical_plan	<!REGEX>:[\s\S]*"Lance Exec IR Bytes"[\s\S]*

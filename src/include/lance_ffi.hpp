@@ -164,7 +164,7 @@ int32_t lance_namespace_describe_table(
 int32_t lance_namespace_drop_table(const char *endpoint, const char *table_id,
                                    const char *bearer_token,
                                    const char *api_key, const char *delimiter,
-                                   const char *headers_tsv);
+                                   const char *headers_tsv, bool if_exists);
 void *
 lance_open_dataset_in_namespace(const char *endpoint, const char *table_id,
                                 const char *bearer_token, const char *api_key,
@@ -293,7 +293,10 @@ int32_t lance_dataset_list_config_entries(void *dataset,
                                           size_t *out_len);
 void lance_free_config_entries(LanceConfigEntry *ptr, size_t len);
 const char *lance_dataset_list_config(void *dataset);
-const char *lance_dataset_list_table_metadata(void *dataset);
+// Returns bytes borrowed from the dataset, or NULL for a missing key or error.
+// The caller must use out_len and keep the dataset handle alive while reading.
+const char *lance_dataset_get_table_metadata(void *dataset, const char *key,
+                                             size_t *out_len);
 const char *lance_dataset_list_schema_metadata(void *dataset);
 const char *lance_dataset_list_field_metadata(void *dataset,
                                               const char *field_path);

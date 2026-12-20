@@ -1186,6 +1186,7 @@ fn drop_table_inner(
     api_key: *const c_char,
     delimiter: *const c_char,
     headers_tsv: *const c_char,
+    if_exists: bool,
 ) -> FfiResult<()> {
     let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
     let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
@@ -1213,7 +1214,15 @@ fn drop_table_inner(
         req.id = Some(table_id_segments);
         match namespace.drop_table(req).await {
             Ok(_) => Ok(()),
-            Err(LanceError::NotFound { .. }) => Ok(()),
+            Err(err)
+                if if_exists
+                    && matches!(
+                        downcast_namespace_error(&err),
+                        Some(NamespaceError::TableNotFound { .. })
+                    ) =>
+            {
+                Ok(())
+            }
             Err(err) => Err(FfiError::new(
                 ErrorCode::NamespaceDropTable,
                 format!("namespace drop_table '{table_id}': {err}"),
@@ -1232,6 +1241,7 @@ pub unsafe extern "C" fn lance_namespace_drop_table(
     api_key: *const c_char,
     delimiter: *const c_char,
     headers_tsv: *const c_char,
+    if_exists: bool,
 ) -> i32 {
     mutation_status(drop_table_inner(
         endpoint,
@@ -1240,6 +1250,7 @@ pub unsafe extern "C" fn lance_namespace_drop_table(
         api_key,
         delimiter,
         headers_tsv,
+        if_exists,
     ))
 }
 

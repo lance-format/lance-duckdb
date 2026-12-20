@@ -197,36 +197,17 @@ LanceTableEntry::LanceTableEntry(Catalog &catalog, SchemaCatalogEntry &schema,
   timestamp = 0;
 }
 
-static unordered_map<string, string> ParseTsvKvs(const char *ptr) {
-  std::unique_ptr<const char, decltype(&lance_free_string)> owner(
-      ptr, lance_free_string);
-  unordered_map<string, string> out;
-
-  for (auto &line : StringUtil::Split(owner.get(), '\n')) {
-    if (line.empty()) {
-      continue;
-    }
-    auto parts = StringUtil::Split(line, '\t');
-    if (parts.size() != 2) {
-      continue;
-    }
-    out[std::move(parts[0])] = std::move(parts[1]);
-  }
-  return out;
-}
-
 void LanceTableSchema::LoadTableComment(void *dataset) {
-  auto *table_metadata = lance_dataset_list_table_metadata(dataset);
-  if (!table_metadata) {
-    auto error = LanceTakeCheckedError(
-        "Failed to list table metadata from Lance dataset");
-    throw IOException("Failed to list table metadata from Lance dataset" +
-                      LanceFormatErrorSuffix(error));
+  size_t len = 0;
+  auto *value = lance_dataset_get_table_metadata(dataset, "comment", &len);
+  if (value) {
+    comment = Value(len == 0 ? string() : string(value, len));
+    return;
   }
-  auto table_kvs = ParseTsvKvs(table_metadata);
-  auto it = table_kvs.find("comment");
-  if (it != table_kvs.end()) {
-    comment = Value(it->second);
+  auto error = LanceTakeCheckedError("Failed to read Lance table comment");
+  if (error.code != 0) {
+    throw IOException("Failed to read Lance table comment" +
+                      LanceFormatErrorSuffix(error));
   }
 }
 

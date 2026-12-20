@@ -1,0 +1,63 @@
+# name: test/sql/engine_semantics_list.test
+# description: Compare list ordering across DuckDB, Lance readback and direct scans
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE list_cases AS
+SELECT id, lhs, rhs, duckdb
+FROM read_csv('test/data/semantics/list.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'lhs':'INTEGER[]', 'rhs':'INTEGER[]',
+             'duckdb':'BOOLEAN', 'arrow':'BOOLEAN', 'datafusion':'BOOLEAN'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 25) FROM list_cases;
+----
+true
+
+query III
+SELECT id, duckdb, lhs < rhs AS actual
+FROM list_cases
+WHERE actual IS DISTINCT FROM duckdb;
+----
+
+require lance
+
+statement ok
+COPY (SELECT id, lhs, rhs FROM list_cases) TO '{TEST_DIR}/list_cases.lance' (FORMAT lance);
+
+statement ok
+CREATE VIEW list_scan AS FROM '{TEST_DIR}/list_cases.lance';
+
+statement ok
+CREATE TEMP TABLE list_readback AS FROM list_scan;
+
+# Direct ordering also runs in check_engine_semantics.py, which reports known differences.
+foreach source list_cases list_readback
+
+query I rowsort list_less
+SELECT id FROM {source} WHERE lhs < rhs;
+----
+
+endloop
+
+foreach source list_cases list_readback list_scan
+
+query ITTTTT rowsort list_inputs
+SELECT id, typeof(id), typeof(lhs), typeof(rhs), lhs, rhs FROM {source};
+----
+
+query I rowsort list_unknown
+SELECT id FROM {source} WHERE (lhs < rhs) IS NULL;
+----
+
+query I rowsort list_equal
+SELECT id FROM {source} WHERE lhs = rhs;
+----
+
+endloop
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM list_scan WHERE lhs = rhs;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "0"[\s\S]*"Lance Filter IR Bytes": "[1-9][0-9]*"[\s\S]*

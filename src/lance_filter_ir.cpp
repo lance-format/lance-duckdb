@@ -23,6 +23,7 @@
 #include "lance_common.hpp"
 #include "lance_expr_ir.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 
@@ -79,7 +80,7 @@ static bool IsUnsafeFloatFilterLiteral(const Value &value, bool list_element) {
   const auto number = value.GetValue<double>();
   // Lance preserves NaN payloads in comparisons. Its array containment also
   // distinguishes signed zeros, which ordinary scalar comparisons normalize.
-  return Value::IsNan(number) || (list_element && number == 0);
+  return !std::isfinite(number) || (list_element && number == 0);
 }
 
 static bool TryEncodeLanceFilterIRLiteral(const Value &value, string &out_ir) {
@@ -194,10 +195,10 @@ static bool HasFloatingInput(const Expression &expr) {
 static bool
 CanEncodeLanceFilterComparison(const unique_ptr<Expression> &left,
                                const unique_ptr<Expression> &right) {
-  // DuckDB treats all NaNs as equal. Rechecking after Lance applies a
+  // DuckDB treats NaN as greater than every finite value and normalizes
+  // signed zero for scalar comparisons. Rechecking after Lance applies a
   // different ordering or equality cannot recover discarded rows.
-  return left && right &&
-         !(HasFloatingInput(*left) && HasFloatingInput(*right));
+  return left && right && !HasFloatingInput(*left) && !HasFloatingInput(*right);
 }
 
 // RE2 matches `\d \w \s \b` (and their negations) against ASCII only, the
