@@ -434,6 +434,12 @@ static bool IsExecIrPushdownableExpr(const Expression &expr) {
   if (expr.HasParameter() || expr.IsVolatile()) {
     return false;
   }
+  if (BoundCastExpression::IsCast(expr)) {
+    auto &cast = expr.Cast<BoundFunctionExpression>();
+    if (BoundCastExpression::IsTryCast(cast)) {
+      return false;
+    }
+  }
   if (!expr.CanThrow()) {
     return true;
   }
@@ -461,6 +467,9 @@ static bool TryEncodeExecExpr(
                               ? projection_stack[projection_stack_offset]
                               : nullptr;
   if (BoundCastExpression::IsCast(expr)) {
+    if (!IsExecIrPushdownableExpr(expr)) {
+      return false;
+    }
     auto &cast = expr.Cast<BoundFunctionExpression>();
     if (!cast.GetChildren()[0]) {
       return false;

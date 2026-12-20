@@ -14,6 +14,15 @@ statement ok
 COPY exec_division TO '{TEST_DIR}/exec_division.lance' (FORMAT lance, mode 'overwrite');
 
 statement ok
+CREATE TABLE exec_division_text(value VARCHAR, y DOUBLE);
+
+statement ok
+INSERT INTO exec_division_text VALUES ('bad', 0), ('3', 1);
+
+statement ok
+COPY exec_division_text TO '{TEST_DIR}/exec_division_text.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
 SET ieee_floating_point_ops = true;
 
 query II
@@ -31,10 +40,28 @@ SELECT sum(x / y) FROM '{TEST_DIR}/exec_division.lance';
 ----
 inf
 
+query II
+EXPLAIN (FORMAT JSON)
+SELECT sum(try_cast(value AS DOUBLE) / y)
+FROM '{TEST_DIR}/exec_division_text.lance';
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
+
+query R
+SELECT sum(try_cast(value AS DOUBLE) / y)
+FROM '{TEST_DIR}/exec_division_text.lance';
+----
+3.0
+
 statement ok
 SET error_on_division_by_zero = false;
 
 # DuckDB's divide() is an alias for // and still returns NULL on zero.
+query II
+EXPLAIN (FORMAT JSON) SELECT sum(divide(x, y)) FROM '{TEST_DIR}/exec_division.lance';
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
+
 query R
 SELECT sum(divide(x, y)) FROM exec_division;
 ----
@@ -65,6 +92,11 @@ SELECT sum(x / y) FROM '{TEST_DIR}/exec_division.lance';
 
 statement ok
 SET error_on_division_by_zero = true;
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sum(x / y) FROM '{TEST_DIR}/exec_division.lance';
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
 
 statement error
 SELECT sum(x / y) FROM exec_division;
