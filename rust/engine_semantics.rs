@@ -71,7 +71,7 @@ fn report<const N: usize, T: DeserializeOwned + Eq + std::fmt::Debug>(
 ) {
     assert_eq!(arrow.len(), rows.len());
     assert_eq!(datafusion.len(), rows.len());
-    let mut differences = [0, 0];
+    let mut differences = [Vec::new(), Vec::new()];
     for (i, row) in rows.iter().enumerate() {
         let reference: Option<T> = serde_json::from_str(row[N - 3]).unwrap();
         for (j, (engine, actual)) in [("arrow", &arrow[i]), ("datafusion", &datafusion[i])]
@@ -79,14 +79,16 @@ fn report<const N: usize, T: DeserializeOwned + Eq + std::fmt::Debug>(
             .enumerate()
         {
             let previous: Option<T> = serde_json::from_str(row[N - 2 + j]).unwrap();
-            differences[j] += usize::from(*actual != reference);
+            if *actual != reference {
+                differences[j].push(i + 1);
+            }
             if let Some(change) = drift(&reference, &previous, actual) {
                 println!("semantics drift {family} id={} {engine} {change} duckdb={reference:?} previous={previous:?} actual={actual:?}", row[0]);
             }
         }
     }
     println!(
-        "semantics {family} cases={} arrow_differences={} datafusion_differences={}",
+        "semantics {family} cases={} arrow_ids={:?} datafusion_ids={:?}",
         rows.len(),
         differences[0],
         differences[1]

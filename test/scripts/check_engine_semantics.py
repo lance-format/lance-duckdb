@@ -29,49 +29,101 @@ def difference(native, direct):
     return list((expected - actual).elements()), list((actual - expected).elements())
 
 
+# Use the same family names and row IDs as the Rust kernel reports.
+INPUTS = {
+    "cast": "bits::UBIGINT::BIT::DOUBLE AS x",
+    "narrow": "bits::UBIGINT::BIT::DOUBLE AS x",
+    "parse": "s AS x",
+    "float": "lhs::UBIGINT::BIT::DOUBLE AS lhs, rhs::UBIGINT::BIT::DOUBLE AS rhs",
+    "list": "lhs::INTEGER[] AS lhs, rhs::INTEGER[] AS rhs",
+}
+
+# The last field is an observation, not a requirement. A change of strategy
+# is worth reviewing even when the extension still returns the correct rows.
+GROUP_CAST = "SELECT id::BIGINT AS k, max(TRY_CAST(x AS %s)) AS v, count(*) FROM {} GROUP BY k ORDER BY k"
+READS = [
+    ("cast", "groups", GROUP_CAST % "BIGINT", "scan"),
+    ("narrow", "groups", GROUP_CAST % "TINYINT", "scan"),
+    ("parse", "groups", GROUP_CAST % "BIGINT", "scan"),
+    ("float", "scan", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id", "filter"),
+    ("list", "scan", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id", "filter"),
+    ("list", "groups", "SELECT id::BIGINT AS k, count(*) FROM {} WHERE lhs < rhs GROUP BY k ORDER BY k", "exec"),
+    ("list", "page", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id LIMIT 2 OFFSET 2", "filter"),
+    ("regex", "scan", "SELECT id FROM {} WHERE regexp_matches(s, '[a&&b]') ORDER BY id", "filter"),
+    ("timestamp", "text", "SELECT max(ts::VARCHAR) AS formatted FROM {}", "exec"),
+]
+
+
+def scan_path(profile):
+    nodes = list(profile["operator"])
+    scans = []
+    while nodes:
+        node = nodes.pop()
+        nodes.extend(node.get("children", []))
+        info = node.get("extra_info", {})
+        if "Lance Path" in info:
+            scans.append(info)
+    # All profiled queries use exactly one table. Missing metrics must not
+    # look like successful evaluation in DuckDB.
+    if len(scans) != 1:
+        raise AssertionError(f"expected one Lance scan, got {len(scans)}")
+    info = scans[0]
+    if int(info.get("Lance Exec IR Bytes", 0)):
+        return "exec"
+    if int(info["Lance Filter Pushdown Fallbacks"]):
+        return "fallback"
+    return "filter" if int(info["Lance Filter IR Bytes"]) else "scan"
+
+
 def compare(sql, directory):
     escaped = directory.replace("'", "''")
+    profile = Path(directory) / "profile.json"
 
-    def rows(query):
-        # Materialize the original query before exporting it. Adding a list
+    def rows(query, trace=False):
+        # Capture the plan of this execution. Wrapping the query in a list
         # aggregate to collect rows could itself change the pushdown decision.
+        if trace:
+            profile.unlink(missing_ok=True)
+            sql("PRAGMA enable_profiling='json'")
+            sql(f"SET profiling_output='{escaped}/profile.json'")
         sql(f"CREATE OR REPLACE TEMP TABLE result_rows AS {query}")
+        if trace:
+            sql("PRAGMA disable_profiling")
         sql(f"COPY result_rows TO '{escaped}/rows.json' (FORMAT JSON, ARRAY)")
         return [tuple(row.values()) for row in json.loads((Path(directory) / "rows.json").read_text())]
 
     sql("SET threads=1")
+    sql("SET profiling_coverage='ALL'")
     attach = f"ATTACH '{escaped}/store' AS ns (TYPE lance)"
     sql(attach)
-    fixture = Path(__file__).resolve().parents[1] / "data" / "semantics" / "list.tsv"
-    path = str(fixture).replace("'", "''")
-    sql(
-        f"""CREATE TEMP TABLE list_src AS SELECT id, lhs, rhs
-        FROM read_csv('{path}', delim='\\t', header=true, nullstr='null', auto_detect=false,
-            columns={{'id':'INTEGER','lhs':'INTEGER[]','rhs':'INTEGER[]',
-                     'duckdb':'BOOLEAN','arrow':'BOOLEAN','datafusion':'BOOLEAN'}})"""
-    )
-    sql("CREATE TEMP TABLE text_src AS SELECT * FROM (VALUES (1,'a'),(2,'b'),(3,'&'),(4,'c'),(5,NULL)) t(id,s)")
-    sql("CREATE TEMP TABLE time_src AS SELECT TIMESTAMP '1969-12-31 23:59:59.123456' AS ts")
-    for family in ("list", "text", "time"):
+    fixtures = Path(__file__).resolve().parents[1] / "data" / "semantics"
+    if {p.stem for p in fixtures.glob("*.tsv")} != set(INPUTS):
+        raise AssertionError("every shared fixture needs an extension input")
+    for family, projection in INPUTS.items():
+        path = str(fixtures / f"{family}.tsv").replace("'", "''")
+        sql(
+            f"""CREATE TEMP TABLE {family}_src AS SELECT id::INTEGER AS id, {projection}
+                FROM read_csv('{path}', delim='\\t', header=true, quote='', nullstr='null', all_varchar=true)"""
+        )
+    sql("CREATE TEMP TABLE regex_src AS SELECT * FROM (VALUES (1,'a'),(2,'b'),(3,'&'),(4,'c'),(5,NULL)) t(id,s)")
+    sql("CREATE TEMP TABLE timestamp_src AS SELECT TIMESTAMP '1969-12-31 23:59:59.123456' AS ts")
+    for family in (*INPUTS, "regex", "timestamp"):
         sql(f"CREATE TABLE ns.main.{family}_data AS FROM {family}_src")
         sql(f"CREATE TEMP TABLE {family}_readback AS FROM ns.main.{family}_data")
 
-    for name, family, query in [
-        ("list scan", "list", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id"),
-        ("list groups", "list", "SELECT id::BIGINT AS k, count(*) FROM {} WHERE lhs < rhs GROUP BY k ORDER BY k"),
-        ("list page", "list", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id LIMIT 2 OFFSET 2"),
-        ("regex scan", "text", "SELECT id FROM {} WHERE regexp_matches(s, '[a&&b]') ORDER BY id"),
-        ("timestamp text", "time", "SELECT max(ts::VARCHAR) AS formatted FROM {}"),
-    ]:
+    for family, operation, query, previous in READS:
+        name = f"{family} {operation}"
         native = rows(query.format(f"{family}_src"))
         readback = rows(query.format(f"{family}_readback"))
         if readback != native:
             raise AssertionError(f"{name} storage round trip: {native=} {readback=}")
-        yield name, native, rows(query.format(f"ns.main.{family}_data"))
+        direct = rows(query.format(f"ns.main.{family}_data"), trace=True)
+        path = scan_path(json.loads(profile.read_text()))
+        yield name, native, direct, path if path == previous else f"{previous} -> {path}"
 
     for pairs, strings, defaults in [
-        ("list_src", "text_src", "defaults_src"),
-        ("ns.main.list_data", "ns.main.text_data", "ns.main.defaults_data"),
+        ("list_src", "regex_src", "defaults_src"),
+        ("ns.main.list_data", "ns.main.regex_data", "ns.main.defaults_data"),
     ]:
         sql(f"DELETE FROM {pairs} WHERE lhs < rhs")
         sql(f"UPDATE {strings} SET s='changed' WHERE regexp_matches(s, '[a&&b]')")
@@ -84,12 +136,12 @@ def compare(sql, directory):
     sql(attach)
     for name, family, columns in [
         ("list delete", "list", "id"),
-        ("regex update", "text", "id, s"),
+        ("regex update", "regex", "id, s"),
         ("default values", "defaults", "id, v, t"),
     ]:
         sql(f"CREATE OR REPLACE TEMP TABLE after_write AS FROM ns.main.{family}_data")
         query = f"SELECT {columns} FROM {{}} ORDER BY id"
-        yield name, rows(query.format(f"{family}_src")), rows(query.format("after_write"))
+        yield name, rows(query.format(f"{family}_src")), rows(query.format("after_write")), "reattach"
 
 
 def main():
@@ -101,7 +153,7 @@ def main():
     report = ["### Lance compared with DuckDB"]
     failed = False
     with tempfile.TemporaryDirectory() as directory, binding_connections(args.library) as (sql, _, _):
-        for name, native, direct in compare(sql, directory):
+        for name, native, direct, path in compare(sql, directory):
             if name in seen:
                 raise AssertionError(f"duplicate comparison: {name}")
             seen.add(name)
@@ -118,7 +170,7 @@ def main():
             else:
                 status = "changed" if name in KNOWN else "new"
                 failed = True
-            report.append(f"- {name}: {status}")
+            report.append(f"- {name}: {status} ({path})")
             if native != direct:
                 report.append(
                     f"  - Missing `{missing}` / extra `{extra}`" if missing or extra else "  - Row order differs"
