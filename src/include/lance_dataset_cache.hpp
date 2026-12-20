@@ -97,6 +97,10 @@ bool LanceHasDatasetPinnedForWrite(ClientContext &context);
 string LanceFinishPublication(ClientContext &context, const string &cache_key,
                               int32_t status);
 
+// Preserve the publication diagnostic even when cancellation races the error.
+[[noreturn]] void LanceThrowPublicationError(ClientContext &context,
+                                             const string &message);
+
 void LanceInvalidateDatasetCache(ClientContext &context,
                                  const string &cache_key);
 void LanceInvalidateDatasetCacheForPath(ClientContext &context,

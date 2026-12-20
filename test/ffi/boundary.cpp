@@ -14,7 +14,8 @@
 #include <stdexcept>
 
 extern "C" {
-void lance_test_arm(const char *name, uint32_t stage, uint32_t nth);
+void lance_test_arm(const char *name, uint32_t stage, uint32_t nth,
+                    void (*on_hit)() = nullptr);
 uint32_t lance_test_calls();
 uint32_t lance_test_hits();
 bool lance_test_unwind();
@@ -590,6 +591,25 @@ void CheckArrowInputs() {
   }
 }
 
+// Interrupt the active query at the publication fault itself, without a timer.
+void CheckInterruptedWrite(duckdb::Connection &con, const std::string &name,
+                           const std::string &sql, bool published = true) {
+  static duckdb::Connection *active;
+  active = &con;
+  lance_test_arm(name.c_str(), PUBLISH, 1, [] { active->Interrupt(); });
+  auto result = con.Query(sql);
+  active = nullptr;
+  CheckHit(name);
+  Check(result->HasError(), "expected interrupt during " + sql);
+  const auto message = result->GetError();
+  Check(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT &&
+            (message.find("Check the dataset version before retrying") !=
+             std::string::npos) == published &&
+            (!published ||
+             message.find(name + " panicked (code=70)") != std::string::npos),
+        sql + ": " + message);
+}
+
 void CheckWrites(const char *root) {
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
@@ -684,7 +704,7 @@ void CheckWrites(const char *root) {
   const auto create_index = "CREATE INDEX by_id ON w.t (id) USING BTREE";
   run("BEGIN");
   ExpectSqlPanic(con, "lance_dataset_create_index", create_index, PUBLISH);
-  ExpectSqlPanic(con, "lance_dataset_create_index", create_index, PUBLISH);
+  CheckInterruptedWrite(con, "lance_dataset_create_index", create_index);
   Check(run("SHOW INDEXES ON w.t") == Names{"by_id"},
         "published index missing");
   ExpectSqlPanic(con, "lance_get_index_list_schema", "SHOW INDEXES ON w.t");
@@ -701,10 +721,17 @@ void CheckWrites(const char *root) {
       con, "lance_dataset_cleanup_old_versions_with_options",
       "VACUUM LANCE w.t WITH (older_than_seconds = 0, dry_run = true)",
       PUBLISH);
-  ExpectSqlPanic(
-      con, "lance_dataset_set_auto_cleanup",
-      "ALTER TABLE w.t SET AUTO_CLEANUP WITH (interval = 5, older_than = '1d')",
-      PUBLISH);
+  CheckInterruptedWrite(
+      con, "lance_dataset_cleanup_old_versions_with_options",
+      "VACUUM LANCE w.t WITH (older_than_seconds = 0, dry_run = true)", false);
+  CheckInterruptedWrite(con, "lance_dataset_set_auto_cleanup",
+                        "ALTER TABLE w.t SET AUTO_CLEANUP WITH (interval = 5, "
+                        "older_than = '1d')");
+  CheckInterruptedWrite(con, "lance_dataset_mutate_tag",
+                        "ALTER TABLE w.t CREATE TAG 'published' AT VERSION 1");
+  CheckInterruptedWrite(
+      con, "lance_dir_namespace_mutate_branch",
+      "ALTER TABLE w.t CREATE BRANCH 'snapshot' AT VERSION 1");
   Check(run("SHOW MAINTENANCE ON w.t") ==
             Names{"enabled", "interval", "older_than"},
         "published maintenance settings missing");

@@ -1058,10 +1058,10 @@ public:
                                                   keys.size(), &branch);
       auto error = LanceFinishPublication(context, cache_key, rc);
       if (!error.empty()) {
-        context.BlockingInterruptCheck();
-        throw IOException("Failed to %s Lance branch '%s'%s",
-                          change.create ? "create" : "drop", change.name,
-                          error);
+        LanceThrowPublicationError(
+            context, StringUtil::Format("Failed to %s Lance branch '%s'%s",
+                                        change.create ? "create" : "drop",
+                                        change.name, error));
       }
       return;
     }
@@ -1079,10 +1079,9 @@ public:
                                  change.create ? &change.version : nullptr);
     auto error = LanceFinishPublication(context, cache_key, rc);
     if (!error.empty()) {
-      context.BlockingInterruptCheck();
-      throw IOException(string("Failed to ") +
-                        (change.create ? "create" : "drop") + " Lance tag" +
-                        error);
+      LanceThrowPublicationError(
+          context, string("Failed to ") + (change.create ? "create" : "drop") +
+                       " Lance tag" + error);
     }
   }
 

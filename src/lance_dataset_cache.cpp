@@ -911,6 +911,17 @@ string LanceFinishPublication(ClientContext &context, const string &cache_key,
   return cleanup.empty() ? string() : " (publication succeeded)" + cleanup;
 }
 
+void LanceThrowPublicationError(ClientContext &context, const string &message) {
+  try {
+    context.BlockingInterruptCheck();
+  } catch (const InterruptException &ex) {
+    // Keep DuckDB's cancellation type and deadline message, but a caller
+    // deciding whether to retry also needs the outcome of the write.
+    throw InterruptException(ErrorData(ex).RawMessage() + " " + message);
+  }
+  throw IOException(message);
+}
+
 void LanceInvalidateDatasetCache(ClientContext &context,
                                  const string &cache_key) {
   auto state = context.registered_state->Get<LanceDatasetCacheState>(

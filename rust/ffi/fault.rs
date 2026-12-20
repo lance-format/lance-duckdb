@@ -15,6 +15,7 @@ struct Probe {
     nth: u32,
     calls: u32,
     hits: u32,
+    on_hit: Option<extern "C" fn()>,
 }
 
 static PROBE: LazyLock<Mutex<Probe>> = LazyLock::new(Mutex::default);
@@ -24,13 +25,19 @@ thread_local! {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_test_arm(name: *const c_char, stage: u32, nth: u32) {
+pub unsafe extern "C" fn lance_test_arm(
+    name: *const c_char,
+    stage: u32,
+    nth: u32,
+    on_hit: Option<extern "C" fn()>,
+) {
     // SAFETY: the test driver passes a live NUL-terminated symbol name.
     let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap().to_owned();
     *PROBE.lock().unwrap() = Probe {
         name,
         stage,
         nth,
+        on_hit,
         ..Probe::default()
     };
 }
@@ -102,7 +109,11 @@ pub(super) fn triggered(stage: u32) -> bool {
         return false;
     }
     probe.hits += 1;
+    let on_hit = probe.on_hit.take();
     drop(probe);
+    if let Some(call) = on_hit {
+        call();
+    }
     let here = thread::current().id();
     assert_eq!(entry, here);
     let _ = writeln!(

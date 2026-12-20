@@ -425,16 +425,21 @@ static void LanceMaintenanceFunc(ClientContext &context,
   }
   std::unique_ptr<const char, decltype(&lance_free_string)> metrics(
       metrics_ptr, lance_free_string);
+  const bool dry_run = bind_data.cleanup_mode == LanceCleanupMode::DRY_RUN;
   string error;
-  if (bind_data.cleanup_mode != LanceCleanupMode::DRY_RUN) {
+  if (!dry_run) {
     error = LanceFinishPublication(context, cache_key, rc);
   } else if (rc != 0) {
     error = LanceFormatErrorSuffix();
   }
   if (rc != 0 || !error.empty()) {
-    context.BlockingInterruptCheck();
-    throw IOException("Failed to execute Lance maintenance operation '" +
-                      op_name + "' on dataset: " + display_uri + error);
+    auto message = "Failed to execute Lance maintenance operation '" + op_name +
+                   "' on dataset: " + display_uri + error;
+    if (dry_run) {
+      context.BlockingInterruptCheck();
+      throw IOException(message);
+    }
+    LanceThrowPublicationError(context, message);
   }
 
   if (target.table && target.table->IsNamespaceBacked()) {

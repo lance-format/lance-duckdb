@@ -1361,8 +1361,9 @@ static void ExecuteIndexMutation(ClientContext &context,
   }
   auto error = LanceFinishPublication(context, cache_key, status);
   if (!error.empty()) {
-    context.BlockingInterruptCheck();
-    throw IOException("Failed to %s Lance index%s", operation, error);
+    LanceThrowPublicationError(
+        context,
+        StringUtil::Format("Failed to %s Lance index%s", operation, error));
   }
 }
 
