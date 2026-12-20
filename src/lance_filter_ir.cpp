@@ -23,6 +23,7 @@
 #include "lance_common.hpp"
 #include "lance_expr_ir.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 
@@ -79,7 +80,7 @@ static bool IsUnsafeFloatFilterLiteral(const Value &value, bool list_element) {
   const auto number = value.GetValue<double>();
   // Lance preserves NaN payloads in comparisons. Its array containment also
   // distinguishes signed zeros, which ordinary scalar comparisons normalize.
-  return Value::IsNan(number) || (list_element && number == 0);
+  return !std::isfinite(number) || (list_element && number == 0);
 }
 
 static bool TryEncodeLanceFilterIRLiteral(const Value &value, string &out_ir) {

@@ -42,6 +42,15 @@ SELECT id FROM nan_ns.main.items WHERE lhs = rhs ORDER BY id;
 3
 6
 
+# Computed floating expressions remain outside the filter IR.
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs + 1.0::DOUBLE = rhs + 1.0::DOUBLE ORDER BY id;
+----
+1
+2
+3
+6
+
 query I
 SELECT id FROM nan_ns.main.items WHERE lhs IN ('NaN'::DOUBLE, 1::DOUBLE) ORDER BY id;
 ----
@@ -120,6 +129,67 @@ SELECT id FROM nan_ns.main.items WHERE lhs = -0.0::DOUBLE ORDER BY id;
 ----
 6
 
+# Finite scalar comparisons preserve DuckDB semantics, including signed zero
+# equality. The current scan path keeps these predicates for DuckDB rechecking.
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs = 1.0::DOUBLE ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs < 2.0::DOUBLE ORDER BY id;
+----
+3
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs > -1.0::DOUBLE ORDER BY id;
+----
+1
+2
+3
+5
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs BETWEEN 0.0::DOUBLE AND 1.0::DOUBLE ORDER BY id;
+----
+3
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs = 1.0::DOUBLE LIMIT 1;
+----
+3
+
+query I
+SELECT count(*) FROM nan_ns.main.items WHERE lhs > 0.0::DOUBLE;
+----
+4
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM nan_ns.main.items
+WHERE lhs >= 0.0::DOUBLE AND lhs <= 1.0::DOUBLE;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+# NaN payload equality stays in DuckDB because Lance can distinguish payloads.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM nan_ns.main.items WHERE lhs = 'NaN'::DOUBLE;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM nan_ns.main.items WHERE lhs = 'inf'::DOUBLE;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+statement ok
+CREATE INDEX lhs_idx ON nan_ns.main.items (lhs) USING BTREE;
+
 query I
 SELECT id FROM nan_ns.main.items WHERE list_has_any(xs, ['NaN'::DOUBLE]) ORDER BY id;
 ----
@@ -174,3 +244,56 @@ SELECT id, touched FROM nan_ns.main.items ORDER BY id;
 3	true
 4	false
 6	true
+
+# FLOAT follows the same DuckDB ordering and payload-sensitive equality rules.
+statement ok
+CREATE TABLE nan_ns.main.float_items (id INTEGER, value FLOAT);
+
+statement ok
+INSERT INTO nan_ns.main.float_items VALUES
+  (1, 2143289345::UINTEGER::BIT::FLOAT),
+  (2, 'NaN'::FLOAT),
+  (3, 1.0::FLOAT),
+  (4, -0.0::FLOAT),
+  (5, 2.0::FLOAT),
+  (6, NULL);
+
+query I
+SELECT id FROM nan_ns.main.float_items WHERE value = 'NaN'::FLOAT ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM nan_ns.main.float_items WHERE value < 1.0::FLOAT ORDER BY id;
+----
+4
+
+query I
+SELECT id FROM nan_ns.main.float_items WHERE value > 0.0::FLOAT ORDER BY id;
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM nan_ns.main.float_items WHERE value BETWEEN 0.0::FLOAT AND 1.0::FLOAT ORDER BY id;
+----
+3
+4
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM nan_ns.main.float_items WHERE value > 0.0::FLOAT;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM nan_ns.main.float_items WHERE value = 'NaN'::FLOAT;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+statement ok
+CREATE INDEX float_value_idx ON nan_ns.main.float_items (value) USING BTREE;
