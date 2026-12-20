@@ -146,7 +146,8 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &table_id,
                                 const string &bearer_token,
                                 const string &api_key, const string &delimiter,
-                                const string &headers_tsv, string &out_error);
+                                const string &headers_tsv, bool if_exists,
+                                string &out_error);
 
 struct LanceNamespaceTableConfig;
 bool TryLanceListManagedTableTags(ClientContext &context,

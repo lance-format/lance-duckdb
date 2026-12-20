@@ -470,7 +470,8 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &table_id,
                                 const string &bearer_token,
                                 const string &api_key, const string &delimiter,
-                                const string &headers_tsv, string &out_error) {
+                                const string &headers_tsv, bool if_exists,
+                                string &out_error) {
   (void)context;
   out_error.clear();
 
@@ -480,9 +481,9 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
   const char *delimiter_ptr = delimiter.empty() ? nullptr : delimiter.c_str();
   const char *headers_ptr = headers_tsv.empty() ? nullptr : headers_tsv.c_str();
 
-  auto rc =
-      lance_namespace_drop_table(endpoint.c_str(), table_id.c_str(), bearer_ptr,
-                                 api_key_ptr, delimiter_ptr, headers_ptr);
+  auto rc = lance_namespace_drop_table(endpoint.c_str(), table_id.c_str(),
+                                       bearer_ptr, api_key_ptr, delimiter_ptr,
+                                       headers_ptr, if_exists);
   if (rc != 0) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {

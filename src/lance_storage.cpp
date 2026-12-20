@@ -1302,7 +1302,8 @@ public:
       string drop_error;
       if (!TryLanceNamespaceDropTable(
               context, rest_ns->endpoint, table_id_for_ops, bearer_token,
-              api_key, rest_ns->delimiter, rest_ns->headers_tsv, drop_error)) {
+              api_key, rest_ns->delimiter, rest_ns->headers_tsv,
+              info.if_not_found == OnEntryNotFound::RETURN_NULL, drop_error)) {
         failure = "Failed to drop Lance table via namespace: " + drop_error;
       }
     } else {
@@ -1361,7 +1362,7 @@ public:
     auto dropped =
         !replace || TryLanceNamespaceDropTable(
                         context, rest_ns->endpoint, table_id, token, key,
-                        rest_ns->delimiter, rest_ns->headers_tsv, error);
+                        rest_ns->delimiter, rest_ns->headers_tsv, false, error);
     InvalidateTableEntry(name);
     LanceInvalidateDatasetCache(context, cache_key);
     if (!dropped) {

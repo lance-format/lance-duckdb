@@ -164,7 +164,7 @@ int32_t lance_namespace_describe_table(
 int32_t lance_namespace_drop_table(const char *endpoint, const char *table_id,
                                    const char *bearer_token,
                                    const char *api_key, const char *delimiter,
-                                   const char *headers_tsv);
+                                   const char *headers_tsv, bool if_exists);
 void *
 lance_open_dataset_in_namespace(const char *endpoint, const char *table_id,
                                 const char *bearer_token, const char *api_key,
