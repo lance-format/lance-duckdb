@@ -1,0 +1,43 @@
+# name: test/sql/engine_semantics_parse.test
+# description: Check integer parsing including whitespace and overflow
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE parse_cases AS
+FROM read_csv('test/data/semantics/parse.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 's':'VARCHAR', 'duckdb':'BIGINT', 'arrow':'BIGINT', 'datafusion':'BIGINT'});
+
+query II
+SELECT list(id ORDER BY id) = range(1, 21), countif(s = ' 005 ') FROM parse_cases;
+----
+true	1
+
+query III
+SELECT id, duckdb, TRY_CAST(s AS BIGINT) AS actual FROM parse_cases
+WHERE actual IS DISTINCT FROM duckdb;
+----
+
+require lance
+
+statement ok
+COPY (SELECT id, s FROM parse_cases) TO '{TEST_DIR}/parse_cases.lance' (FORMAT lance);
+
+statement ok
+CREATE VIEW parse_scan AS FROM '{TEST_DIR}/parse_cases.lance';
+
+statement ok
+CREATE TEMP TABLE parse_readback AS FROM parse_scan;
+
+foreach source parse_cases parse_readback parse_scan
+
+query IT rowsort parse_inputs
+SELECT id, s FROM {source};
+----
+
+query IITI rowsort parse_grouped
+SELECT id::BIGINT AS k, max(TRY_CAST(s AS BIGINT)) AS result, typeof(result), count(*)
+FROM {source} GROUP BY k;
+----
+
+endloop

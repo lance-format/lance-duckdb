@@ -52,9 +52,11 @@ jobs:
         run: |
           log="$RUNNER_TEMP/semantics.log"
           cargo test --locked --lib engine_semantics -- --show-output | tee "$log"
-          for family in cast list; do
-            if ! grep -q "^semantics $family " "$log"; then
-              echo "::error::Missing $family semantics report"
+          for fixture in test/data/semantics/*.tsv; do
+            family=$(basename "$fixture" .tsv)
+            test -s "test/sql/engine_semantics_$family.test"
+            if [[ $(grep -Fc "semantics $family cases=" "$log") != 1 ]]; then
+              echo "::error::Expected one $family semantics report"
               exit 1
             fi
           done
