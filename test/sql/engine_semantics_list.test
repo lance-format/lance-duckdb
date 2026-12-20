@@ -1,0 +1,22 @@
+# name: test/sql/engine_semantics_list.test
+# description: Check the shared list ordering reference values against DuckDB
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE list_cases AS
+SELECT id, lhs, rhs, duckdb
+FROM read_csv('test/data/semantics/list.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'lhs':'INTEGER[]', 'rhs':'INTEGER[]',
+             'duckdb':'BOOLEAN', 'arrow':'BOOLEAN', 'datafusion':'BOOLEAN'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 15) FROM list_cases;
+----
+true
+
+query III
+SELECT id, duckdb, lhs < rhs AS actual
+FROM list_cases
+WHERE actual IS DISTINCT FROM duckdb;
+----

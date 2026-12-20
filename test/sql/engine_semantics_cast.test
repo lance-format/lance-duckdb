@@ -1,0 +1,21 @@
+# name: test/sql/engine_semantics_cast.test
+# description: Check the shared DOUBLE to BIGINT reference values against DuckDB
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE cast_cases AS
+SELECT id, bits, bits::BIT::DOUBLE AS x, duckdb
+FROM read_csv('test/data/semantics/cast.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'bits':'UBIGINT', 'duckdb':'BIGINT', 'arrow':'BIGINT', 'datafusion':'BIGINT'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 19) FROM cast_cases;
+----
+true
+
+query III
+SELECT id, duckdb, TRY_CAST(x AS BIGINT) AS actual
+FROM cast_cases
+WHERE x::BIT::UBIGINT IS DISTINCT FROM bits OR actual IS DISTINCT FROM duckdb;
+----

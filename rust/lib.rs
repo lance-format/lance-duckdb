@@ -2,6 +2,8 @@
 
 mod constants;
 mod datafusion_stream;
+#[cfg(test)]
+mod engine_semantics;
 mod error;
 mod exec_ir;
 mod expr_ir;
