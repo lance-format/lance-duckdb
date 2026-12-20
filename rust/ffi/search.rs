@@ -20,13 +20,14 @@ use super::projection;
 use super::query_vector::{validate_query_vector, LanceKnnQuery};
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
-    apply_scanner_filter, cstr_to_str, export_string_list, nonzero_u64_to_i64,
-    nonzero_u64_to_usize, optional_cstr_array, optional_cstr_to_str, optional_distance_type,
-    parse_optional_filter_ir, to_c_string, write_string_list, FfiError, FfiResult, LanceStringList,
-    LanceStringView,
+    apply_scanner_filter, cstr_to_str, empty_string_list, export_string_list_with,
+    nonzero_u64_to_i64, nonzero_u64_to_usize, optional_cstr_array, optional_cstr_to_str,
+    optional_distance_type, parse_optional_filter_ir, prepare_string_list, publish_string_list,
+    to_c_string, FfiError, FfiResult, LanceStringList, LanceStringView,
 };
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_fts_schema(
     dataset: *mut c_void,
     text_column: *const c_char,
@@ -82,6 +83,7 @@ fn get_fts_schema_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_fts_stream_ir(
     dataset: *mut c_void,
     text_column: *const c_char,
@@ -206,6 +208,7 @@ fn create_fts_stream_ir_inner(
 
 /// Explains the scan `lance_create_fts_stream_ir` runs for the same arguments.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_explain_fts_scan_ir(
     dataset: *mut c_void,
     text_column: *const c_char,
@@ -278,6 +281,7 @@ fn explain_fts_scan_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_hybrid_schema(dataset: *mut c_void) -> *mut c_void {
     match get_hybrid_schema_inner(dataset) {
         Ok(schema) => {
@@ -313,6 +317,7 @@ pub struct LanceHybridQuery {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_explain_hybrid_scan_ir(
     dataset: *mut c_void,
     query: LanceHybridQuery,
@@ -320,7 +325,8 @@ pub unsafe extern "C" fn lance_explain_hybrid_scan_ir(
     filter_ir_len: usize,
     plans: *mut LanceStringList,
 ) -> i32 {
-    let result = (|| {
+    let produce = || {
+        // SAFETY: the caller retains the dataset for the duration of the scan.
         let handle = unsafe { super::util::dataset_handle(dataset)? };
         let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
         runtime::block_on(async {
@@ -330,11 +336,13 @@ pub unsafe extern "C" fn lance_explain_hybrid_scan_ir(
         })
         .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
         .map_err(|err| FfiError::new(ErrorCode::ExplainPlan, err.to_string()))
-    })();
-    unsafe { export_string_list(result, plans) }
+    };
+    // SAFETY: plans is null or points to writable, empty list storage.
+    unsafe { export_string_list_with(plans, produce) }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     dataset: *mut c_void,
     query: LanceHybridQuery,
@@ -345,12 +353,18 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
     alpha: f32,
     executed_plans: *mut LanceStringList,
 ) -> *mut c_void {
+    let profile = !executed_plans.is_null();
+    if profile {
+        // SAFETY: the optional output is writable and does not own a prior list.
+        unsafe { ptr::write_unaligned(executed_plans, empty_string_list()) };
+    }
     let result = (|| {
+        // SAFETY: the caller retains the dataset and requested columns throughout the scan.
         let handle = unsafe { super::util::dataset_handle(dataset)? };
+        // SAFETY: columns covers columns_len live strings when non-null.
         let requested = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
         let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
         let mut plans = Vec::new();
-        let profile = !executed_plans.is_null();
         let vector_rows = collect_hybrid_candidates(
             scans.vector,
             DISTANCE_COLUMN,
@@ -359,16 +373,20 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         let fts_rows =
             collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
         let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
-        let stream = hybrid_stream(handle, ranked, requested)?;
-        if profile {
-            unsafe { write_string_list(plans, executed_plans)? };
-        }
-        Ok::<_, FfiError>(stream)
+        let stream = Box::new(hybrid_stream(handle, ranked, requested)?);
+        let plans = profile.then(|| prepare_string_list(plans));
+        Ok::<_, FfiError>((stream, plans))
     })();
     match result {
-        Ok(stream) => {
+        Ok((stream, plans)) => {
             clear_last_error();
-            Box::into_raw(Box::new(stream)) as *mut c_void
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if let Some(plans) = plans {
+                // SAFETY: plans was prepared only for a non-null, writable output.
+                unsafe { publish_string_list(plans, executed_plans) };
+            }
+            Box::into_raw(stream) as *mut c_void
         }
         Err(err) => {
             set_last_error(err.code, err.message);

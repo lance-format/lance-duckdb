@@ -783,16 +783,15 @@ BindIndexListSchema(ClientContext &context, LanceDatasetReference target,
   auto result = make_uniq<LanceIndexListBindData>();
   result->target = std::move(target);
   auto *schema_handle = lance_get_index_list_schema();
+  if (!schema_handle) {
+    throw IOException("Failed to get Lance index list schema" +
+                      LanceFormatErrorSuffix());
+  }
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance index list schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance index list schema to Arrow C Data Interface");
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->arrow_table, result->schema_root.arrow_schema);
   for (const auto &name : result->arrow_table.GetNames()) {
@@ -903,8 +902,8 @@ LanceIndexListInitLocal(ExecutionContext &context,
       throw IOException("Failed to open Lance dataset: " + display_uri +
                         LanceFormatErrorSuffix());
     }
-    pinned =
-        make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(display_uri));
+    pinned = make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle),
+                                                     display_uri);
   }
   result->stream = lance_create_index_list_stream(pinned->Handle(), pending);
   if (!result->stream) {
@@ -1339,7 +1338,7 @@ static void ExecuteIndexMutation(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
   auto dataset =
-      make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(uri));
+      make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle), uri);
   void *pending = nullptr;
   int32_t status;
   {

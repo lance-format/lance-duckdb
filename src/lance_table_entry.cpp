@@ -109,14 +109,18 @@ static void ReadTableArrowSchema(void *dataset, ArrowSchemaWrapper &root) {
   std::unique_ptr<void, decltype(&lance_free_schema)> handle(
       lance_get_schema(dataset), lance_free_schema);
   if (!handle) {
+    auto error =
+        LanceTakeCheckedError("Failed to get schema from Lance dataset");
     throw IOException("Failed to get schema from Lance dataset" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   root.arrow_schema = {};
   if (lance_schema_to_arrow(handle.get(), &root.arrow_schema) != 0) {
+    auto error = LanceTakeCheckedError(
+        "Failed to export Lance schema to Arrow C Data Interface");
     throw InvalidInputException(
         "Failed to export Lance schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
+        LanceFormatErrorSuffix(error));
   }
 }
 
@@ -269,8 +273,9 @@ static unique_ptr<CatalogEntry> BuildUpdatedLanceTableEntry(
   string display_uri;
   void *dataset = LanceOpenDatasetForTable(context, base, display_uri);
   if (!dataset) {
+    auto error = LanceTakeCheckedError("Failed to open Lance dataset");
     throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   unique_ptr<LanceTableEntry> entry;
   try {
@@ -490,7 +495,8 @@ OpenAtClauseDataset(ClientContext &context, const LanceTableEntry &table,
                       " of Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
   }
-  return make_shared_ptr<LanceDatasetCacheEntry>(dataset, display_uri);
+  return make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(dataset),
+                                                 display_uri);
 }
 
 unique_ptr<LanceTableEntry>
@@ -1042,8 +1048,9 @@ LanceTableEntry::FetchLiveSchema(ClientContext &context,
       LanceGetOrOpenDatasetEntryForTable(context, *this, out_display_uri);
   auto *dataset = entry ? entry->Handle() : nullptr;
   if (!dataset) {
+    auto error = LanceTakeCheckedError("Failed to open Lance dataset");
     throw IOException("Failed to open Lance dataset: " + out_display_uri +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   return read_schema(context, dataset);
 }

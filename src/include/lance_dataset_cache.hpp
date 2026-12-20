@@ -8,16 +8,21 @@ class BoundAtClause;
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 
+struct LanceDatasetCloser {
+  void operator()(void *dataset) const;
+};
+using LanceDatasetHandle = std::unique_ptr<void, LanceDatasetCloser>;
+
 class LanceDatasetCacheEntry {
 public:
-  LanceDatasetCacheEntry(void *dataset_p, string display_uri_p);
-  ~LanceDatasetCacheEntry();
+  LanceDatasetCacheEntry(LanceDatasetHandle dataset_p, string display_uri_p)
+      : dataset(std::move(dataset_p)), display_uri(std::move(display_uri_p)) {}
 
-  void *Handle() const { return dataset; }
+  void *Handle() const { return dataset.get(); }
   const string &DisplayUri() const { return display_uri; }
 
 private:
-  void *dataset = nullptr;
+  LanceDatasetHandle dataset;
   string display_uri;
 };
 

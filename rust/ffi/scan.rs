@@ -44,6 +44,7 @@ fn project_scan(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_fragment_stream_ir(
     dataset: *mut c_void,
     fragment_id: u64,
@@ -164,6 +165,7 @@ fn create_fragment_stream_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_dataset_stream_ir(
     dataset: *mut c_void,
     columns: *const *const c_char,
@@ -268,6 +270,7 @@ fn create_dataset_stream_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_dataset_sample_stream_ir(
     dataset: *mut c_void,
     columns: *const *const c_char,
@@ -370,6 +373,7 @@ fn create_dataset_sample_stream_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_explain_dataset_scan_ir(
     dataset: *mut c_void,
     columns: *const *const c_char,

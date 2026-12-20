@@ -2,6 +2,7 @@
 
 #include "duckdb.hpp"
 
+struct ArrowSchema;
 struct LanceNamespaceQueryConfig;
 struct LanceStringList;
 
@@ -11,7 +12,29 @@ class LogicalTopN;
 void LancePushdownVersionHistoryTopN(LogicalTopN &top);
 bool LanceNamespaceQueryTableEnabled(ClientContext &context);
 
+constexpr int32_t LANCE_FFI_PANIC = 70;
+struct LanceErrorSnapshot {
+  int32_t code;
+  string message;
+};
+
+// Keeps a panic distinguishable through local catches that skip ordinary
+// unreadable datasets. DuckDB still sees an IO error.
+class LancePanicIOException final : public IOException {
+public:
+  explicit LancePanicIOException(const string &message)
+      : IOException(message) {}
+};
+
+LanceErrorSnapshot LanceTakeError();
+// Before reclassifying, delaying or discarding an error, propagate a panic
+// as IO and return the original snapshot for ordinary failures.
+LanceErrorSnapshot LanceTakeCheckedError(const string &context);
+string LanceConsumeLastError(const LanceErrorSnapshot &error);
 string LanceConsumeLastError();
+string LanceFormatErrorSuffix(const LanceErrorSnapshot &error);
+// Takes ownership of schema. The caller supplies an empty Arrow wrapper.
+void LanceExportSchema(void *schema, ArrowSchema &out, const char *context);
 string LanceFormatErrorSuffix();
 vector<string> LanceConsumeStringList(LanceStringList &list);
 
@@ -102,6 +125,9 @@ bool TryLanceNamespaceListTables(ClientContext &context, const string &endpoint,
 bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
                                     vector<string> &out_tables,
                                     string &out_error);
+
+// Consume both outputs, including a URI returned without a dataset.
+void *LanceTakeDatasetWithUri(void *dataset, const char *uri, string &out_uri);
 
 void *LanceOpenDatasetInNamespace(
     ClientContext &context, const string &endpoint, const string &table_id,

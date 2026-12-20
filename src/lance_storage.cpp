@@ -342,6 +342,8 @@ static LanceTableSchema ReadDirectoryInventorySchema(ClientContext &context,
                                                      void *dataset) {
   try {
     return LanceTableSchema::FromDataset(context, dataset);
+  } catch (const LancePanicIOException &) {
+    throw;
   } catch (const Exception &ex) {
     switch (ErrorData(ex).Type()) {
     case ExceptionType::NOT_IMPLEMENTED:
@@ -618,12 +620,10 @@ public:
     auto pin = LanceGetPinnedSnapshot(context, key);
     if (!pin) {
       string uri;
-      std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-          LanceOpenDatasetInNamespace(
-              context, endpoint, table_id, bearer_token, api_key, delimiter,
-              headers_tsv, uri, version,
-              reference ? reference->c_str() + 4 : nullptr),
-          lance_close_dataset);
+      LanceDatasetHandle dataset(LanceOpenDatasetInNamespace(
+          context, endpoint, table_id, bearer_token, api_key, delimiter,
+          headers_tsv, uri, version,
+          reference ? reference->c_str() + 4 : nullptr));
       if (!dataset) {
         if (!uri.empty()) {
           managed_uri = std::move(uri);
@@ -636,9 +636,8 @@ public:
             "Failed to open version %s of Lance namespace table %s%s", selector,
             table_id, LanceFormatErrorSuffix());
       }
-      pin = make_shared_ptr<LanceDatasetCacheEntry>(dataset.get(),
+      pin = make_shared_ptr<LanceDatasetCacheEntry>(std::move(dataset),
                                                     std::move(uri));
-      dataset.release();
       LancePinSnapshot(context, key, pin);
     }
     auto live = LanceTableSchema::FromDataset(context, pin->Handle());
@@ -1527,6 +1526,8 @@ public:
     try {
       found->second =
           shared_ptr<CatalogEntry>(table.Rebuild(*transaction.context));
+    } catch (const LancePanicIOException &) {
+      throw;
     } catch (IOException &) {
       return false;
     }
@@ -1757,6 +1758,8 @@ private:
           found->second = shared_ptr<CatalogEntry>(
               table.Rebuild(*transaction.context, read_schema));
         }
+      } catch (const LancePanicIOException &) {
+        throw;
       } catch (IOException &) {
         // Preserve metadata access and DROP when storage is unavailable.
         // Scan and DML binding still validate the live schema and fail closed.

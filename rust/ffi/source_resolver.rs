@@ -26,7 +26,7 @@ use url::Url;
 use super::types::SessionHandle;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct SourceResolverCallbacks {
     pub resolver: *mut c_void,
     pub resolve_source: Option<
@@ -71,6 +71,7 @@ impl SourceResolver {
             .callbacks
             .resolve_source
             .expect("callback checked during construction");
+        // SAFETY: all output slots and the URI remain live throughout the callback.
         let status = unsafe {
             callback(
                 self.callbacks.resolver,
@@ -81,57 +82,68 @@ impl SourceResolver {
                 &mut error,
             )
         };
-        let result = (|| {
-            if status != 0 {
-                let message = if error.is_null() {
-                    "DuckDB source resolution failed".to_string()
-                } else {
-                    unsafe { CStr::from_ptr(error) }
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                return Err(Error::io(message));
-            }
-            if count == 0 {
-                return Ok(HashMap::new());
-            }
-            if keys.is_null() || values.is_null() {
-                return Err(Error::io(
-                    "DuckDB source resolver returned null option arrays",
-                ));
-            }
-            let keys = unsafe { std::slice::from_raw_parts(keys, count) };
-            let values = unsafe { std::slice::from_raw_parts(values, count) };
-            let mut options = HashMap::with_capacity(count);
-            for idx in 0..count {
-                if keys[idx].is_null() || values[idx].is_null() {
-                    return Err(Error::io(format!(
-                        "DuckDB source resolver returned null option at index {idx}"
-                    )));
-                }
-                let key = unsafe { CStr::from_ptr(keys[idx]) }
+        // The callback owns per-thread storage even on failure and empty results.
+        let _release = SourceResult(&self.callbacks);
+        if status != 0 {
+            let message = if error.is_null() {
+                "DuckDB source resolution failed".to_string()
+            } else {
+                // SAFETY: the callback keeps this message valid until release.
+                unsafe { CStr::from_ptr(error) }
                     .to_string_lossy()
-                    .into_owned();
-                let value = unsafe { CStr::from_ptr(values[idx]) }
-                    .to_string_lossy()
-                    .into_owned();
-                options.insert(key, value);
+                    .into_owned()
+            };
+            return Err(Error::io(message));
+        }
+        if count == 0 {
+            return Ok(HashMap::new());
+        }
+        if keys.is_null() || values.is_null() {
+            return Err(Error::io(
+                "DuckDB source resolver returned null option arrays",
+            ));
+        }
+        // SAFETY: both callback arrays have count entries valid until release.
+        let keys = unsafe { std::slice::from_raw_parts(keys, count) };
+        // SAFETY: values has the same lifetime and length as keys.
+        let values = unsafe { std::slice::from_raw_parts(values, count) };
+        let mut options = HashMap::with_capacity(count);
+        for idx in 0..count {
+            if keys[idx].is_null() || values[idx].is_null() {
+                return Err(Error::io(format!(
+                    "DuckDB source resolver returned null option at index {idx}"
+                )));
             }
-            Ok(options)
-        })();
-        unsafe {
-            self.callbacks
-                .release_source
-                .expect("callback checked during construction")(self.callbacks.resolver)
-        };
-        result
+            // SAFETY: each non-null key is NUL-terminated until release.
+            let key = unsafe { CStr::from_ptr(keys[idx]) }
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: each non-null value is NUL-terminated until release.
+            let value = unsafe { CStr::from_ptr(values[idx]) }
+                .to_string_lossy()
+                .into_owned();
+            options.insert(key, value);
+        }
+        Ok(options)
     }
 }
 
-impl Drop for SourceResolver {
+struct SourceResult<'a>(&'a SourceResolverCallbacks);
+
+impl Drop for SourceResult<'_> {
     fn drop(&mut self) {
-        if let Some(destroy) = self.callbacks.destroy {
-            unsafe { destroy(self.callbacks.resolver) };
+        if let Some(release) = self.0.release_source {
+            // SAFETY: the resolver remains live and this guard owns one callback result.
+            unsafe { release(self.0.resolver) };
+        }
+    }
+}
+
+impl Drop for SourceResolverCallbacks {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy {
+            // SAFETY: the transferred callback table uniquely owns the resolver.
+            unsafe { destroy(self.resolver) };
         }
     }
 }
@@ -451,6 +463,79 @@ pub(crate) unsafe fn resolve_dataset_storage_options_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_releases_each_result_and_destroys_once() {
+        use std::mem::ManuallyDrop;
+        use std::ptr;
+
+        #[derive(Default)]
+        struct Counts {
+            released: AtomicU64,
+            destroyed: AtomicU64,
+        }
+        unsafe extern "C" fn resolve(
+            _: *mut c_void,
+            uri: *const c_char,
+            _: *mut *const *const c_char,
+            _: *mut *const *const c_char,
+            count: *mut usize,
+            _: *mut *const c_char,
+        ) -> i32 {
+            // SAFETY: the resolver passes a live C string and writable outputs.
+            unsafe {
+                match CStr::from_ptr(uri).to_bytes() {
+                    b"error" => return -1,
+                    b"missing" => *count = 1,
+                    _ => *count = 0,
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn release(ptr: *mut c_void) {
+            // SAFETY: the test keeps the counter alive for all callbacks.
+            unsafe { &*ptr.cast::<Counts>() }
+                .released
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn destroy(ptr: *mut c_void) {
+            // SAFETY: the test keeps the counter alive until the final destroy.
+            unsafe { &*ptr.cast::<Counts>() }
+                .destroyed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        let counts = Counts::default();
+        let callbacks = || SourceResolverCallbacks {
+            resolver: ptr::from_ref(&counts).cast_mut().cast(),
+            resolve_source: Some(resolve),
+            release_source: Some(release),
+            destroy: Some(destroy),
+        };
+
+        let table = ManuallyDrop::new(callbacks());
+        // SAFETY: Rust takes the callback table even when rejecting a null parent.
+        let session =
+            unsafe { crate::ffi::session::lance_create_source_session(ptr::null_mut(), &*table) };
+        assert!(session.is_null());
+        assert_eq!(counts.destroyed.load(Ordering::SeqCst), 1);
+
+        let mut invalid = callbacks();
+        invalid.release_source = None;
+        assert!(SourceResolver::new(invalid).is_err());
+        assert_eq!(counts.destroyed.load(Ordering::SeqCst), 2);
+
+        let resolver = SourceResolver::new(callbacks()).unwrap();
+        assert!(resolver.resolve("error").is_err());
+        assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        assert!(resolver.resolve("missing").is_err());
+        assert_eq!(counts.released.load(Ordering::SeqCst), 2);
+        assert!(resolver.resolve("empty").unwrap().is_empty());
+        assert_eq!(counts.released.load(Ordering::SeqCst), 3);
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(resolver));
+        });
+        assert_eq!(counts.destroyed.load(Ordering::SeqCst), 3);
+    }
 
     #[test]
     fn tencent_cos_provider_is_enabled() {

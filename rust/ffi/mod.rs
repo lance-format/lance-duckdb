@@ -5,6 +5,9 @@ mod dataset;
 mod delete;
 mod dir_namespace;
 mod exec;
+#[cfg(lance_ffi_fault)]
+pub(crate) mod fault;
+pub(crate) mod guard;
 mod index;
 mod interrupt;
 mod knn;
