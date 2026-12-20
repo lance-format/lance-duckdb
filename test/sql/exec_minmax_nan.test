@@ -61,6 +61,30 @@ EXPLAIN (FORMAT JSON) SELECT min(v), max(v) FROM '{TEST_DIR}/exec_negative_nan.l
 ----
 physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
 
+statement ok
+CREATE TABLE exec_negative_nan_float(v FLOAT);
+
+statement ok
+INSERT INTO exec_negative_nan_float VALUES ('-NaN'::FLOAT), (1), (2);
+
+statement ok
+COPY exec_negative_nan_float TO '{TEST_DIR}/exec_negative_nan_float.lance' (FORMAT lance, mode 'overwrite');
+
+query RI
+SELECT min(v), isnan(max(v)) FROM exec_negative_nan_float;
+----
+1.0	true
+
+query RI
+SELECT min(v), isnan(max(v)) FROM '{TEST_DIR}/exec_negative_nan_float.lance';
+----
+1.0	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT min(v), max(v) FROM '{TEST_DIR}/exec_negative_nan_float.lance';
+----
+physical_plan	<!REGEX>:[\s\S]*Lance Exec IR Bytes[\s\S]*
+
 # Integer min and max stay pushed down.
 query II
 EXPLAIN (FORMAT JSON) SELECT g, min(id), max(id) FROM '{TEST_DIR}/exec_minmax_nan.lance' GROUP BY g;

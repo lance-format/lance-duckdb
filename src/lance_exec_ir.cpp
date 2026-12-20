@@ -899,11 +899,15 @@ bool TryEncodeLanceExecIRv1(
 
     // DuckDB orders every NaN above all other values. DataFusion's global
     // MIN/MAX orders negative NaNs below other values, and its grouped
-    // accumulator can replace the state on every NaN comparison.
+    // accumulator can replace the state on every NaN comparison. Keep both
+    // floating-point types in DuckDB for the same semantics.
+    auto is_floating_point =
+        arg_expr && (arg_expr->GetReturnType().id() == LogicalTypeId::FLOAT ||
+                     arg_expr->GetReturnType().id() == LogicalTypeId::DOUBLE);
     if ((func == ExecIrAggFunc::MIN || func == ExecIrAggFunc::MAX) &&
-        arg_expr && arg_expr->GetReturnType().id() == LogicalTypeId::DOUBLE) {
+        is_floating_point) {
       if (ExecIrFailfast()) {
-        throw IOException("ExecIR min/max of DOUBLE not supported: " +
+        throw IOException("ExecIR min/max of floating point not supported: " +
                           arg_expr->ToString());
       }
       return false;
