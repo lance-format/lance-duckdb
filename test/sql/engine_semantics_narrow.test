@@ -1,0 +1,47 @@
+# name: test/sql/engine_semantics_narrow.test
+# description: Compare DOUBLE to TINYINT casts across DuckDB, Lance readback and direct scans
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE narrow_cases AS
+SELECT id, bits, bits::BIT::DOUBLE AS x, duckdb
+FROM read_csv('test/data/semantics/narrow.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'bits':'UBIGINT', 'duckdb':'TINYINT', 'arrow':'TINYINT', 'datafusion':'TINYINT'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 17) FROM narrow_cases;
+----
+true
+
+query III
+SELECT id, duckdb, TRY_CAST(x AS TINYINT) AS actual
+FROM narrow_cases
+WHERE x::BIT::UBIGINT IS DISTINCT FROM bits OR actual IS DISTINCT FROM duckdb;
+----
+
+require lance
+
+statement ok
+COPY (SELECT id, x FROM narrow_cases) TO '{TEST_DIR}/narrow_cases.lance' (FORMAT lance);
+
+statement ok
+CREATE VIEW narrow_scan AS FROM '{TEST_DIR}/narrow_cases.lance';
+
+statement ok
+CREATE TEMP TABLE narrow_readback AS FROM narrow_scan;
+
+foreach source narrow_cases narrow_readback narrow_scan
+
+query ITTI rowsort narrow_bits
+SELECT id, typeof(id), typeof(x), x::BIT::UBIGINT FROM {source};
+----
+
+# Use a BIGINT key so the group type itself does not block Exec IR.
+# One group per case keeps MAX from hiding rounding or NULL differences.
+query IITI rowsort narrow_grouped
+SELECT id::BIGINT AS k, max(TRY_CAST(x AS TINYINT)) AS result, typeof(result), count(*)
+FROM {source} GROUP BY k;
+----
+
+endloop

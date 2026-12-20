@@ -1,0 +1,45 @@
+# name: test/sql/engine_semantics_float.test
+# description: Check floating-point ordering against the shared bit patterns
+# group: [sql]
+
+statement ok
+CREATE TEMP TABLE float_cases AS
+SELECT id, lhs, rhs, lhs::BIT::DOUBLE AS x, rhs::BIT::DOUBLE AS y, duckdb
+FROM read_csv('test/data/semantics/float.tsv',
+    delim='\t', header=true, quote='', nullstr='null', auto_detect=false,
+    columns={'id':'INTEGER', 'lhs':'UBIGINT', 'rhs':'UBIGINT',
+             'duckdb':'BOOLEAN', 'arrow':'BOOLEAN', 'datafusion':'BOOLEAN'});
+
+query I
+SELECT list(id ORDER BY id) = range(1, 21) FROM float_cases;
+----
+true
+
+query III
+SELECT id, duckdb, x < y AS actual FROM float_cases
+WHERE x::BIT::UBIGINT IS DISTINCT FROM lhs OR y::BIT::UBIGINT IS DISTINCT FROM rhs
+   OR actual IS DISTINCT FROM duckdb;
+----
+
+require lance
+
+statement ok
+COPY (SELECT id, x, y FROM float_cases) TO '{TEST_DIR}/float_cases.lance' (FORMAT lance);
+
+statement ok
+CREATE VIEW float_scan AS FROM '{TEST_DIR}/float_cases.lance';
+
+statement ok
+CREATE TEMP TABLE float_readback AS FROM float_scan;
+
+foreach source float_cases float_readback float_scan
+
+query III rowsort float_bits
+SELECT id, x::BIT::UBIGINT, y::BIT::UBIGINT FROM {source};
+----
+
+query I rowsort float_order
+SELECT id FROM {source} WHERE x < y;
+----
+
+endloop
