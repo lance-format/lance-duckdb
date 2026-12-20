@@ -386,6 +386,11 @@ static bool IsLanceVarcharStringPredicate(const BoundFunctionExpression &func,
          func.GetChildren()[1]->GetReturnType().id() == LogicalTypeId::VARCHAR;
 }
 
+template <class COLUMN_ENCODER>
+static bool TryBuildLanceFilterIR(const Expression &expr,
+                                  const COLUMN_ENCODER &encode_column,
+                                  bool allow_complex_filters, string &out_ir);
+
 // `skipped_optional` is set when optional conjuncts of the filter's AND chain
 // were left out of `out_ir`, or were only encoded as a hint. With
 // `include_runtime_hints`, an optional `col IN (...)` that a hash join derived
@@ -396,217 +401,19 @@ static bool TryBuildLanceTableFilterIRExpr(const vector<string> &column_refs,
                                            bool include_runtime_hints,
                                            string &out_ir,
                                            bool &skipped_optional) {
-  std::function<bool(const Expression &, string &)> build_from_expr;
-
-  build_from_expr = [&](const Expression &expr, string &out_expr_ir) -> bool {
-    if (BoundCastExpression::IsCast(expr)) {
-      auto &cast = expr.Cast<BoundFunctionExpression>();
-      if (BoundCastExpression::IsTryCast(cast)) {
-        return false;
-      }
-      if (!cast.GetChildren()[0] ||
-          cast.GetChildren()[0]->GetExpressionClass() !=
-              ExpressionClass::BOUND_CONSTANT) {
-        return false;
-      }
-      auto &c = cast.GetChildren()[0]->Cast<BoundConstantExpression>();
-      if (IsSessionDependentConstantCast(c.GetValue().type(),
-                                         cast.GetReturnType())) {
-        return false;
-      }
-      try {
-        auto casted = c.GetValue().DefaultCastAs(cast.GetReturnType());
-        return TryEncodeLanceFilterIRLiteral(casted, out_expr_ir);
-      } catch (...) {
-        return false;
-      }
-    }
-    if (BoundComparisonExpression::IsComparison(expr)) {
-      auto &cmp = expr.Cast<BoundFunctionExpression>();
-      uint8_t op = 0;
-      if (!TryEncodeLanceFilterIRComparisonOp(cmp.GetExpressionType(), op)) {
-        return false;
-      }
-      string lhs_ir, rhs_ir;
-      if (!CanEncodeLanceFilterComparison(cmp.GetChildren()[0],
-                                          cmp.GetChildren()[1])) {
-        return false;
-      }
-      if (!build_from_expr(*cmp.GetChildren()[0], lhs_ir) ||
-          !build_from_expr(*cmp.GetChildren()[1], rhs_ir)) {
-        return false;
-      }
-      return TryEncodeLanceFilterIRComparison(op, lhs_ir, rhs_ir, out_expr_ir);
-    }
-    switch (expr.GetExpressionClass()) {
-    case ExpressionClass::BOUND_REF: {
-      auto index = expr.Cast<BoundReferenceExpression>().Index();
-      if (index >= column_refs.size()) {
-        return false;
-      }
-      out_expr_ir = column_refs[index];
-      return true;
-    }
-    case ExpressionClass::BOUND_FUNCTION: {
-      auto &func = expr.Cast<BoundFunctionExpression>();
-      for (auto &child : func.GetChildren()) {
-        if (!child) {
-          return false;
-        }
-      }
-
-      // DuckDB's lower()/upper() map one code point to one code point;
-      // DataFusion's use full Unicode case mapping ('ß' -> "SS").
-      if (func.Function().GetName().GetIdentifierName() == "lower" ||
-          func.Function().GetName().GetIdentifierName() == "upper") {
-        return false;
-      }
-
-      string string_predicate_name;
-      if (IsLanceVarcharStringPredicate(func, string_predicate_name)) {
-        string input_ir;
-        if (!build_from_expr(*func.GetChildren()[0], input_ir)) {
-          return false;
-        }
-
-        string needle_value;
-        if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
-                                          needle_value)) {
-          return false;
-        }
-        string needle_ir;
-        if (!TryEncodeLanceFilterIRLiteral(Value(needle_value), needle_ir)) {
-          return false;
-        }
-
-        vector<string> args;
-        args.push_back(std::move(input_ir));
-        args.push_back(std::move(needle_ir));
-        return TryEncodeLanceFilterIRScalarFunction(string_predicate_name, args,
-                                                    out_expr_ir);
-      }
-
-      string containment_name;
-      if (TryGetLanceContainmentFunctionName(
-              func.Function().GetName().GetIdentifierName(),
-              containment_name)) {
-        if (func.GetChildren().size() != 2) {
-          return false;
-        }
-
-        string input_ir;
-        if (!build_from_expr(*func.GetChildren()[0], input_ir)) {
-          return false;
-        }
-
-        Value needle_value;
-        if (!TryGetNonNullListConstant(*func.GetChildren()[1], needle_value)) {
-          return false;
-        }
-        string needle_ir;
-        if (!TryEncodeLanceFilterIRListLiteral(needle_value, needle_ir)) {
-          return false;
-        }
-
-        vector<string> args;
-        args.push_back(std::move(input_ir));
-        args.push_back(std::move(needle_ir));
-        return TryEncodeLanceFilterIRScalarFunction(containment_name, args,
-                                                    out_expr_ir);
-      }
-
+  const auto encode_column = [&](const Expression &expr,
+                                 string &out_column_ir) {
+    auto index = expr.Cast<BoundReferenceExpression>().Index();
+    if (index >= column_refs.size()) {
       return false;
     }
-    case ExpressionClass::BOUND_CONSTANT: {
-      auto &c = expr.Cast<BoundConstantExpression>();
-      return TryEncodeLanceFilterIRLiteral(c.GetValue(), out_expr_ir);
-    }
-
-    case ExpressionClass::BOUND_CONJUNCTION: {
-      auto &conj = expr.Cast<BoundConjunctionExpression>();
-      LanceFilterIRTag tag;
-      if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-        tag = LanceFilterIRTag::AND;
-      } else if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
-        tag = LanceFilterIRTag::OR;
-      } else {
-        return false;
-      }
-      vector<string> children;
-      children.reserve(conj.GetChildren().size());
-      for (auto &child : conj.GetChildren()) {
-        if (!child) {
-          return false;
-        }
-        string child_ir;
-        if (!build_from_expr(*child, child_ir)) {
-          return false;
-        }
-        children.push_back(std::move(child_ir));
-      }
-      return TryEncodeLanceFilterIRConjunction(tag, children, out_expr_ir);
-    }
-    case ExpressionClass::BOUND_OPERATOR: {
-      auto &op = expr.Cast<BoundOperatorExpression>();
-      if (op.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
-        if (op.GetChildren().size() != 1 || !op.GetChildren()[0]) {
-          return false;
-        }
-        string child_ir;
-        if (!build_from_expr(*op.GetChildren()[0], child_ir)) {
-          return false;
-        }
-        return TryEncodeLanceFilterIRUnary(LanceFilterIRTag::NOT, child_ir,
-                                           out_expr_ir);
-      }
-      if (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
-          op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
-        if (op.GetChildren().size() != 1 || !op.GetChildren()[0]) {
-          return false;
-        }
-        string child_ir;
-        if (!build_from_expr(*op.GetChildren()[0], child_ir)) {
-          return false;
-        }
-        return TryEncodeLanceFilterIRUnary(
-            op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL
-                ? LanceFilterIRTag::IS_NULL
-                : LanceFilterIRTag::IS_NOT_NULL,
-            child_ir, out_expr_ir);
-      }
-      if (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
-          op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
-        if (op.GetChildren().size() < 2 || !op.GetChildren()[0]) {
-          return false;
-        }
-        string lhs_ir;
-        if (!build_from_expr(*op.GetChildren()[0], lhs_ir)) {
-          return false;
-        }
-        vector<string> values;
-        values.reserve(op.GetChildren().size() - 1);
-        for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-          if (!op.GetChildren()[i] ||
-              op.GetChildren()[i]->GetExpressionClass() !=
-                  ExpressionClass::BOUND_CONSTANT) {
-            return false;
-          }
-          auto &c = op.GetChildren()[i]->Cast<BoundConstantExpression>();
-          string lit_ir;
-          if (!TryEncodeLanceFilterIRLiteral(c.GetValue(), lit_ir)) {
-            return false;
-          }
-          values.push_back(std::move(lit_ir));
-        }
-        return TryEncodeLanceFilterIRInList(op.GetExpressionType() ==
-                                                ExpressionType::COMPARE_NOT_IN,
-                                            lhs_ir, values, out_expr_ir);
-      }
-      return false;
-    }
-    default:
-      return false;
-    }
+    out_column_ir = column_refs[index];
+    return true;
+  };
+  const auto build_from_expr = [&](const Expression &expr,
+                                   string &out_expr_ir) {
+    return TryBuildLanceFilterIR(expr, encode_column,
+                                 /*allow_complex_filters=*/false, out_expr_ir);
   };
 
   const auto &expression_filter =
@@ -1109,12 +916,15 @@ static bool TryBuildLanceExprColumnRefIR(
   return TryEncodeLanceFilterIRColumnRef(segments, out_ir);
 }
 
-bool TryBuildLanceExprFilterIR(const LogicalGet &get,
-                               const vector<string> &names,
-                               const vector<LogicalType> &types,
-                               const vector<string> &json_columns,
-                               LanceFilterColumns columns,
-                               const Expression &expr, string &out_ir) {
+template <class COLUMN_ENCODER>
+static bool TryBuildLanceFilterIR(const Expression &expr,
+                                  const COLUMN_ENCODER &encode_column,
+                                  bool allow_complex_filters, string &out_ir) {
+  const auto build_child = [&](const Expression &child, string &child_ir) {
+    return TryBuildLanceFilterIR(child, encode_column, allow_complex_filters,
+                                 child_ir);
+  };
+
   if (BoundCastExpression::IsCast(expr)) {
     auto &cast = expr.Cast<BoundFunctionExpression>();
     if (BoundCastExpression::IsTryCast(cast)) {
@@ -1145,15 +955,16 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       return false;
     }
     string lhs_ir, rhs_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *cmp.GetChildren()[0], lhs_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *cmp.GetChildren()[1], rhs_ir)) {
+    if (!build_child(*cmp.GetChildren()[0], lhs_ir) ||
+        !build_child(*cmp.GetChildren()[1], rhs_ir)) {
       return false;
     }
     return TryEncodeLanceFilterIRComparison(op, lhs_ir, rhs_ir, out_ir);
   }
   if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+    if (!allow_complex_filters) {
+      return false;
+    }
     auto &between = expr.Cast<BoundFunctionExpression>();
     uint8_t lower_op = 0;
     uint8_t upper_op = 0;
@@ -1168,12 +979,9 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       return false;
     }
     string input_ir, lower_ir, upper_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *between.GetChildren()[0], input_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *between.GetChildren()[1], lower_ir) ||
-        !TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *between.GetChildren()[2], upper_ir)) {
+    if (!build_child(*between.GetChildren()[0], input_ir) ||
+        !build_child(*between.GetChildren()[1], lower_ir) ||
+        !build_child(*between.GetChildren()[2], upper_ir)) {
       return false;
     }
     string lower_cmp_ir;
@@ -1194,15 +1002,14 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   }
   switch (expr.GetExpressionClass()) {
   case ExpressionClass::BOUND_COLUMN_REF:
+    return allow_complex_filters && encode_column(expr, out_ir);
   case ExpressionClass::BOUND_REF:
-    return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                        columns, expr, out_ir);
+    return encode_column(expr, out_ir);
   case ExpressionClass::BOUND_FUNCTION: {
     auto &func = expr.Cast<BoundFunctionExpression>();
     if (func.Function().GetName().GetIdentifierName() == "struct_extract" ||
         func.Function().GetName().GetIdentifierName() == "struct_extract_at") {
-      return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
-                                          columns, expr, out_ir);
+      return allow_complex_filters && encode_column(expr, out_ir);
     }
 
     // DuckDB's lower()/upper() map one code point to one code point;
@@ -1215,8 +1022,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     string string_predicate_name;
     if (IsLanceVarcharStringPredicate(func, string_predicate_name)) {
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *func.GetChildren()[0], input_ir)) {
+      if (!build_child(*func.GetChildren()[0], input_ir)) {
         return false;
       }
 
@@ -1244,8 +1050,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
         return false;
       }
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *func.GetChildren()[0], input_ir)) {
+      if (!build_child(*func.GetChildren()[0], input_ir)) {
         return false;
       }
 
@@ -1265,6 +1070,9 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
                                                   out_ir);
     }
 
+    if (!allow_complex_filters) {
+      return false;
+    }
     if (func.Function().GetName().GetIdentifierName() == "regexp_matches" ||
         func.Function().GetName().GetIdentifierName() == "regexp_full_match") {
       if (func.GetChildren().size() != 2 && func.GetChildren().size() != 3) {
@@ -1277,8 +1085,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
       }
 
       string input_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *func.GetChildren()[0], input_ir)) {
+      if (!build_child(*func.GetChildren()[0], input_ir)) {
         return false;
       }
 
@@ -1335,8 +1142,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
 
     string input_ir;
-    if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                   *func.GetChildren()[0], input_ir)) {
+    if (!build_child(*func.GetChildren()[0], input_ir)) {
       return false;
     }
 
@@ -1392,8 +1198,7 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     children.reserve(conj.GetChildren().size());
     for (auto &child : conj.GetChildren()) {
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *child, child_ir)) {
+      if (!child || !build_child(*child, child_ir)) {
         return false;
       }
       children.push_back(std::move(child_ir));
@@ -1403,12 +1208,11 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   case ExpressionClass::BOUND_OPERATOR: {
     auto &op = expr.Cast<BoundOperatorExpression>();
     if (op.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
-      if (op.GetChildren().size() != 1) {
+      if (op.GetChildren().size() != 1 || !op.GetChildren()[0]) {
         return false;
       }
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *op.GetChildren()[0], child_ir)) {
+      if (!build_child(*op.GetChildren()[0], child_ir)) {
         return false;
       }
       return TryEncodeLanceFilterIRUnary(LanceFilterIRTag::NOT, child_ir,
@@ -1416,12 +1220,11 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
     if (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
         op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
-      if (op.GetChildren().size() != 1) {
+      if (op.GetChildren().size() != 1 || !op.GetChildren()[0]) {
         return false;
       }
       string child_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *op.GetChildren()[0], child_ir)) {
+      if (!build_child(*op.GetChildren()[0], child_ir)) {
         return false;
       }
       return TryEncodeLanceFilterIRUnary(
@@ -1432,19 +1235,18 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     }
     if (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
         op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
-      if (op.GetChildren().size() < 2) {
+      if (op.GetChildren().size() < 2 || !op.GetChildren()[0]) {
         return false;
       }
       string lhs_ir;
-      if (!TryBuildLanceExprFilterIR(get, names, types, json_columns, columns,
-                                     *op.GetChildren()[0], lhs_ir)) {
+      if (!build_child(*op.GetChildren()[0], lhs_ir)) {
         return false;
       }
       vector<string> values;
       values.reserve(op.GetChildren().size() - 1);
       for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-        if (op.GetChildren()[i]->GetExpressionClass() !=
-            ExpressionClass::BOUND_CONSTANT) {
+        if (!op.GetChildren()[i] || op.GetChildren()[i]->GetExpressionClass() !=
+                                        ExpressionClass::BOUND_CONSTANT) {
           return false;
         }
         auto &c = op.GetChildren()[i]->Cast<BoundConstantExpression>();
@@ -1464,6 +1266,20 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   default:
     return false;
   }
+}
+
+bool TryBuildLanceExprFilterIR(const LogicalGet &get,
+                               const vector<string> &names,
+                               const vector<LogicalType> &types,
+                               const vector<string> &json_columns,
+                               LanceFilterColumns columns,
+                               const Expression &expr, string &out_ir) {
+  const auto encode_column = [&](const Expression &column, string &column_ir) {
+    return TryBuildLanceExprColumnRefIR(get, names, types, json_columns,
+                                        columns, column, column_ir);
+  };
+  return TryBuildLanceFilterIR(expr, encode_column,
+                               /*allow_complex_filters=*/true, out_ir);
 }
 
 bool TryEncodeLanceFilterIRMessage(const vector<string> &parts,
