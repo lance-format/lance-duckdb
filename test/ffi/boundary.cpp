@@ -602,7 +602,11 @@ void CheckInterruptedWrite(duckdb::Connection &con, const std::string &name,
   CheckHit(name);
   Check(result->HasError(), "expected interrupt during " + sql);
   const auto message = result->GetError();
-  Check(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT &&
+  // DuckDB wraps non-fatal transaction manager errors at explicit COMMIT.
+  auto type = sql == "COMMIT" ? duckdb::ExceptionType::TRANSACTION
+                              : duckdb::ExceptionType::INTERRUPT;
+  Check(result->GetErrorType() == type &&
+            message.find("Interrupted!") != std::string::npos &&
             (message.find("Check the dataset version before retrying") !=
              std::string::npos) == published &&
             (!published ||
@@ -661,7 +665,7 @@ void CheckWrites(const char *root) {
   const char *commit = "lance_commit_transaction_with_storage_options";
   ExpectSqlPanic(con, commit, copy, PREPARE);
   verify({"1"}, 1);
-  ExpectSqlPanic(con, commit, copy, PUBLISH);
+  CheckInterruptedWrite(con, commit, copy);
   verify({"1", "2"}, 2);
   lance_test_arm(commit, 5, 1);
   auto error = con.Query(copy);
@@ -693,12 +697,20 @@ void CheckWrites(const char *root) {
   Check(run("SELECT id FROM w.u") == Names{"1"}, "second write published");
   run("BEGIN");
   run("DELETE FROM w.t WHERE id=2");
-  lance_test_arm("lance_commit_transaction_to_dataset", PUBLISH, 1);
-  error = con.Query("COMMIT");
-  CheckHit("lance_commit_transaction_to_dataset");
-  Check(error->HasError() &&
-            error->GetError().find("panicked (code=70)") != std::string::npos,
-        "missing pinned commit error");
+  // Observe the manager's error before DuckDB wraps it for the SQL caller.
+  struct CommitObserver : duckdb::ClientContextState {
+    bool interrupted = false;
+    void TransactionRollback(
+        duckdb::MetaTransaction &, duckdb::ClientContext &,
+        duckdb::optional_ptr<duckdb::ErrorData> error) override {
+      interrupted = error && error->Type() == duckdb::ExceptionType::INTERRUPT;
+    }
+  };
+  auto observer = con.context->registered_state->GetOrCreate<CommitObserver>(
+      "commit_observer");
+  CheckInterruptedWrite(con, "lance_commit_transaction_to_dataset", "COMMIT");
+  Check(observer->interrupted, "transaction manager lost interrupt type");
+  con.context->registered_state->Remove("commit_observer");
   verify({"1", "3"}, 5);
 
   const auto create_index = "CREATE INDEX by_id ON w.t (id) USING BTREE";
@@ -708,8 +720,10 @@ void CheckWrites(const char *root) {
   Check(run("SHOW INDEXES ON w.t") == Names{"by_id"},
         "published index missing");
   ExpectSqlPanic(con, "lance_get_index_list_schema", "SHOW INDEXES ON w.t");
-  ExpectSqlPanic(con, "lance_dataset_add_columns",
-                 "ALTER TABLE w.t ADD COLUMN n BIGINT", PUBLISH);
+  CheckInterruptedWrite(con, "lance_dataset_add_columns",
+                        "ALTER TABLE w.t ADD COLUMN n BIGINT");
+  CheckInterruptedWrite(con, "lance_dataset_update_table_metadata",
+                        "COMMENT ON TABLE w.t IS 'changed'");
   Check(run("SELECT n IS NULL FROM w.t LIMIT 1") == Names{"true"},
         "stale schema after ALTER");
   ExpectSqlPanic(con, "lance_dataset_update_field_metadata",
@@ -737,7 +751,10 @@ void CheckWrites(const char *root) {
         "published maintenance settings missing");
   ExpectSqlPanic(con, "lance_dir_namespace_drop_table", "DROP TABLE w.u",
                  PUBLISH);
-  run("CREATE TABLE w.u (id INTEGER)");
+  CheckInterruptedWrite(con, "lance_writer_finish",
+                        "CREATE TABLE w.u (id INTEGER)");
+  Check(run("SELECT count(*) FROM w.u") == Names{"0"},
+        "published table missing");
 }
 } // namespace
 

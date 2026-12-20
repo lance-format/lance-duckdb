@@ -252,7 +252,8 @@ static void LanceWriteFinalize(ClientContext &context,
       transaction.release());
   auto error = LanceFinishPublication(context, gstate.cache_key, rc);
   if (!error.empty()) {
-    throw IOException("Failed to commit Lance dataset write" + error);
+    LanceThrowPublicationError(context,
+                               "Failed to commit Lance dataset write" + error);
   }
 }
 

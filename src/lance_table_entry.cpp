@@ -539,7 +539,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
   auto finish_alter = [&](int32_t status, const char *operation) {
     auto error = LanceFinishPublication(context, cache_key, status);
     if (!error.empty()) {
-      throw IOException(operation + display_uri + error);
+      LanceThrowPublicationError(context, operation + display_uri + error);
     }
   };
   switch (info.type) {

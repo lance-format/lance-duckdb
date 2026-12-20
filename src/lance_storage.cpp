@@ -1144,9 +1144,9 @@ public:
                                                       comment_ptr);
         auto error = LanceFinishPublication(context, cache_key, rc);
         if (!error.empty()) {
-          throw IOException(
-              "Failed to update table comment in Lance dataset: " +
-              display_uri + error);
+          LanceThrowPublicationError(
+              context, "Failed to update table comment in Lance dataset: " +
+                           display_uri + error);
         }
       }
 
@@ -1379,8 +1379,9 @@ public:
     auto error = LanceFinishPublication(context, cache_key, rc);
     InvalidateTableEntry(name);
     if (!error.empty()) {
-      throw IOException("Failed to finalize Lance %s write%s", operation,
-                        error);
+      LanceThrowPublicationError(
+          context, StringUtil::Format("Failed to finalize Lance %s write%s",
+                                      operation, error));
     }
   }
 
@@ -2857,18 +2858,6 @@ public:
     // Keep the tickets in appends through the last publication. A subsequent
     // failure can roll back local catalog changes, but not published manifests.
     idx_t published = 0;
-    string failure;
-    auto failure_type = ExceptionType::TRANSACTION;
-    auto capture = [&](const std::exception &ex) {
-      ErrorData error(ex);
-      // TransactionContext must see a fatal or internal error directly.
-      if (error.Type() == ExceptionType::FATAL ||
-          (error.Type() == ExceptionType::INTERNAL &&
-           failure_type != ExceptionType::FATAL)) {
-        failure_type = error.Type();
-      }
-      return error.Message();
-    };
     try {
       if (!appends.empty()) {
         LanceFenceTestWriterWindow(context, appends.front().path);
@@ -2891,24 +2880,36 @@ public:
         }
         auto error = LanceFinishPublication(context, pending.cache_key, rc);
         if (!error.empty()) {
-          failure = "Failed to commit Lance transaction for '" + pending.path +
-                    "'" + error;
-          break;
+          LanceThrowPublicationError(
+              context, "Failed to commit Lance transaction for '" +
+                           pending.path + "'" + error);
         }
         published++;
       }
     } catch (const std::exception &ex) {
-      failure = "Failed to commit Lance transaction: " + capture(ex);
-    }
-    if (!failure.empty()) {
+      auto failure_type = ExceptionType::TRANSACTION;
+      auto capture = [&](const std::exception &cause) {
+        ErrorData error(cause);
+        // Retain cancellation in the manager result. A fatal or internal
+        // rollback error must still reach TransactionContext directly.
+        if ((error.Type() == ExceptionType::INTERRUPT &&
+             failure_type == ExceptionType::TRANSACTION) ||
+            error.Type() == ExceptionType::FATAL ||
+            (error.Type() == ExceptionType::INTERNAL &&
+             failure_type != ExceptionType::FATAL)) {
+          failure_type = error.Type();
+        }
+        return error.Message();
+      };
+      auto failure = capture(ex);
       if (published) {
         failure +=
             " Previously published writes: " + to_string(published) + ".";
       }
       try {
         DuckTransactionManager::RollbackTransaction(transaction_p);
-      } catch (const std::exception &ex) {
-        failure += " Local rollback failed: " + capture(ex);
+      } catch (const std::exception &rollback_error) {
+        failure += " Local rollback failed: " + capture(rollback_error);
       }
       return ErrorData(failure_type, failure);
     }
