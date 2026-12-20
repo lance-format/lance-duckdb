@@ -11,7 +11,8 @@ statement ok
 CREATE TABLE ns.main.t AS SELECT 1::BIGINT AS id, 'a' AS status;
 
 statement ok
-COMMENT ON TABLE ns.main.t IS E'orders\ncomment\tstatus';
+COMMENT ON TABLE ns.main.t IS 'orders
+comment	status';
 
 statement ok
 COMMENT ON COLUMN ns.main.t.status IS 'order status';
