@@ -23,6 +23,7 @@
 #include "lance_common.hpp"
 #include "lance_expr_ir.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 
@@ -72,12 +73,30 @@ static bool TryEncodeLanceFilterIRColumnRef(const string &name,
   return TryEncodeLanceExprIRColumnRef(name, out_ir);
 }
 
+static bool IsUnsafeFloatFilterLiteral(const Value &value, bool list_element) {
+  if (value.IsNull() || !value.type().IsFloating()) {
+    return false;
+  }
+  const auto number = value.GetValue<double>();
+  // Lance preserves NaN payloads in comparisons. Its array containment also
+  // distinguishes signed zeros, which ordinary scalar comparisons normalize.
+  return !std::isfinite(number) || (list_element && number == 0);
+}
+
 static bool TryEncodeLanceFilterIRLiteral(const Value &value, string &out_ir) {
-  return TryEncodeLanceExprIRLiteral(value, out_ir);
+  return !IsUnsafeFloatFilterLiteral(value, false) &&
+         TryEncodeLanceExprIRLiteral(value, out_ir);
 }
 
 static bool TryEncodeLanceFilterIRListLiteral(const Value &value,
                                               string &out_ir) {
+  if (ListType::GetChildType(value.type()).IsFloating()) {
+    for (const auto &element : ListValue::GetChildren(value)) {
+      if (IsUnsafeFloatFilterLiteral(element, true)) {
+        return false;
+      }
+    }
+  }
   return TryEncodeLanceExprIRListLiteral(value, out_ir);
 }
 
@@ -159,6 +178,27 @@ static bool IsSessionDependentConstantCast(const LogicalType &from,
   return from != to &&
          (TypeVisitor::Contains(from, LogicalTypeId::TIMESTAMP_TZ) ||
           TypeVisitor::Contains(to, LogicalTypeId::TIMESTAMP_TZ));
+}
+
+static bool HasFloatingInput(const Expression &expr) {
+  // The literal encoder checks constants, including the result of folding a
+  // cast of a constant. Nonconstant casts cannot encode.
+  if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ||
+      BoundCastExpression::IsCast(expr)) {
+    return false;
+  }
+  return TypeVisitor::Contains(
+      expr.GetReturnType(),
+      [](const LogicalType &type) { return type.IsFloating(); });
+}
+
+static bool
+CanEncodeLanceFilterComparison(const unique_ptr<Expression> &left,
+                               const unique_ptr<Expression> &right) {
+  // DuckDB treats NaN as greater than every finite value and normalizes
+  // signed zero for scalar comparisons. Rechecking after Lance applies a
+  // different ordering or equality cannot recover discarded rows.
+  return left && right && !HasFloatingInput(*left) && !HasFloatingInput(*right);
 }
 
 // RE2 matches `\d \w \s \b` (and their negations) against ASCII only, the
@@ -388,7 +428,8 @@ static bool TryBuildLanceTableFilterIRExpr(const vector<string> &column_refs,
         return false;
       }
       string lhs_ir, rhs_ir;
-      if (!cmp.GetChildren()[0] || !cmp.GetChildren()[1]) {
+      if (!CanEncodeLanceFilterComparison(cmp.GetChildren()[0],
+                                          cmp.GetChildren()[1])) {
         return false;
       }
       if (!build_from_expr(*cmp.GetChildren()[0], lhs_ir) ||
@@ -1079,8 +1120,8 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     if (BoundCastExpression::IsTryCast(cast)) {
       return false;
     }
-    if (cast.GetChildren()[0]->GetExpressionClass() !=
-        ExpressionClass::BOUND_CONSTANT) {
+    if (!cast.GetChildren()[0] || cast.GetChildren()[0]->GetExpressionClass() !=
+                                      ExpressionClass::BOUND_CONSTANT) {
       return false;
     }
     auto &c = cast.GetChildren()[0]->Cast<BoundConstantExpression>();
@@ -1098,7 +1139,9 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
   if (BoundComparisonExpression::IsComparison(expr)) {
     auto &cmp = expr.Cast<BoundFunctionExpression>();
     uint8_t op = 0;
-    if (!TryEncodeLanceFilterIRComparisonOp(cmp.GetExpressionType(), op)) {
+    if (!TryEncodeLanceFilterIRComparisonOp(cmp.GetExpressionType(), op) ||
+        !CanEncodeLanceFilterComparison(cmp.GetChildren()[0],
+                                        cmp.GetChildren()[1])) {
       return false;
     }
     string lhs_ir, rhs_ir;
@@ -1117,7 +1160,11 @@ bool TryBuildLanceExprFilterIR(const LogicalGet &get,
     if (!TryEncodeLanceFilterIRComparisonOp(
             BoundBetweenExpression::LowerComparisonType(between), lower_op) ||
         !TryEncodeLanceFilterIRComparisonOp(
-            BoundBetweenExpression::UpperComparisonType(between), upper_op)) {
+            BoundBetweenExpression::UpperComparisonType(between), upper_op) ||
+        !CanEncodeLanceFilterComparison(between.GetChildren()[0],
+                                        between.GetChildren()[1]) ||
+        !CanEncodeLanceFilterComparison(between.GetChildren()[0],
+                                        between.GetChildren()[2])) {
       return false;
     }
     string input_ir, lower_ir, upper_ir;

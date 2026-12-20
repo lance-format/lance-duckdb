@@ -88,7 +88,7 @@ SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 IS DISTI
 ----
 6
 
-# Verify we emit a non-empty Filter IR for these operators.
+# Integer column comparisons still use Filter IR.
 query II
 EXPLAIN (ANALYZE, FORMAT JSON)
 SELECT a FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE a IS NOT DISTINCT FROM b LIMIT 1;
@@ -107,9 +107,9 @@ SELECT f1 FROM '{TEST_DIR}/distinct_from_pushdown.lance'
 WHERE f1 IS NOT DISTINCT FROM f2
 LIMIT 1;
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "[1-9][0-9]*"[\s\S]*
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
 
-# Non-finite float literals are encoded and pushed down (no DuckDB-side re-filtering).
+# DuckDB evaluates floating-point comparisons after the scan.
 query I
 SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 IS NOT DISTINCT FROM 'nan'::DOUBLE;
 ----
@@ -141,13 +141,13 @@ SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 = '-inf'
 1
 
 query II
-EXPLAIN (ANALYZE, FORMAT JSON)
+EXPLAIN (FORMAT JSON)
 SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 IS NOT DISTINCT FROM 'nan'::DOUBLE;
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*"Lance Rows Out"[\s\S]*
+physical_plan	<!REGEX>:[\s\S]*"Lance Exec IR Bytes"[\s\S]*
 
 query II
-EXPLAIN (ANALYZE, FORMAT JSON)
+EXPLAIN (FORMAT JSON)
 SELECT count(*) FROM '{TEST_DIR}/distinct_from_pushdown.lance' WHERE f1 = 'inf'::DOUBLE;
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*"Lance Rows Out"[\s\S]*
+physical_plan	<!REGEX>:[\s\S]*"Lance Exec IR Bytes"[\s\S]*
