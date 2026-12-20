@@ -13,7 +13,6 @@ from check_directory_time_travel import binding_connections
 # Observed rows missing from and added to the DuckDB reference, with multiplicity.
 # Retire resolved entries with the fix so a recurrence fails the next run.
 KNOWN = {
-    "float groups": ([], [(8, 1)]),
     "list scan": ([(9,), (13,), (18,)], []),
     "list groups": ([(9, 1), (13, 1), (18, 1)], [(10, 1), (12, 1), (19, 1)]),
     "list negated": ([(10,), (12,), (19,)], []),
