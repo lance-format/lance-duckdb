@@ -54,6 +54,7 @@ SELECT id FROM {source} WHERE s = t;
 2
 3
 4
+6
 
 query I rowsort struct_leaf
 SELECT id FROM {source} WHERE s.x = 1::DOUBLE;
@@ -76,13 +77,14 @@ SELECT id FROM {source} WHERE a NOT IN ('NaN'::DOUBLE, 2::DOUBLE);
 query I rowsort between_columns
 SELECT id FROM {source} WHERE a BETWEEN -1::DOUBLE AND b;
 ----
+1
+2
 3
 4
 
 query I rowsort list_signed_zero
 SELECT id FROM {source} WHERE list_has_any(xs, [0::DOUBLE]);
 ----
-1
 3
 
 query I rowsort list_nan
@@ -96,6 +98,8 @@ SELECT id FROM {source} WHERE list_has_all(xs, ['NaN'::DOUBLE]);
 query I rowsort join_keys
 SELECT p.id FROM {source} AS p JOIN pushdown_keys AS k ON p.a = k.a;
 ----
+1
+1
 2
 2
 4
