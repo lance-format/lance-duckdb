@@ -17,18 +17,22 @@ INSERT INTO nan_ns.main.items VALUES
   (2, 'NaN'::DOUBLE, 9221120237041090561::UBIGINT::BIT::DOUBLE,
     [9221120237041090561::UBIGINT::BIT::DOUBLE], false),
   (3, 1::DOUBLE, 1::DOUBLE, [0::DOUBLE], false),
-  (4, NULL, NULL, NULL, false);
+  (4, NULL, NULL, NULL, false),
+  (5, -'NaN'::DOUBLE, 0::DOUBLE, NULL, false),
+  (6, -0.0::DOUBLE, 0.0::DOUBLE, NULL, false);
 
 query I
 SELECT id FROM nan_ns.main.items WHERE lhs = 'NaN'::DOUBLE ORDER BY id;
 ----
 1
 2
+5
 
 query I
 SELECT id FROM nan_ns.main.items WHERE lhs <> 'NaN'::DOUBLE ORDER BY id;
 ----
 3
+6
 
 query I
 SELECT id FROM nan_ns.main.items WHERE lhs = rhs ORDER BY id;
@@ -36,6 +40,7 @@ SELECT id FROM nan_ns.main.items WHERE lhs = rhs ORDER BY id;
 1
 2
 3
+6
 
 query I
 SELECT id FROM nan_ns.main.items WHERE lhs IN ('NaN'::DOUBLE, 1::DOUBLE) ORDER BY id;
@@ -43,6 +48,77 @@ SELECT id FROM nan_ns.main.items WHERE lhs IN ('NaN'::DOUBLE, 1::DOUBLE) ORDER B
 1
 2
 3
+5
+
+# DuckDB orders every NaN after finite values, including a negative NaN.
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs > 0.0::DOUBLE ORDER BY id;
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs >= 0.0::DOUBLE ORDER BY id;
+----
+1
+2
+3
+5
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs < 0.0::DOUBLE ORDER BY id;
+----
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs <= 0.0::DOUBLE ORDER BY id;
+----
+6
+
+# Reversed operands must have the same DuckDB result.
+query I
+SELECT id FROM nan_ns.main.items WHERE 0.0::DOUBLE < lhs ORDER BY id;
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM nan_ns.main.items WHERE 0.0::DOUBLE <= lhs ORDER BY id;
+----
+1
+2
+3
+5
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE 0.0::DOUBLE > lhs ORDER BY id;
+----
+
+query I
+SELECT id FROM nan_ns.main.items WHERE 0.0::DOUBLE >= lhs ORDER BY id;
+----
+6
+
+# Scalar comparisons treat signed zero as equal.
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs = 0.0::DOUBLE ORDER BY id;
+----
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE 0.0::DOUBLE = lhs ORDER BY id;
+----
+6
+
+query I
+SELECT id FROM nan_ns.main.items WHERE lhs = -0.0::DOUBLE ORDER BY id;
+----
+6
 
 query I
 SELECT id FROM nan_ns.main.items WHERE list_has_any(xs, ['NaN'::DOUBLE]) ORDER BY id;
@@ -57,7 +133,7 @@ SELECT id FROM nan_ns.main.items WHERE list_has_any(xs, [0::DOUBLE]) ORDER BY id
 
 query II
 EXPLAIN (ANALYZE, FORMAT JSON)
-SELECT id FROM nan_ns.main.items WHERE lhs = 1::DOUBLE;
+SELECT id FROM nan_ns.main.items WHERE id = 1;
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "0"[\s\S]*"Lance Filter IR Bytes": "[1-9][0-9]*"[\s\S]*
 
@@ -65,23 +141,36 @@ query I
 UPDATE nan_ns.main.items SET touched = true WHERE lhs <> 'NaN'::DOUBLE RETURNING id;
 ----
 3
+6
+
+query I
+UPDATE nan_ns.main.items SET touched = true WHERE 0.0::DOUBLE < lhs RETURNING id;
+----
+1
+2
+3
+5
 
 query II
 SELECT id, touched FROM nan_ns.main.items ORDER BY id;
 ----
-1	false
-2	false
+1	true
+2	true
 3	true
 4	false
+5	true
+6	true
 
 query I rowsort
 DELETE FROM nan_ns.main.items WHERE lhs = 'NaN'::DOUBLE RETURNING id;
 ----
 1
 2
+5
 
 query II
 SELECT id, touched FROM nan_ns.main.items ORDER BY id;
 ----
 3	true
 4	false
+6	true
