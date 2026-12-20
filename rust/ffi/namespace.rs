@@ -44,8 +44,8 @@ use super::source_resolver::{
 };
 use super::types::DatasetHandle;
 use super::util::{
-    cstr_to_str, export_string_list, optional_session_handle, schema_to_ffi_arrow_schema,
-    to_c_string, FfiError, FfiResult, LanceStringList,
+    cstr_to_str, export_string_list_with, mutation_status, optional_session_handle,
+    schema_to_ffi_arrow_schema, to_c_string, FfiError, FfiResult, LanceStringList,
 };
 
 unsafe fn optional_cstr_to_string(
@@ -599,6 +599,9 @@ fn list_tables_inner(
     let api_key = unsafe { optional_cstr_to_string(api_key, "api_key")? };
     let headers_tsv = unsafe { optional_cstr_to_string(headers_tsv, "headers_tsv")? };
 
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+
     let delimiter = delimiter.unwrap_or_else(|| "$".to_string());
     let namespace_parts = split_id(&namespace_id, &delimiter);
     let namespace = build_config(
@@ -638,6 +641,7 @@ fn list_tables_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_list_tables(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -647,8 +651,10 @@ pub unsafe extern "C" fn lance_namespace_list_tables(
     headers_tsv: *const c_char,
     out: *mut LanceStringList,
 ) -> i32 {
+    // SAFETY: caller keeps input C strings live; `out` is null or writable
+    // `LanceStringList` storage.
     unsafe {
-        export_string_list(
+        export_string_list_with(out, || {
             list_tables_inner(
                 endpoint,
                 namespace_id,
@@ -656,9 +662,8 @@ pub unsafe extern "C" fn lance_namespace_list_tables(
                 api_key,
                 delimiter,
                 headers_tsv,
-            ),
-            out,
-        )
+            )
+        })
     }
 }
 
@@ -681,6 +686,10 @@ fn list_namespaces_inner(
             headers_tsv,
         )
     }?;
+
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+
     let namespace = build_namespace(&connection);
 
     let values = runtime::block_on(async move {
@@ -729,6 +738,7 @@ fn list_namespaces_inner(
 /// Each input pointer must be null or point to a valid NUL-terminated string.
 /// `out` must be null or point to writable storage for a `LanceStringList`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_list_namespaces(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -738,9 +748,10 @@ pub unsafe extern "C" fn lance_namespace_list_namespaces(
     headers_tsv: *const c_char,
     out: *mut LanceStringList,
 ) -> i32 {
-    // SAFETY: out is the writable list storage promised by this function's contract.
+    // SAFETY: caller keeps input C strings live; `out` is null or writable
+    // `LanceStringList` storage promised by this function's contract.
     unsafe {
-        export_string_list(
+        export_string_list_with(out, || {
             list_namespaces_inner(
                 endpoint,
                 namespace_id,
@@ -748,9 +759,8 @@ pub unsafe extern "C" fn lance_namespace_list_namespaces(
                 api_key,
                 delimiter,
                 headers_tsv,
-            ),
-            out,
-        )
+            )
+        })
     }
 }
 
@@ -808,6 +818,7 @@ fn create_namespace_inner(
 /// # Safety
 /// Each input pointer must be null or point to a valid NUL-terminated string.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_create_namespace(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -817,7 +828,7 @@ pub unsafe extern "C" fn lance_namespace_create_namespace(
     headers_tsv: *const c_char,
     if_not_exists: bool,
 ) -> i32 {
-    match create_namespace_inner(
+    mutation_status(create_namespace_inner(
         endpoint,
         namespace_id,
         bearer_token,
@@ -825,16 +836,7 @@ pub unsafe extern "C" fn lance_namespace_create_namespace(
         delimiter,
         headers_tsv,
         if_not_exists,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    ))
 }
 
 fn drop_namespace_inner(
@@ -897,6 +899,7 @@ fn drop_namespace_inner(
 /// # Safety
 /// Each input pointer must be null or point to a valid NUL-terminated string.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_drop_namespace(
     endpoint: *const c_char,
     namespace_id: *const c_char,
@@ -907,7 +910,7 @@ pub unsafe extern "C" fn lance_namespace_drop_namespace(
     if_exists: bool,
     cascade: bool,
 ) -> i32 {
-    match drop_namespace_inner(
+    mutation_status(drop_namespace_inner(
         endpoint,
         namespace_id,
         bearer_token,
@@ -916,16 +919,7 @@ pub unsafe extern "C" fn lance_namespace_drop_namespace(
         headers_tsv,
         if_exists,
         cascade,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    ))
 }
 
 fn describe_table_info_inner(
@@ -998,6 +992,7 @@ fn describe_table_info_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_describe_table(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1030,21 +1025,23 @@ pub unsafe extern "C" fn lance_namespace_describe_table(
         expected_managed_uri,
     ) {
         Ok((location, storage_options_tsv)) => {
+            let location = (!out_location.is_null()).then(|| {
+                CString::new(location).unwrap_or_else(|_| to_c_string("invalid location"))
+            });
+            let options = (!out_storage_options_tsv.is_null()).then(|| {
+                CString::new(storage_options_tsv)
+                    .unwrap_or_else(|_| to_c_string("invalid storage options"))
+            });
             clear_last_error();
-            if !out_location.is_null() {
-                let c = CString::new(location).unwrap_or_else(|_| to_c_string("invalid location"));
-                unsafe {
-                    std::ptr::write_unaligned(out_location, c.into_raw() as *const c_char);
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: each prepared string has a distinct writable output slot.
+            unsafe {
+                if let Some(location) = location {
+                    ptr::write_unaligned(out_location, location.into_raw());
                 }
-            }
-            if !out_storage_options_tsv.is_null() {
-                let c = CString::new(storage_options_tsv)
-                    .unwrap_or_else(|_| to_c_string("invalid storage options"));
-                unsafe {
-                    std::ptr::write_unaligned(
-                        out_storage_options_tsv,
-                        c.into_raw() as *const c_char,
-                    );
+                if let Some(options) = options {
+                    ptr::write_unaligned(out_storage_options_tsv, options.into_raw());
                 }
             }
             0
@@ -1227,6 +1224,7 @@ fn drop_table_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_drop_table(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1235,23 +1233,14 @@ pub unsafe extern "C" fn lance_namespace_drop_table(
     delimiter: *const c_char,
     headers_tsv: *const c_char,
 ) -> i32 {
-    match drop_table_inner(
+    mutation_status(drop_table_inner(
         endpoint,
         table_id,
         bearer_token,
         api_key,
         delimiter,
         headers_tsv,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    ))
 }
 
 /// Catalog lookup requests the schema only when the caller needs to bind columns.
@@ -1302,6 +1291,7 @@ fn describe_table_with_schema_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_describe_table_with_schema(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1326,19 +1316,17 @@ pub unsafe extern "C" fn lance_namespace_describe_table_with_schema(
         headers_tsv,
         !out_schema_json.is_null(),
     ) {
-        Ok(Some(schema_json)) => {
+        Ok(schema_json) => {
+            let schema = schema_json.map(|json| {
+                CString::new(json).unwrap_or_else(|_| to_c_string("invalid schema json"))
+            });
             clear_last_error();
-            if !out_schema_json.is_null() {
-                let c = CString::new(schema_json)
-                    .unwrap_or_else(|_| to_c_string("invalid schema json"));
-                unsafe {
-                    std::ptr::write_unaligned(out_schema_json, c.into_raw() as *const c_char);
-                }
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if let Some(schema) = schema {
+                // SAFETY: a schema was requested only with a writable output.
+                unsafe { ptr::write_unaligned(out_schema_json, schema.into_raw()) };
             }
-            0
-        }
-        Ok(None) => {
-            clear_last_error();
             0
         }
         Err(err) => {
@@ -1354,6 +1342,7 @@ pub unsafe extern "C" fn lance_namespace_describe_table_with_schema(
 /// Inputs must be live C strings under the same contract as a namespace open.
 /// The caller releases the returned string with `lance_free_string`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_request_identity(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1542,6 +1531,7 @@ async fn physical_tag_refs(
 /// Inputs must be valid C strings or null. The optional session remains live
 /// for the call, and `out` is writable storage for a `LanceStringList`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_namespace_list_tags(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1552,7 +1542,8 @@ pub unsafe extern "C" fn lance_namespace_list_tags(
     session: *mut c_void,
     out: *mut LanceStringList,
 ) -> i32 {
-    let result = (|| {
+    let mut unmanaged = false;
+    let produce = || {
         // SAFETY: the caller keeps strings and the optional session live.
         let (connection, handle) = unsafe {
             (
@@ -1572,7 +1563,8 @@ pub unsafe extern "C" fn lance_namespace_list_tags(
             let table_id = connection.namespace_parts;
             let discovery = snapshot_discovery(namespace.as_ref(), &table_id).await?;
             if discovery.managed_versioning != Some(true) {
-                return Ok(None);
+                unmanaged = true;
+                return Ok(Vec::new());
             }
             let authority = ManagedTags::new(namespace.clone(), table_id.clone());
             let mut tags = authority.catalog_tags().await?;
@@ -1583,13 +1575,12 @@ pub unsafe extern "C" fn lance_namespace_list_tags(
                     authority.overlay_physical(&mut tags, &refs).await?;
                 }
             }
-            Ok(Some(super::versions::tag_fields(tags)))
+            Ok(super::versions::tag_fields(tags))
         })
         .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
-    })();
-    let unmanaged = matches!(result, Ok(None));
+    };
     // SAFETY: out is the writable list storage promised by this function's contract.
-    let rc = unsafe { export_string_list(result.map(Option::unwrap_or_default), out) };
+    let rc = unsafe { export_string_list_with(out, produce) };
     if rc == 0 && unmanaged {
         1
     } else {
@@ -1731,6 +1722,24 @@ async fn open_discovered_snapshot(
     Ok((Some(handle), uri))
 }
 
+/// An open may yield only a URI, and a refresh may yield only a dataset.
+/// When uri is present, out_uri must point to an empty writable slot.
+pub(super) unsafe fn publish_dataset(
+    dataset: Option<DatasetHandle>,
+    uri: Option<CString>,
+    out_uri: *mut *const c_char,
+) -> *mut c_void {
+    let dataset = dataset.map(Box::new);
+    clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    if let Some(uri) = uri {
+        // SAFETY: the caller requested this URI and owns the slot.
+        unsafe { ptr::write_unaligned(out_uri, uri.into_raw()) };
+    }
+    dataset.map_or(ptr::null_mut(), |handle| Box::into_raw(handle).cast())
+}
+
 /// Open the latest dataset or a fixed snapshot. A null handle with a URI
 /// keeps the storage-only compatibility path for pending registrations.
 ///
@@ -1738,7 +1747,38 @@ async fn open_discovered_snapshot(
 /// The caller supplies live C strings, an optional live session, and a writable
 /// URI pointer. It releases any returned URI and dataset with the FFI destructors.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_namespace_version(
+    endpoint: *const c_char,
+    table_id: *const c_char,
+    bearer_token: *const c_char,
+    api_key: *const c_char,
+    delimiter: *const c_char,
+    headers: *const c_char,
+    session: *mut c_void,
+    version: i64,
+    tag: *const c_char,
+    out_uri: *mut *const c_char,
+) -> *mut c_void {
+    // SAFETY: the caller's input lifetimes and writable output contract are unchanged.
+    unsafe {
+        open_namespace_dataset(
+            endpoint,
+            table_id,
+            bearer_token,
+            api_key,
+            delimiter,
+            headers,
+            session,
+            version,
+            tag,
+            out_uri,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_namespace_dataset(
     endpoint: *const c_char,
     table_id: *const c_char,
     bearer_token: *const c_char,
@@ -1761,6 +1801,8 @@ pub unsafe extern "C" fn lance_open_namespace_version(
     if !out_uri.is_null() {
         unsafe { ptr::write_unaligned(out_uri, ptr::null()) };
     }
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
     let result = (|| {
         // SAFETY: all C strings and the optional session remain live until this call returns.
         let (connection, handle) = unsafe {
@@ -1795,14 +1837,9 @@ pub unsafe extern "C" fn lance_open_namespace_version(
     })();
     match result {
         Ok((dataset, uri)) => {
-            clear_last_error();
-            // SAFETY: ownership of the allocated URI passes to the checked output slot.
-            if !out_uri.is_null() {
-                unsafe { ptr::write_unaligned(out_uri, to_c_string(uri).into_raw()) };
-            }
-            dataset.map_or(ptr::null_mut(), |handle| {
-                Box::into_raw(Box::new(handle)).cast()
-            })
+            let uri = (!out_uri.is_null()).then(|| to_c_string(uri));
+            // SAFETY: the URI slot is writable when supplied.
+            unsafe { publish_dataset(dataset, uri, out_uri) }
         }
         Err(err) => {
             set_last_error(err.code, err.message);
@@ -1812,6 +1849,7 @@ pub unsafe extern "C" fn lance_open_namespace_version(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_in_namespace(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1823,7 +1861,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace(
 ) -> *mut c_void {
     // SAFETY: forwards the caller's C strings and optional result pointer.
     unsafe {
-        lance_open_namespace_version(
+        open_namespace_dataset(
             endpoint,
             table_id,
             bearer_token,
@@ -1839,6 +1877,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
     endpoint: *const c_char,
     table_id: *const c_char,
@@ -1851,7 +1890,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
 ) -> *mut c_void {
     // SAFETY: the session and C pointers satisfy the same caller contract.
     unsafe {
-        lance_open_namespace_version(
+        open_namespace_dataset(
             endpoint,
             table_id,
             bearer_token,
@@ -1890,6 +1929,7 @@ pub unsafe extern "C" fn lance_open_dataset_in_namespace_with_session(
 /// and `-1` on error.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_namespace_checkout_latest_if_stale(
     dataset: *mut c_void,
     endpoint: *const c_char,
@@ -1907,6 +1947,12 @@ pub unsafe extern "C" fn lance_dataset_namespace_checkout_latest_if_stale(
             std::ptr::write_unaligned(out_table_uri, ptr::null());
         }
     }
+    if out_new_dataset.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_new_dataset is null");
+        return -1;
+    }
+    // SAFETY: the required handle slot is non-null and writable.
+    unsafe { ptr::write_unaligned(out_new_dataset, ptr::null_mut()) };
     match namespace_checkout_latest_if_stale_inner(
         dataset,
         endpoint,
@@ -1916,11 +1962,16 @@ pub unsafe extern "C" fn lance_dataset_namespace_checkout_latest_if_stale(
         delimiter,
         headers_tsv,
         session,
-        out_new_dataset,
-        out_table_uri,
     ) {
-        Ok(()) => {
-            clear_last_error();
+        Ok((dataset, moved_uri)) => {
+            let uri = moved_uri
+                .filter(|_| !out_table_uri.is_null())
+                .map(|uri| CString::new(uri).unwrap_or_else(|_| to_c_string("invalid uri")));
+            // SAFETY: both requested outputs are writable and initialized empty.
+            unsafe {
+                let handle = publish_dataset(dataset, uri, out_table_uri);
+                ptr::write_unaligned(out_new_dataset, handle);
+            }
             0
         }
         Err(err) => {
@@ -1940,16 +1991,8 @@ fn namespace_checkout_latest_if_stale_inner(
     delimiter: *const c_char,
     headers_tsv: *const c_char,
     session: *mut c_void,
-    out_new_dataset: *mut *mut c_void,
-    out_table_uri: *mut *const c_char,
-) -> FfiResult<()> {
+) -> FfiResult<(Option<DatasetHandle>, Option<String>)> {
     let session_ptr = session;
-    if out_new_dataset.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_new_dataset is null",
-        ));
-    }
 
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
@@ -2052,33 +2095,21 @@ fn namespace_checkout_latest_if_stale_inner(
     })
     .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))??;
 
-    let new_handle = match refreshed {
-        Some(refreshed_dataset) => Box::into_raw(Box::new(refreshed_dataset)) as *mut c_void,
-        None => ptr::null_mut(),
-    };
-
-    // SAFETY: `out_new_dataset` was null-checked above and is provided by the
-    // caller as a valid output location.
-    unsafe {
-        std::ptr::write_unaligned(out_new_dataset, new_handle);
-    }
-    if let (Some(uri), false) = (moved_uri, out_table_uri.is_null()) {
-        let uri_c = CString::new(uri).unwrap_or_else(|_| to_c_string("invalid uri"));
-        // SAFETY: `out_table_uri` was null-checked in the tuple condition.
-        unsafe {
-            std::ptr::write_unaligned(out_table_uri, uri_c.into_raw() as *const c_char);
-        }
-    }
-    Ok(())
+    Ok((refreshed, moved_uri))
 }
 
 /// Convert a JSON Arrow schema string to Arrow C Data Interface ArrowSchema.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_json_arrow_schema_to_c(
     json_schema: *const c_char,
     out_schema: *mut FFI_ArrowSchema,
 ) -> i32 {
-    let result = (|| -> FfiResult<()> {
+    if out_schema.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_schema is null");
+        return -1;
+    }
+    let result = (|| {
         let json_str = unsafe { cstr_to_str(json_schema, "json_schema")? };
         let json_arrow: lance_namespace::models::JsonArrowSchema = serde_json::from_str(json_str)
             .map_err(|err| {
@@ -2093,16 +2124,16 @@ pub unsafe extern "C" fn lance_json_arrow_schema_to_c(
                 format!("failed to convert JSON arrow schema: {err}"),
             )
         })?;
-        let ffi_schema = schema_to_ffi_arrow_schema(&arrow_schema)?;
-        unsafe {
-            std::ptr::write_unaligned(out_schema, ffi_schema);
-        }
-        Ok(())
+        schema_to_ffi_arrow_schema(&arrow_schema)
     })();
 
     match result {
-        Ok(()) => {
+        Ok(ffi_schema) => {
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: the caller provides a non-null, empty Arrow schema.
+            unsafe { ptr::write_unaligned(out_schema, ffi_schema) };
             0
         }
         Err(err) => {
@@ -2428,7 +2459,9 @@ mod tests {
         unsafe {
             let endpoint = CString::new("http://127.0.0.1:1").unwrap();
             let table_id = CString::new("t").unwrap();
-            let mut refreshed: *mut c_void = ptr::null_mut();
+            let mut marker = 0_u8;
+            let mut refreshed = ptr::from_mut(&mut marker).cast();
+            let mut location = table_id.as_ptr();
             // Null output pointer.
             assert_eq!(
                 lance_dataset_namespace_checkout_latest_if_stale(
@@ -2457,10 +2490,11 @@ mod tests {
                     ptr::null(),
                     ptr::null_mut(),
                     &mut refreshed,
-                    ptr::null_mut(),
+                    &mut location,
                 ),
                 -1
             );
+            assert!(refreshed.is_null() && location.is_null());
         }
     }
 

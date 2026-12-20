@@ -113,14 +113,13 @@ static void ValidateBlobUri(const string &uri, const char *function_name) {
 static string NormalizeBlobSourceUri(const string &uri) {
   const char *normalized = nullptr;
   if (lance_normalize_source_uri(uri.c_str(), &normalized) != 0) {
+    auto error = LanceTakeCheckedError("Failed to normalize Lance source URI");
     throw InvalidInputException("Invalid source URI \"%s\"%s", uri,
-                                LanceFormatErrorSuffix());
+                                LanceFormatErrorSuffix(error));
   }
-  string result = normalized ? normalized : "";
-  if (normalized) {
-    lance_free_string(normalized);
-  }
-  return result;
+  std::unique_ptr<const char, decltype(&lance_free_string)> owner(
+      normalized, lance_free_string);
+  return owner ? owner.get() : "";
 }
 
 static Value MakeBytesInput(const Value &bytes) {

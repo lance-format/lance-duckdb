@@ -624,6 +624,7 @@ fn build_namespace_scan_request(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_namespace_scan_stream_ir(
     config: *const LanceNamespaceQueryConfig,
     filter_ir: *const u8,
@@ -684,6 +685,7 @@ unsafe fn create_namespace_scan_stream_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_namespace_vector_search_stream(
     config: *const LanceNamespaceQueryConfig,
     options: *const LanceNamespaceVectorSearchOptions,
@@ -783,6 +785,7 @@ fn apply_vector_search_options(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_namespace_fts_search_stream(
     config: *const LanceNamespaceQueryConfig,
     options: *const LanceNamespaceFtsSearchOptions,

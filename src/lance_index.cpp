@@ -783,16 +783,15 @@ BindIndexListSchema(ClientContext &context, LanceDatasetReference target,
   auto result = make_uniq<LanceIndexListBindData>();
   result->target = std::move(target);
   auto *schema_handle = lance_get_index_list_schema();
+  if (!schema_handle) {
+    throw IOException("Failed to get Lance index list schema" +
+                      LanceFormatErrorSuffix());
+  }
   memset(&result->schema_root.arrow_schema, 0,
          sizeof(result->schema_root.arrow_schema));
-  if (lance_schema_to_arrow(schema_handle, &result->schema_root.arrow_schema) !=
-      0) {
-    lance_free_schema(schema_handle);
-    throw IOException(
-        "Failed to export Lance index list schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
-  }
-  lance_free_schema(schema_handle);
+  LanceExportSchema(
+      schema_handle, result->schema_root.arrow_schema,
+      "Failed to export Lance index list schema to Arrow C Data Interface");
   ArrowTableFunction::PopulateArrowTableSchema(
       context, result->arrow_table, result->schema_root.arrow_schema);
   for (const auto &name : result->arrow_table.GetNames()) {
@@ -903,8 +902,8 @@ LanceIndexListInitLocal(ExecutionContext &context,
       throw IOException("Failed to open Lance dataset: " + display_uri +
                         LanceFormatErrorSuffix());
     }
-    pinned =
-        make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(display_uri));
+    pinned = make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle),
+                                                     display_uri);
   }
   result->stream = lance_create_index_list_stream(pinned->Handle(), pending);
   if (!result->stream) {
@@ -1294,14 +1293,15 @@ static void LancePrewarmIndex(ClientContext &context, TableFunctionInput &data,
   LanceInterruptScope interrupt_scope(context);
   if (lance_dataset_prewarm_index(dataset->Handle(), bind.index_name.c_str()) !=
       0) {
+    auto error = LanceTakeError();
     context.BlockingInterruptCheck();
     constexpr int32_t INDEX_NOT_FOUND = 67; // rust/error.rs
-    if (lance_last_error_code() == INDEX_NOT_FOUND) {
+    if (error.code == INDEX_NOT_FOUND) {
       throw CatalogException("Failed to prewarm Lance index" +
-                             LanceFormatErrorSuffix());
+                             LanceFormatErrorSuffix(error));
     }
     throw IOException("Failed to prewarm Lance index" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
@@ -1324,11 +1324,10 @@ static void ExecuteIndexMutation(ClientContext &context,
   if (stage) {
     LanceRejectWriteAfterPendingWrite(context, *table, LanceWriteKind::INDEX);
   }
+  auto cache_key = table ? LanceBuildDatasetCacheKeyForTable(context, *table)
+                         : LanceBuildPathDatasetCacheKey(context, path);
   auto write_ticket = LanceAcquireWriteTicket(
-      context,
-      table ? LanceBuildDatasetCacheKeyForTable(context, *table)
-            : LanceBuildPathDatasetCacheKey(context, path),
-      table != nullptr,
+      context, cache_key, table != nullptr,
       table ? LanceFencePhysicalUriForTable(context, *table)
             : LanceFencePhysicalUriForPath(context, path));
   string uri = path;
@@ -1339,31 +1338,32 @@ static void ExecuteIndexMutation(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
   auto dataset =
-      make_shared_ptr<LanceDatasetCacheEntry>(handle, std::move(uri));
-  void *pending = nullptr;
-  int32_t status;
-  {
-    LanceInterruptScope interrupt_scope(context);
-    status = mutate(handle, stage ? &pending : nullptr);
-    if (status < 0) {
-      context.BlockingInterruptCheck();
-      throw IOException("Failed to %s Lance index%s", operation,
-                        LanceFormatErrorSuffix());
-    }
-  }
-  // An IF [NOT] EXISTS no-op writes nothing: no dataset version, no pending
-  // transaction, no cache invalidation. The fence ticket is released here.
-  if (status > 0) {
+      make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle), uri);
+  void *raw = nullptr;
+  LanceInterruptScope interrupt_scope(context);
+  auto status = mutate(handle, stage ? &raw : nullptr);
+  LanceTransaction pending(raw);
+  if (status == 1) {
+    // IF [NOT] EXISTS did not create a version or a pending write.
     return;
   }
   if (stage) {
-    RegisterLancePinnedTransaction(context, *table, std::move(dataset), pending,
-                                   LanceWriteKind::INDEX,
+    if (status != 0 || !pending) {
+      auto error = LanceTakeError();
+      context.BlockingInterruptCheck();
+      throw IOException("Failed to %s Lance index%s", operation,
+                        LanceFormatErrorSuffix(error));
+    }
+    RegisterLancePinnedTransaction(context, *table, std::move(dataset),
+                                   std::move(pending), LanceWriteKind::INDEX,
                                    std::move(write_ticket));
-  } else if (table) {
-    LanceInvalidateDatasetCacheForTable(context, *table);
-  } else {
-    LanceInvalidateDatasetCacheForPath(context, path);
+    return;
+  }
+  auto error = LanceFinishPublication(context, cache_key, status);
+  if (!error.empty()) {
+    LanceThrowPublicationError(
+        context,
+        StringUtil::Format("Failed to %s Lance index%s", operation, error));
   }
 }
 

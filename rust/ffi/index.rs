@@ -24,7 +24,8 @@ use crate::runtime;
 
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
-    canonicalize_lance_field_path, cstr_to_str, dataset_handle, to_c_string, FfiError, FfiResult,
+    canonicalize_lance_field_path, cstr_to_str, dataset_handle, export_metrics, mutation_status,
+    to_c_string, FfiError, FfiResult,
 };
 use super::write::UncommittedTransaction;
 
@@ -47,12 +48,14 @@ struct OptimizeIndexMetricsOutput {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
     clear_last_error();
     Box::into_raw(Box::new(index_list_schema())) as *mut c_void
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_index_list_stream(
     dataset: *mut c_void,
     pending: *const c_void,
@@ -324,50 +327,71 @@ fn create_index_list_stream_inner(
     Ok(StreamHandle::Batches(vec![batch].into_iter()))
 }
 
+// The ABI sees a char **. Each element retains its CString ownership while
+// the list is built, including if a later name fails to convert.
+#[repr(transparent)]
+struct ColumnName(*mut c_char);
+
+impl Drop for ColumnName {
+    fn drop(&mut self) {
+        // SAFETY: each name is a unique CString transferred below.
+        drop(unsafe { std::ffi::CString::from_raw(self.0) });
+    }
+}
+
 /// Returns an array of column names that have scalar indices.
 /// The caller must free the returned array with `lance_free_scalar_indexed_columns`.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_scalar_indexed_columns(
     dataset: *mut c_void,
     out_len: *mut usize,
 ) -> *mut *mut c_char {
+    if out_len.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_len is null");
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller provides writable length storage.
+    unsafe { ptr::write_unaligned(out_len, 0) };
     match list_scalar_indexed_columns_inner(dataset) {
         Ok(cols) => {
-            clear_last_error();
-            unsafe { *out_len = cols.len() };
-            if cols.is_empty() {
-                return std::ptr::null_mut();
+            let len = cols.len();
+            let mut names = Vec::with_capacity(len);
+            for col in cols {
+                names.push(ColumnName(to_c_string(col).into_raw()));
+                #[cfg(lance_ffi_fault)]
+                if names.len() == 1 {
+                    super::fault::hit(2);
+                }
             }
-            let ptrs: Vec<*mut c_char> = cols
-                .into_iter()
-                .map(|s| to_c_string(s).into_raw())
-                .collect();
-            let mut boxed = ptrs.into_boxed_slice();
-            let ptr = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
-            ptr
+            let names = names.into_boxed_slice();
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if len == 0 {
+                return ptr::null_mut();
+            }
+            // SAFETY: the same writable output receives the published array length.
+            unsafe { ptr::write_unaligned(out_len, len) };
+            Box::into_raw(names).cast()
         }
         Err(err) => {
             set_last_error(err.code, err.message);
-            unsafe { *out_len = 0 };
-            std::ptr::null_mut()
+            ptr::null_mut()
         }
     }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_scalar_indexed_columns(ptr: *mut *mut c_char, len: usize) {
     if ptr.is_null() {
         return;
     }
-    unsafe {
-        let slice = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
-        for &p in slice.iter() {
-            if !p.is_null() {
-                drop(std::ffi::CString::from_raw(p));
-            }
-        }
-    }
+    // SAFETY: ColumnName has the layout of a single pointer. The caller
+    // returns the array unmodified, exactly once, with the published length.
+    let names = ptr::slice_from_raw_parts_mut(ptr.cast::<ColumnName>(), len);
+    drop(unsafe { Box::from_raw(names) });
 }
 
 fn list_scalar_indexed_columns_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {
@@ -482,12 +506,18 @@ fn export_index_mutation(
 ) -> i32 {
     match result {
         Ok(IndexMutation::Applied(transaction)) => {
-            if let Some(transaction) = transaction {
-                unsafe {
-                    *out_transaction = UncommittedTransaction::new(transaction).into_raw();
-                }
-            }
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if let Some(transaction) = transaction {
+                // SAFETY: only a non-null, writable slot selects staged mode.
+                unsafe {
+                    ptr::write_unaligned(
+                        out_transaction,
+                        UncommittedTransaction::new(transaction).into_raw(),
+                    )
+                };
+            }
             0
         }
         Ok(IndexMutation::NoOp) => {
@@ -502,6 +532,7 @@ fn export_index_mutation(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_create_index(
     dataset: *mut c_void,
     index_name: *const c_char,
@@ -687,6 +718,7 @@ fn dataset_create_index_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_drop_index(
     dataset: *mut c_void,
     index_name: *const c_char,
@@ -776,6 +808,7 @@ fn dataset_drop_index_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_prewarm_index(
     dataset: *mut c_void,
     index_name: *const c_char,
@@ -807,6 +840,7 @@ fn dataset_prewarm_index_inner(dataset: *mut c_void, index_name: *const c_char) 
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_optimize_index(
     dataset: *mut c_void,
     index_name: *const c_char,
@@ -819,51 +853,28 @@ pub unsafe extern "C" fn lance_dataset_optimize_index(
         );
         return -1;
     }
-    match dataset_optimize_index_with_options_inner(
-        dataset,
-        index_name,
-        ptr::null(),
-        ptr::null_mut(),
-        retrain != 0,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(
+        dataset_optimize_index_with_options_inner(dataset, index_name, ptr::null(), retrain != 0)
+            .map(drop),
+    )
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_optimize_index_with_options(
     dataset: *mut c_void,
     index_name: *const c_char,
     options_json: *const c_char,
     out_metrics_json: *mut *const c_char,
 ) -> i32 {
-    if !out_metrics_json.is_null() {
-        unsafe {
-            ptr::write_unaligned(out_metrics_json, ptr::null());
-        }
-    }
-    match dataset_optimize_index_with_options_inner(
-        dataset,
-        index_name,
-        options_json,
-        out_metrics_json,
-        false,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the optional report slot is writable for this call.
+    unsafe {
+        export_metrics(
+            out_metrics_json,
+            "optimize_index metrics_json",
+            ErrorCode::DatasetOptimizeIndices,
+            || dataset_optimize_index_with_options_inner(dataset, index_name, options_json, false),
+        )
     }
 }
 
@@ -967,9 +978,8 @@ fn dataset_optimize_index_with_options_inner(
     dataset: *mut c_void,
     index_name: *const c_char,
     options_json: *const c_char,
-    out_metrics_json: *mut *const c_char,
     legacy_retrain: bool,
-) -> FfiResult<()> {
+) -> FfiResult<OptimizeIndexMetricsOutput> {
     let handle = unsafe { dataset_handle(dataset)? };
     // A null index_name optimizes every index of the table.
     let index_name_owned = if index_name.is_null() {
@@ -995,7 +1005,7 @@ fn dataset_optimize_index_with_options_inner(
     }
 
     let mut ds: Dataset = handle.dataset.as_ref().clone();
-    let metrics = run_with_large_stack(move || {
+    run_with_large_stack(move || {
         match runtime::block_on(async {
             if let Some(name) = &index_name_owned {
                 // Maintenance can see registered segments that load_indices() hides from queries.
@@ -1020,23 +1030,7 @@ fn dataset_optimize_index_with_options_inner(
             )),
             Err(err) => Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
         }
-    })??;
-
-    if !out_metrics_json.is_null() {
-        let payload = serde_json::to_string(&metrics).map_err(|err| {
-            FfiError::new(
-                ErrorCode::DatasetOptimizeIndices,
-                format!("optimize_index metrics_json serialize: {err}"),
-            )
-        })?;
-        unsafe {
-            ptr::write_unaligned(
-                out_metrics_json,
-                to_c_string(payload).into_raw() as *const c_char,
-            );
-        }
-    }
-    Ok(())
+    })?
 }
 
 fn normalize_index_type(index_type: &str) -> String {
@@ -1330,6 +1324,18 @@ fn index_list_schema() -> SchemaHandle {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+
+    #[test]
+    fn no_op_does_not_publish_a_pending_index() {
+        let mut marker = 0_u8;
+        let original = ptr::from_mut(&mut marker).cast();
+        let mut pending = original;
+        assert_eq!(
+            export_index_mutation(Ok(IndexMutation::NoOp), &mut pending),
+            1
+        );
+        assert_eq!(pending, original);
+    }
 
     #[test]
     fn if_clause_turns_only_typed_preconditions_into_no_ops() {

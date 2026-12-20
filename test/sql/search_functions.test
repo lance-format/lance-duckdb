@@ -10,6 +10,23 @@ SELECT * FROM lance_vector_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1], k 
 ----
 IO Error: Failed to open Lance dataset: dummy_path.lance (Lance error: dataset open 'dummy_path.lance':
 
+# Successful distance parsing must not erase an earlier dataset open error.
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1], 'text', 'puppy', distance_type = 'l2')
+----
+IO Error: Failed to open Lance dataset: dummy_path.lance (Lance error: dataset open 'dummy_path.lance':
+
+# Ordinary argument errors still take precedence over the missing dataset.
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1], 'text', 'puppy', distance_type = 'manhattan')
+----
+Invalid Input Error: lance_hybrid_search: invalid distance_type 'manhattan'
+
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1], 'text', 'puppy', distance_type = 'l2', k = 0)
+----
+Invalid Input Error: lance_hybrid_search requires k > 0
+
 # Empty query vector is rejected
 statement error
 SELECT * FROM lance_vector_search('test/data/test_data.lance', 'vec', []::FLOAT[])

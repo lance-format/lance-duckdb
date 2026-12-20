@@ -215,9 +215,8 @@ public:
     unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>>
         extension_type_cast;
 
-    ArrowArray array;
-    memset(&array, 0, sizeof(array));
-    ArrowConverter::ToArrowArray(value_chunk, &array, props,
+    ArrowArrayWrapper array;
+    ArrowConverter::ToArrowArray(value_chunk, &array.arrow_array, props,
                                  extension_type_cast);
 
     vector<string> value_names = set_columns;
@@ -227,8 +226,6 @@ public:
     ArrowConverter::ToArrowSchema(&schema.arrow_schema, value_chunk.GetTypes(),
                                   value_names, props);
 
-    // Resolve ingest source credentials before exporting the Arrow array; a
-    // secret/policy failure must not leak an unreleased array.
     LanceBatchSourceOptions source_options;
     LanceCollectIngestSourceOptions(context.client, value_chunk,
                                     source_options);
@@ -236,13 +233,10 @@ public:
     BuildLanceBlobSourceOptionArrays(source_options, option_arrays);
 
     auto rc = lance_update_add_value_batch(
-        gstate.update_handle, &schema.arrow_schema, &array,
+        gstate.update_handle, &schema.arrow_schema, &array.arrow_array,
         option_arrays.Uris(), option_arrays.KeyOffsets(),
         option_arrays.ValueOffsets(), option_arrays.Counts(),
         option_arrays.counts.size());
-    if (array.release) {
-      array.release(&array);
-    }
     if (rc != 0) {
       throw IOException("Failed to add Lance UPDATE value batch" +
                         LanceFormatErrorSuffix());
@@ -274,9 +268,9 @@ public:
       return SinkFinalizeType::READY;
     }
 
-    RegisterLancePinnedTransaction(context, table, dataset, txn,
-                                   LanceWriteKind::REWRITE,
-                                   std::move(gstate.write_ticket));
+    RegisterLancePinnedTransaction(
+        context, table, dataset, LanceTransaction(txn), LanceWriteKind::REWRITE,
+        std::move(gstate.write_ticket));
     return SinkFinalizeType::READY;
   }
 

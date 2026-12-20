@@ -5,13 +5,13 @@ use lance::dataset::refs::{base_tags_path, tag_path, Ref, Refs, TagContents};
 use lance_io::object_store::ObjectStore;
 use object_store::{GetResult, ObjectStoreExt};
 
-use crate::error::{clear_last_error, set_last_error, ErrorCode};
+use crate::error::ErrorCode;
 use crate::runtime;
 
 use super::types::DatasetHandle;
 use super::util::{
-    cstr_to_str, dataset_handle, export_string_list, FfiError, FfiResult, LanceStringList,
-    LanceStringView,
+    cstr_to_str, dataset_handle, export_string_list_with, mutation_status, FfiError, FfiResult,
+    LanceStringList, LanceStringView,
 };
 
 fn version_error(message: String) -> FfiError {
@@ -140,21 +140,13 @@ fn opened_tag_name(_object: &GetResult) -> Option<String> {
 /// The dataset handle, NUL-terminated tag and optional version must be valid
 /// for this call.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_mutate_tag(
     dataset: *mut c_void,
     tag: *const c_char,
     version: *const i64,
 ) -> i32 {
-    match mutate_tag_inner(dataset, tag, version) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(mutate_tag_inner(dataset, tag, version))
 }
 
 fn mutate_tag_inner(
@@ -215,6 +207,7 @@ fn timestamp_micros(timestamp: chrono::DateTime<chrono::Utc>) -> i64 {
 /// Each version contributes version, timestamp micros, timestamp nanos, tag count,
 /// and that many tag names. Unrequested and unrepresentable timestamps are empty.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_versions(
     dataset: *mut c_void,
     include_timestamp: bool,
@@ -224,15 +217,18 @@ pub unsafe extern "C" fn lance_dataset_list_versions(
     requested_version: u64,
     out: *mut LanceStringList,
 ) -> i32 {
-    let rows = dataset_list_versions_inner(
-        dataset,
-        include_timestamp,
-        include_tags,
-        include_timestamp_ns,
-        recent_count,
-        requested_version,
-    );
-    unsafe { export_string_list(rows, out) }
+    let rows = || {
+        dataset_list_versions_inner(
+            dataset,
+            include_timestamp,
+            include_tags,
+            include_timestamp_ns,
+            recent_count,
+            requested_version,
+        )
+    };
+    // SAFETY: out is the caller's writable list storage.
+    unsafe { export_string_list_with(out, rows) }
 }
 
 async fn list_matching_tag(
@@ -358,14 +354,14 @@ fn dataset_list_versions_inner(
 /// Each tag contributes its name, version, branch, created micros and updated
 /// micros as five separate fields. Main and unavailable timestamps are empty.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_tags(
     dataset: *mut c_void,
     requested_tag: *const LanceStringView,
     out: *mut LanceStringList,
 ) -> i32 {
-    let rows = dataset_list_tags_inner(dataset, requested_tag);
-    // SAFETY: The caller provides a writable output list.
-    unsafe { export_string_list(rows, out) }
+    // SAFETY: out is the caller's writable list storage.
+    unsafe { export_string_list_with(out, || dataset_list_tags_inner(dataset, requested_tag)) }
 }
 
 fn dataset_list_tags_inner(
@@ -417,11 +413,13 @@ pub(super) fn tag_fields(tags: HashMap<String, TagContents>) -> Vec<String> {
 /// branch. Fields are separate strings so nested branch names and metadata
 /// containing tabs or newlines never need escaping.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_branches(
     dataset: *mut c_void,
     out: *mut LanceStringList,
 ) -> i32 {
-    unsafe { export_string_list(dataset_list_branches_inner(dataset), out) }
+    // SAFETY: out is the caller's writable list storage.
+    unsafe { export_string_list_with(out, || dataset_list_branches_inner(dataset)) }
 }
 
 fn dataset_list_branches_inner(dataset: *mut c_void) -> FfiResult<Vec<String>> {

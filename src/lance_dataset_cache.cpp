@@ -186,15 +186,8 @@ private:
   idx_t query_revalidations = 0;
 };
 
-LanceDatasetCacheEntry::LanceDatasetCacheEntry(void *dataset_p,
-                                               string display_uri_p)
-    : dataset(dataset_p), display_uri(std::move(display_uri_p)) {}
-
-LanceDatasetCacheEntry::~LanceDatasetCacheEntry() {
-  if (dataset) {
-    lance_close_dataset(dataset);
-    dataset = nullptr;
-  }
+void LanceDatasetCloser::operator()(void *dataset) const {
+  lance_close_dataset(dataset);
 }
 
 static shared_ptr<LanceDatasetCacheState>
@@ -414,11 +407,7 @@ OpenNamespaceDataset(void *session, const string &endpoint,
   auto *dataset = lance_open_dataset_in_namespace_with_session(
       endpoint.c_str(), table_id.c_str(), bearer_ptr, api_key_ptr,
       delimiter_ptr, headers_ptr, session, &uri_ptr);
-  if (uri_ptr) {
-    out_table_uri = uri_ptr;
-    lance_free_string(uri_ptr);
-  }
-  return dataset;
+  return LanceTakeDatasetWithUri(dataset, uri_ptr, out_table_uri);
 }
 
 // Revalidation callback for cache hits: given the cached dataset handle,
@@ -458,13 +447,19 @@ static shared_ptr<LanceDatasetCacheEntry> RevalidateDatasetCacheEntry(
   state.RecordRevalidation();
   void *refreshed_dataset = nullptr;
   string refreshed_display_uri;
-  if (revalidate(entry->Handle(), &refreshed_dataset, refreshed_display_uri) !=
-      0) {
-    // The entry can no longer be trusted (e.g. the dataset was dropped by an
-    // external writer); drop it so the next access retries a fresh open.
+  try {
+    if (revalidate(entry->Handle(), &refreshed_dataset,
+                   refreshed_display_uri) != 0) {
+      auto context = "Failed to check latest version of Lance dataset: " +
+                     entry->DisplayUri();
+      auto error = LanceTakeCheckedError(context);
+      throw IOException(context + LanceFormatErrorSuffix(error));
+    }
+  } catch (...) {
+    // A failed check, including failure to create a source session, leaves
+    // the cached version unverified. A retry must open it afresh.
     state.Invalidate(cache_key);
-    throw IOException("Failed to check latest version of Lance dataset: " +
-                      entry->DisplayUri() + LanceFormatErrorSuffix());
+    throw;
   }
   if (!refreshed_dataset) {
     // Already at the latest committed version.
@@ -476,9 +471,9 @@ static shared_ptr<LanceDatasetCacheEntry> RevalidateDatasetCacheEntry(
   // shared ownership. The display URI only changes when the revalidation
   // resolved a new physical location (namespace-backed tables).
   auto refreshed_entry = make_shared_ptr<LanceDatasetCacheEntry>(
-      refreshed_dataset, refreshed_display_uri.empty()
-                             ? entry->DisplayUri()
-                             : std::move(refreshed_display_uri));
+      LanceDatasetHandle(refreshed_dataset), refreshed_display_uri.empty()
+                                                 ? entry->DisplayUri()
+                                                 : refreshed_display_uri);
   state.Replace(cache_key, refreshed_entry);
   out_refreshed = true;
   return refreshed_entry;
@@ -552,7 +547,8 @@ static shared_ptr<LanceDatasetCacheEntry> GetOrOpenPathDataset(
         if (!dataset) {
           return shared_ptr<LanceDatasetCacheEntry>();
         }
-        return make_shared_ptr<LanceDatasetCacheEntry>(dataset, display_uri);
+        return make_shared_ptr<LanceDatasetCacheEntry>(
+            LanceDatasetHandle(dataset), display_uri);
       },
       out_cache_hit);
 }
@@ -605,11 +601,8 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryInNamespace(
               &uri_ptr);
           return rc == 0 ? *out_new_dataset : nullptr;
         });
-    *out_new_dataset = reopened;
-    if (uri_ptr) {
-      out_new_display_uri = uri_ptr;
-      lance_free_string(uri_ptr);
-    }
+    *out_new_dataset =
+        LanceTakeDatasetWithUri(reopened, uri_ptr, out_new_display_uri);
     return rc;
   };
   auto entry = GetOrOpenDatasetCacheEntry(
@@ -627,10 +620,12 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryInNamespace(
           return shared_ptr<LanceDatasetCacheEntry>();
         }
 
-        string display_uri = table_uri.empty() ? endpoint + "/" + table_id
-                                               : std::move(table_uri);
-        return make_shared_ptr<LanceDatasetCacheEntry>(dataset,
-                                                       std::move(display_uri));
+        LanceDatasetHandle handle(dataset);
+        if (table_uri.empty()) {
+          table_uri = endpoint + "/" + table_id;
+        }
+        return make_shared_ptr<LanceDatasetCacheEntry>(std::move(handle),
+                                                       std::move(table_uri));
       },
       out_cache_hit, namespace_revalidate);
   if (entry) {
@@ -678,11 +673,11 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryForTable(
           if (!dataset) {
             return shared_ptr<LanceDatasetCacheEntry>();
           }
-          string entry_display_uri = !table_uri.empty()
-                                         ? LanceNormalizeS3Scheme(table_uri)
-                                         : display_uri;
+          LanceDatasetHandle handle(dataset);
           return make_shared_ptr<LanceDatasetCacheEntry>(
-              dataset, std::move(entry_display_uri));
+              std::move(handle), table_uri.empty()
+                                     ? display_uri
+                                     : LanceNormalizeS3Scheme(table_uri));
         },
         out_cache_hit);
     if (entry) {
@@ -736,8 +731,9 @@ static void *CheckoutNamedSnapshot(void *source, const string &reference,
   void *snapshot = nullptr;
   if (lance_dataset_checkout_named_ref(source, reference.c_str(), &snapshot) <
       0) {
+    auto error = LanceTakeCheckedError("Failed to open Lance snapshot");
     throw IOException("Failed to open snapshot '%s' of Lance dataset %s%s",
-                      reference, uri, LanceFormatErrorSuffix());
+                      reference, uri, LanceFormatErrorSuffix(error));
   }
   return snapshot;
 }
@@ -755,8 +751,8 @@ GetNamedSnapshot(ClientContext &context, string key, const string &reference,
   auto source = open_source();
   auto *snapshot =
       CheckoutNamedSnapshot(source->Handle(), reference, source->DisplayUri());
-  auto pinned =
-      make_shared_ptr<LanceDatasetCacheEntry>(snapshot, source->DisplayUri());
+  auto pinned = make_shared_ptr<LanceDatasetCacheEntry>(
+      LanceDatasetHandle(snapshot), source->DisplayUri());
   state->PinSnapshot(key, pinned);
   return pinned;
 }
@@ -826,8 +822,8 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetDirectorySnapshot(
                                            table.table_id, table.option_keys,
                                            table.option_values, uri, version);
         });
-    return dataset ? make_shared_ptr<LanceDatasetCacheEntry>(dataset,
-                                                             std::move(uri))
+    return dataset ? make_shared_ptr<LanceDatasetCacheEntry>(
+                         LanceDatasetHandle(dataset), std::move(uri))
                    : nullptr;
   };
   if (reference) {
@@ -889,6 +885,41 @@ void LancePinSnapshot(ClientContext &context, const string &key,
                       shared_ptr<LanceDatasetCacheEntry> snapshot) {
   GetOrCreateLanceDatasetCacheState(context)->PinSnapshot(key,
                                                           std::move(snapshot));
+}
+
+string LanceFinishPublication(ClientContext &context, const string &cache_key,
+                              int32_t status) {
+  // A failure can follow a successful manifest write. Never replay it.
+  auto error = status == 0 ? LanceErrorSnapshot{} : LanceTakeError();
+  string cleanup;
+  try {
+    LanceInvalidateDatasetCache(context, cache_key);
+  } catch (const std::exception &ex) {
+    ErrorData error(ex);
+    if (error.Type() == ExceptionType::FATAL ||
+        error.Type() == ExceptionType::INTERNAL) {
+      throw;
+    }
+    cleanup = " (cache invalidation failed: " + error.Message() + ")";
+  }
+  if (status != 0) {
+    return LanceFormatErrorSuffix(error) +
+           ". Publication may have completed. Check the dataset version before "
+           "retrying." +
+           cleanup;
+  }
+  return cleanup.empty() ? string() : " (publication succeeded)" + cleanup;
+}
+
+void LanceThrowPublicationError(ClientContext &context, const string &message) {
+  try {
+    context.BlockingInterruptCheck();
+  } catch (const InterruptException &ex) {
+    // Keep DuckDB's cancellation type and deadline message, but a caller
+    // deciding whether to retry also needs the outcome of the write.
+    throw InterruptException(ErrorData(ex).RawMessage() + " " + message);
+  }
+  throw IOException(message);
 }
 
 void LanceInvalidateDatasetCache(ClientContext &context,

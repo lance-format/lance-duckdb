@@ -18,6 +18,7 @@
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
+#include "lance_insert.hpp"
 #include "lance_session_state.hpp"
 #include "lance_storage.hpp"
 #include "lance_write_fence.hpp"
@@ -215,14 +216,12 @@ static void LanceWriteSink(ExecutionContext &context,
   LanceCollectIngestSourceOptions(context.client, input, source_options);
 
   LanceValidateUhugeintValues(context.client, input);
-  ArrowArray array;
-  memset(&array, 0, sizeof(array));
-  ArrowConverter::ToArrowArray(input, &array, props, extension_type_cast);
+  ArrowArrayWrapper array;
+  ArrowConverter::ToArrowArray(input, &array.arrow_array, props,
+                               extension_type_cast);
 
-  auto rc = LanceWriteBlobBatch(gstate.writer, &array, source_options);
-  if (array.release) {
-    array.release(&array);
-  }
+  auto rc =
+      LanceWriteBlobBatch(gstate.writer, &array.arrow_array, source_options);
   if (rc != 0) {
     throw IOException("Failed to write to Lance dataset" +
                       LanceFormatErrorSuffix());
@@ -234,27 +233,28 @@ static void LanceWriteFinalize(ClientContext &context,
   if (!gstate.writer) {
     return;
   }
-  void *transaction = nullptr;
-  auto rc = lance_writer_finish_uncommitted(gstate.writer, &transaction);
-  lance_close_writer(gstate.writer);
-  gstate.writer = nullptr;
-  if (rc != 0) {
+  void *raw = nullptr;
+  auto rc = lance_writer_finish_uncommitted(gstate.writer, &raw);
+  LanceTransaction transaction(raw);
+  if (rc != 0 || !transaction) {
     throw IOException("Failed to finalize Lance dataset write" +
                       LanceFormatErrorSuffix());
   }
-  vector<const char *> keys;
-  vector<const char *> values;
+  lance_close_writer(gstate.writer);
+  gstate.writer = nullptr;
+  vector<const char *> keys, values;
   BuildStorageOptionPointerArrays(gstate.option_keys, gstate.option_values,
                                   keys, values);
+  auto *session = LanceGetSessionHandle(context);
   rc = lance_commit_transaction_with_storage_options(
       gstate.open_path.c_str(), keys.empty() ? nullptr : keys.data(),
-      values.empty() ? nullptr : values.data(), keys.size(),
-      LanceGetSessionHandle(context), transaction);
-  if (rc != 0) {
-    throw IOException("Failed to commit Lance dataset write" +
-                      LanceFormatErrorSuffix());
+      values.empty() ? nullptr : values.data(), keys.size(), session,
+      transaction.release());
+  auto error = LanceFinishPublication(context, gstate.cache_key, rc);
+  if (!error.empty()) {
+    LanceThrowPublicationError(context,
+                               "Failed to commit Lance dataset write" + error);
   }
-  LanceInvalidateDatasetCache(context, gstate.cache_key);
 }
 
 class PhysicalLanceCopy final : public PhysicalOperator {

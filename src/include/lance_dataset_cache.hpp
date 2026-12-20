@@ -8,16 +8,21 @@ class BoundAtClause;
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 
+struct LanceDatasetCloser {
+  void operator()(void *dataset) const;
+};
+using LanceDatasetHandle = std::unique_ptr<void, LanceDatasetCloser>;
+
 class LanceDatasetCacheEntry {
 public:
-  LanceDatasetCacheEntry(void *dataset_p, string display_uri_p);
-  ~LanceDatasetCacheEntry();
+  LanceDatasetCacheEntry(LanceDatasetHandle dataset_p, string display_uri_p)
+      : dataset(std::move(dataset_p)), display_uri(std::move(display_uri_p)) {}
 
-  void *Handle() const { return dataset; }
+  void *Handle() const { return dataset.get(); }
   const string &DisplayUri() const { return display_uri; }
 
 private:
-  void *dataset = nullptr;
+  LanceDatasetHandle dataset;
   string display_uri;
 };
 
@@ -86,6 +91,15 @@ LanceGetDatasetPinnedForWrite(ClientContext &context,
                               const LanceTableEntry &table);
 // Whether the current statement pinned any write target.
 bool LanceHasDatasetPinnedForWrite(ClientContext &context);
+
+// After a publication attempt, invalidate the latest entry even on error.
+// Returns an empty string on success or a diagnostic suffix on failure.
+string LanceFinishPublication(ClientContext &context, const string &cache_key,
+                              int32_t status);
+
+// Preserve the publication diagnostic even when cancellation races the error.
+[[noreturn]] void LanceThrowPublicationError(ClientContext &context,
+                                             const string &message);
 
 void LanceInvalidateDatasetCache(ClientContext &context,
                                  const string &cache_key);

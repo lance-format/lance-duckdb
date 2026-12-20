@@ -57,6 +57,7 @@ pub(crate) fn record_commit() {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_session(
     index_cache_size_bytes: u64,
     metadata_cache_size_bytes: u64,
@@ -109,6 +110,7 @@ fn create_session_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_source_session(
     parent_session: *mut c_void,
     callbacks: *const SourceResolverCallbacks,
@@ -120,7 +122,11 @@ pub unsafe extern "C" fn lance_create_source_session(
         );
         return ptr::null_mut();
     }
-    let callbacks = unsafe { *callbacks };
+    // SAFETY: the caller transfers ownership of this table on every path.
+    // Read it before validating the parent so early returns also destroy it.
+    let callbacks = unsafe { ptr::read(callbacks) };
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
     let result = (|| {
         if parent_session.is_null() {
             return Err(FfiError::new(
@@ -128,6 +134,7 @@ pub unsafe extern "C" fn lance_create_source_session(
                 "parent session is null",
             ));
         }
+        // SAFETY: the caller keeps the parent session alive for this call.
         let parent = unsafe { &*(parent_session as *const SessionHandle) };
         create_source_session(parent, callbacks)
             .map_err(|message| FfiError::new(ErrorCode::Runtime, message))
@@ -138,10 +145,6 @@ pub unsafe extern "C" fn lance_create_source_session(
             Box::into_raw(Box::new(handle)) as *mut c_void
         }
         Err(err) => {
-            // The C++ callback table transfers resolver ownership to Rust.
-            if let Some(destroy) = callbacks.destroy {
-                unsafe { destroy(callbacks.resolver) };
-            }
             set_last_error(err.code, err.message);
             ptr::null_mut()
         }
@@ -166,6 +169,7 @@ fn clear_session_caches(handle: &SessionHandle) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_close_session(session: *mut c_void) {
     if !session.is_null() {
         let handle = unsafe { Box::from_raw(session as *mut SessionHandle) };
@@ -176,6 +180,7 @@ pub unsafe extern "C" fn lance_close_session(session: *mut c_void) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_session_get_stats(
     session: *mut c_void,
     out_stats: *mut LanceSessionStats,
@@ -214,6 +219,7 @@ fn session_get_stats_inner(session: *mut c_void) -> FfiResult<LanceSessionStats>
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_debug_get_counters(out_counters: *mut LanceDebugCounters) -> i32 {
     if out_counters.is_null() {
         set_last_error(ErrorCode::InvalidArgument, "out_counters is null");
@@ -233,6 +239,7 @@ pub unsafe extern "C" fn lance_debug_get_counters(out_counters: *mut LanceDebugC
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(fail_stop)]
 pub unsafe extern "C" fn lance_debug_reset_counters() {
     DATASET_OPEN_COUNT.store(0, Ordering::Relaxed);
     NAMESPACE_DESCRIBE_COUNT.store(0, Ordering::Relaxed);

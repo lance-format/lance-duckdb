@@ -28,7 +28,7 @@ pub struct LanceBlobRangeRequest {
 /// empty. Non-empty payloads are owned by this array and released by
 /// [`lance_free_blob_range_results`].
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct LanceBlobRangeResult {
     pub request_index: u64,
     pub row_address: u64,
@@ -106,19 +106,22 @@ pub(crate) async fn read_blob_ranges_core(
     builder.execute().await
 }
 
-fn into_c_results(results: Vec<ReadBlobRange>) -> Result<Vec<LanceBlobRangeResult>, FfiError> {
-    let mut converted = Vec::with_capacity(results.len());
+// The same owner reclaims partial rows on unwind and published rows on free.
+impl Drop for LanceBlobRangeResult {
+    fn drop(&mut self) {
+        if !self.data_ptr.is_null() {
+            let buffer = ptr::slice_from_raw_parts_mut(self.data_ptr.cast_mut(), self.data_len);
+            // SAFETY: each non-empty row owns exactly one boxed slice of data_len bytes.
+            drop(unsafe { Box::from_raw(buffer) });
+        }
+    }
+}
+
+fn prepare_blob_ranges(results: Vec<ReadBlobRange>) -> FfiResult<Box<[LanceBlobRangeResult]>> {
+    let mut rows = Vec::with_capacity(results.len());
     for result in results {
-        let (is_null, data_len, data_ptr) = match result.data {
-            None => (1_u8, 0_usize, ptr::null()),
-            Some(data) if data.is_empty() => (0_u8, 0_usize, ptr::null()),
-            Some(data) => {
-                let buffer: Box<[u8]> = data.to_vec().into_boxed_slice();
-                let data_len = buffer.len();
-                (0_u8, data_len, Box::into_raw(buffer) as *const u8)
-            }
-        };
-        converted.push(LanceBlobRangeResult {
+        let data = result.data.as_deref();
+        rows.push(LanceBlobRangeResult {
             request_index: u64::try_from(result.request_index).map_err(|_| {
                 FfiError::new(
                     ErrorCode::BlobRangeRead,
@@ -126,12 +129,20 @@ fn into_c_results(results: Vec<ReadBlobRange>) -> Result<Vec<LanceBlobRangeResul
                 )
             })?,
             row_address: result.row_address,
-            is_null,
-            data_len,
-            data_ptr,
+            is_null: u8::from(data.is_none()),
+            data_len: data.map_or(0, <[u8]>::len),
+            data_ptr: data
+                .filter(|bytes| !bytes.is_empty())
+                .map_or(ptr::null(), |bytes| {
+                    Box::into_raw(Box::<[u8]>::from(bytes)) as *const u8
+                }),
         });
+        #[cfg(lance_ffi_fault)]
+        if rows.len() == 1 {
+            super::fault::hit(2);
+        }
     }
-    Ok(converted)
+    Ok(rows.into_boxed_slice())
 }
 
 fn read_blob_ranges_inner(
@@ -140,7 +151,7 @@ fn read_blob_ranges_inner(
     selector: u8,
     requests: *const LanceBlobRangeRequest,
     requests_len: usize,
-) -> FfiResult<Vec<LanceBlobRangeResult>> {
+) -> FfiResult<Box<[LanceBlobRangeResult]>> {
     if requests_len > 0 && requests.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -175,10 +186,11 @@ fn read_blob_ranges_inner(
         }
         Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     };
-    into_c_results(results)
+    prepare_blob_ranges(results)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_read_blob_ranges(
     dataset: *mut c_void,
     column: *const c_char,
@@ -188,6 +200,15 @@ pub unsafe extern "C" fn lance_read_blob_ranges(
     out_results: *mut *mut LanceBlobRangeResult,
     out_results_len: *mut usize,
 ) -> i32 {
+    // SAFETY: each non-null output points to distinct writable storage.
+    unsafe {
+        if !out_results.is_null() {
+            ptr::write_unaligned(out_results, ptr::null_mut());
+        }
+        if !out_results_len.is_null() {
+            ptr::write_unaligned(out_results_len, 0);
+        }
+    }
     if out_results.is_null() || out_results_len.is_null() {
         set_last_error(
             ErrorCode::InvalidArgument,
@@ -196,21 +217,21 @@ pub unsafe extern "C" fn lance_read_blob_ranges(
         return -1;
     }
     match read_blob_ranges_inner(dataset, column, selector, requests, requests_len) {
-        Ok(results) if results.is_empty() => {
+        Ok(rows) => {
+            let len = rows.len();
             clear_last_error();
-            unsafe {
-                *out_results = ptr::null_mut();
-                *out_results_len = 0;
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if len == 0 {
+                return 0;
             }
-            0
-        }
-        Ok(results) => {
-            clear_last_error();
-            let results_len = results.len();
-            let boxed: Box<[LanceBlobRangeResult]> = results.into_boxed_slice();
+            // SAFETY: the checked outputs receive exactly the layout reclaimed below.
             unsafe {
-                *out_results = Box::into_raw(boxed) as *mut LanceBlobRangeResult;
-                *out_results_len = results_len;
+                ptr::write_unaligned(
+                    out_results,
+                    Box::into_raw(rows) as *mut LanceBlobRangeResult,
+                );
+                ptr::write_unaligned(out_results_len, len);
             }
             0
         }
@@ -223,6 +244,7 @@ pub unsafe extern "C" fn lance_read_blob_ranges(
 
 /// Release a result array returned by [`lance_read_blob_ranges`].
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_blob_range_results(
     results: *mut LanceBlobRangeResult,
     results_len: usize,
@@ -230,15 +252,8 @@ pub unsafe extern "C" fn lance_free_blob_range_results(
     if results.is_null() {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(results, results_len) };
-    for result in slice.iter() {
-        if result.data_len > 0 && !result.data_ptr.is_null() {
-            let buffer = ptr::slice_from_raw_parts_mut(result.data_ptr as *mut u8, result.data_len);
-            drop(unsafe { Box::from_raw(buffer) });
-        }
-    }
-    let array = ptr::slice_from_raw_parts_mut(results, results_len);
-    drop(unsafe { Box::from_raw(array) });
+    // SAFETY: the caller returns the array and length from a successful read once.
+    drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(results, results_len)) });
 }
 
 #[cfg(test)]
