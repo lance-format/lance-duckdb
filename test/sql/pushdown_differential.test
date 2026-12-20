@@ -50,36 +50,55 @@ SELECT id, s.x::BIT::UBIGINT FROM {source} ORDER BY id;
 query I rowsort struct_comparison
 SELECT id FROM {source} WHERE s = t;
 ----
+1
+2
+3
+4
 
 query I rowsort struct_leaf
 SELECT id FROM {source} WHERE s.x = 1::DOUBLE;
 ----
+4
 
 query I rowsort in_with_null
 SELECT id FROM {source} WHERE a IN ('NaN'::DOUBLE, 1::DOUBLE, NULL);
 ----
+1
+2
+4
 
 query I rowsort not_in
 SELECT id FROM {source} WHERE a NOT IN ('NaN'::DOUBLE, 2::DOUBLE);
 ----
+3
+4
 
 query I rowsort between_columns
 SELECT id FROM {source} WHERE a BETWEEN -1::DOUBLE AND b;
 ----
+3
+4
 
 query I rowsort list_signed_zero
 SELECT id FROM {source} WHERE list_has_any(xs, [0::DOUBLE]);
 ----
+1
+3
 
 query I rowsort list_nan
 SELECT id FROM {source} WHERE list_has_all(xs, ['NaN'::DOUBLE]);
 ----
+1
+2
 
 # The join can generate a runtime IN filter. The repeated NaN build key makes
 # the matching probe IDs appear twice.
 query I rowsort join_keys
 SELECT p.id FROM {source} AS p JOIN pushdown_keys AS k ON p.a = k.a;
 ----
+2
+2
+4
 
 endloop
 
