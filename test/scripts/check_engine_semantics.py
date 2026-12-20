@@ -11,10 +11,13 @@ from check_directory_time_travel import binding_connections
 
 
 # Observed rows missing from and added to the DuckDB reference, with multiplicity.
-# A fix can land independently. Remove its entry once it is reported as resolved.
+# Retire resolved entries with the fix so a recurrence fails the next run.
 KNOWN = {
+    "float groups": ([], [(8, 1)]),
     "list scan": ([(9,), (13,), (18,)], []),
     "list groups": ([(9, 1), (13, 1), (18, 1)], [(10, 1), (12, 1), (19, 1)]),
+    "list negated": ([(10,), (12,), (19,)], []),
+    "list join": ([(9,), (9,)], []),
     "list page": ([(9,), (13,)], [(14,), (16,)]),
     "list delete": ([], [(9,), (13,), (18,)]),
     "regex scan": ([(1,), (2,), (3,)], []),
@@ -22,11 +25,6 @@ KNOWN = {
     "timestamp text": ([("1969-12-31 23:59:59.123456",)], [("1969-12-31T23:59:59.123456",)]),
     "default values": ([(1, 2, "1970-01-01 00:00:00.124")], [(1, 1, "1970-01-01 00:00:00.123")]),
 }
-
-
-def difference(native, direct):
-    expected, actual = Counter(native), Counter(direct)
-    return list((expected - actual).elements()), list((actual - expected).elements())
 
 
 # Use the same family names and row IDs as the Rust kernel reports.
@@ -38,28 +36,36 @@ INPUTS = {
     "list": "lhs::INTEGER[] AS lhs, rhs::INTEGER[] AS rhs",
 }
 
-# The last field is an observation, not a requirement. A change of strategy
-# is worth reviewing even when the extension still returns the correct rows.
-GROUP_CAST = "SELECT id::BIGINT AS k, max(TRY_CAST(x AS %s)) AS v, count(*) FROM {} GROUP BY k ORDER BY k"
-READS = [
-    ("cast", "groups", GROUP_CAST % "BIGINT", "scan"),
-    ("narrow", "groups", GROUP_CAST % "TINYINT", "scan"),
-    ("parse", "groups", GROUP_CAST % "BIGINT", "scan"),
-    ("float", "scan", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id", "filter"),
-    ("list", "scan", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id", "filter"),
-    ("list", "groups", "SELECT id::BIGINT AS k, count(*) FROM {} WHERE lhs < rhs GROUP BY k ORDER BY k", "exec"),
-    ("list", "page", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id LIMIT 2 OFFSET 2", "filter"),
-    ("regex", "scan", "SELECT id FROM {} WHERE regexp_matches(s, '[a&&b]') ORDER BY id", "filter"),
-    ("timestamp", "text", "SELECT max(ts::VARCHAR) AS formatted FROM {}", "exec"),
-]
+
+# Path observations make plan changes visible without prescribing a particular fix.
+def reads():
+    for family, target, predicate in [
+        ("cast", "BIGINT", "= -2"),
+        ("narrow", "TINYINT", "IS NULL"),
+        ("parse", "BIGINT", "IS NULL"),
+    ]:
+        expr = f"TRY_CAST(x AS {target})"
+        yield family, "groups", f"SELECT id::BIGINT AS k, max({expr}) AS v, count(*) FROM {{}} GROUP BY k ORDER BY k", "scan"
+        yield family, "scan", f"SELECT id FROM {{}} WHERE {expr} {predicate} ORDER BY id", "scan"
+    for family in ("float", "list"):
+        yield family, "scan", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id", "filter + residual"
+        yield family, "groups", "SELECT id::BIGINT AS k, count(*) FROM {} WHERE lhs < rhs GROUP BY k ORDER BY k", "exec"
+    yield "list", "negated", "SELECT id FROM {} WHERE NOT (lhs < rhs) ORDER BY id", "filter + residual"
+    yield "list", "page", "SELECT id FROM {} WHERE lhs < rhs ORDER BY id LIMIT 2 OFFSET 2", "filter + residual"
+    join = "SELECT id FROM {} JOIN (VALUES (9),(9),(14),(14),(10)) t(k) ON id=k WHERE lhs < rhs ORDER BY id"
+    yield "list", "join", join, "filter + residual"
+    yield "regex", "scan", "SELECT id FROM {} WHERE regexp_matches(s, '[a&&b]') ORDER BY id", "filter"
+    yield "timestamp", "text", "SELECT max(ts::VARCHAR) AS formatted FROM {}", "exec"
 
 
 def scan_path(profile):
     nodes = list(profile["operator"])
     scans = []
+    residual = False
     while nodes:
         node = nodes.pop()
         nodes.extend(node.get("children", []))
+        residual |= node.get("type") == "FILTER"
         info = node.get("extra_info", {})
         if "Lance Path" in info:
             scans.append(info)
@@ -69,10 +75,16 @@ def scan_path(profile):
         raise AssertionError(f"expected one Lance scan, got {len(scans)}")
     info = scans[0]
     if int(info.get("Lance Exec IR Bytes", 0)):
-        return "exec"
-    if int(info["Lance Filter Pushdown Fallbacks"]):
-        return "fallback"
-    return "filter" if int(info["Lance Filter IR Bytes"]) else "scan"
+        path = "exec"
+    elif int(info["Lance Filter Pushdown Fallbacks"]):
+        path = "fallback"
+    else:
+        path = "filter" if int(info["Lance Filter IR Bytes"]) else "scan"
+    if residual:
+        path += " + residual"
+    if info.get("Lance Limit Offset Pushdown") == "true":
+        path += " + limit"
+    return path
 
 
 def compare(sql, directory):
@@ -111,7 +123,7 @@ def compare(sql, directory):
         sql(f"CREATE TABLE ns.main.{family}_data AS FROM {family}_src")
         sql(f"CREATE TEMP TABLE {family}_readback AS FROM ns.main.{family}_data")
 
-    for family, operation, query, previous in READS:
+    for family, operation, query, previous in reads():
         name = f"{family} {operation}"
         native = rows(query.format(f"{family}_src"))
         readback = rows(query.format(f"{family}_readback"))
@@ -144,46 +156,56 @@ def compare(sql, directory):
         yield name, rows(query.format(f"{family}_src")), rows(query.format("after_write")), "reattach"
 
 
+def report(results, strict=False):
+    seen = set()
+    lines = ["### Lance compared with DuckDB", "", "| Query | Status | Execution |", "| --- | --- | --- |"]
+    details = []
+    failed = []
+    for name, native, direct, path in results:
+        if name in seen:
+            raise AssertionError(f"duplicate comparison: {name}")
+        seen.add(name)
+        expected, actual = Counter(native), Counter(direct)
+        missing = list((expected - actual).elements())
+        extra = list((actual - expected).elements())
+        # The first column orders every multirow result, including duplicate join keys.
+        if direct != sorted(direct, key=lambda row: row[0]):
+            status = "out of order"
+        elif native == direct:
+            status = "resolved" if name in KNOWN else "match"
+        elif KNOWN.get(name) == (missing, extra):
+            status = "known"
+        else:
+            status = "changed" if name in KNOWN else "new"
+        lines.append(f"| {name} | {status} | {path} |")
+        if status == "resolved":
+            details.append(f"- {name} matches DuckDB. Remove its `KNOWN` entry and keep the query.")
+        elif native != direct:
+            details.append(f"- {name} missing `{missing}`, extra `{extra}`")
+        if status != "match" and (status != "known" or strict):
+            failed.append(name)
+
+    # A correct case can silently drop out just as easily as a known failure.
+    required = {f"{family} {op}" for family in INPUTS for op in ("scan", "groups")}
+    missing_checks = (required | KNOWN.keys()) - seen
+    if missing_checks:
+        raise AssertionError(f"missing comparisons: {sorted(missing_checks)}")
+    summary = "\n".join([*lines, "", *details])
+    print(summary)
+    if path := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as output:
+            print(summary, file=output)
+    if failed:
+        raise SystemExit(f"Review the DuckDB comparison for {', '.join(failed)}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--strict", action="store_true", help="Fail on known discrepancies too")
     args = parser.parse_args()
-    seen = set()
-    report = ["### Lance compared with DuckDB"]
-    failed = False
     with tempfile.TemporaryDirectory() as directory, binding_connections(args.library) as (sql, _, _):
-        for name, native, direct, path in compare(sql, directory):
-            if name in seen:
-                raise AssertionError(f"duplicate comparison: {name}")
-            seen.add(name)
-            missing, extra = difference(native, direct)
-            # Each multirow query has a unique ascending key in its first column.
-            # Even a known missing row must not conceal a change in ordering.
-            if direct != sorted(direct, key=lambda row: row[0]):
-                raise AssertionError(f"{name} rows out of order: {direct}")
-            if native == direct:
-                status = "resolved" if name in KNOWN else "match"
-            elif KNOWN.get(name) == (missing, extra):
-                status = "known"
-                failed |= args.strict
-            else:
-                status = "changed" if name in KNOWN else "new"
-                failed = True
-            report.append(f"- {name}: {status} ({path})")
-            if native != direct:
-                report.append(
-                    f"  - Missing `{missing}` / extra `{extra}`" if missing or extra else "  - Row order differs"
-                )
-    summary = "\n".join(report)
-    print(summary)
-    if path := os.getenv("GITHUB_STEP_SUMMARY"):
-        with open(path, "a") as output:
-            print(summary, file=output)
-    if not seen or KNOWN.keys() - seen:
-        raise AssertionError(f"missing comparisons: {KNOWN.keys() - seen}")
-    if failed:
-        raise SystemExit("Lance results differ from DuckDB. See the comparison report above.")
+        report(compare(sql, directory), args.strict)
 
 
 if __name__ == "__main__":

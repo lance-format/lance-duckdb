@@ -7,7 +7,7 @@ use arrow::array::{
     make_comparator, Array, ArrayRef, AsArray, Float64Array, Int32Array, ListArray, StringArray,
 };
 use arrow::compute::{cast, concat_batches, kernels::cmp::lt, SortOptions};
-use arrow::datatypes::{DataType, Int32Type, Int64Type, Int8Type};
+use arrow::datatypes::{ArrowPrimitiveType, Int32Type, Int64Type, Int8Type};
 use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
 use serde::de::DeserializeOwned;
@@ -103,6 +103,25 @@ fn doubles<const N: usize>(rows: &[[&str; N]], col: usize) -> Float64Array {
     }))
 }
 
+async fn try_cast<T: ArrowPrimitiveType>(
+    family: &str,
+    rows: &[[&str; 5]],
+    x: ArrayRef,
+    target: &str,
+) where
+    T::Native: DeserializeOwned + Eq,
+{
+    let raw = cast(&x, &T::DATA_TYPE).unwrap();
+    let expr = format!("TRY_CAST(x AS {target})");
+    let df = project(rows.len(), vec![("x", x)], &expr).await;
+    report(
+        family,
+        rows,
+        raw.as_primitive::<T>().iter().collect(),
+        df.as_primitive::<T>().iter().collect(),
+    );
+}
+
 #[tokio::test]
 async fn try_cast_double_to_bigint() {
     let rows = rows::<5>(
@@ -111,19 +130,7 @@ async fn try_cast_double_to_bigint() {
         30,
     );
     let x = doubles(&rows, 1);
-    let raw = cast(&x, &DataType::Int64).unwrap();
-    let df = project(
-        rows.len(),
-        vec![("x", Arc::new(x))],
-        "TRY_CAST(x AS BIGINT)",
-    )
-    .await;
-    report(
-        "cast",
-        &rows,
-        raw.as_primitive::<Int64Type>().iter().collect(),
-        df.as_primitive::<Int64Type>().iter().collect(),
-    );
+    try_cast::<Int64Type>("cast", &rows, Arc::new(x), "BIGINT").await;
 }
 
 #[tokio::test]
@@ -134,19 +141,7 @@ async fn try_cast_double_to_tinyint() {
         16,
     );
     let x = doubles(&rows, 1);
-    let raw = cast(&x, &DataType::Int8).unwrap();
-    let df = project(
-        rows.len(),
-        vec![("x", Arc::new(x))],
-        "TRY_CAST(x AS TINYINT)",
-    )
-    .await;
-    report(
-        "narrow",
-        &rows,
-        raw.as_primitive::<Int8Type>().iter().collect(),
-        df.as_primitive::<Int8Type>().iter().collect(),
-    );
+    try_cast::<Int8Type>("narrow", &rows, Arc::new(x), "TINYINT").await;
 }
 
 #[tokio::test]
@@ -157,19 +152,7 @@ async fn try_cast_string_to_bigint() {
         20,
     );
     let x = StringArray::from_iter(rows.iter().map(|row| (row[1] != "null").then_some(row[1])));
-    let raw = cast(&x, &DataType::Int64).unwrap();
-    let df = project(
-        rows.len(),
-        vec![("x", Arc::new(x))],
-        "TRY_CAST(x AS BIGINT)",
-    )
-    .await;
-    report(
-        "parse",
-        &rows,
-        raw.as_primitive::<Int64Type>().iter().collect(),
-        df.as_primitive::<Int64Type>().iter().collect(),
-    );
+    try_cast::<Int64Type>("parse", &rows, Arc::new(x), "BIGINT").await;
 }
 
 #[tokio::test]
