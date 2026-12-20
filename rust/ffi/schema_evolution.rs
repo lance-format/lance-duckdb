@@ -1427,17 +1427,44 @@ pub unsafe extern "C" fn lance_dataset_list_config(dataset: *mut c_void) -> *con
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
-pub unsafe extern "C" fn lance_dataset_list_table_metadata(dataset: *mut c_void) -> *const c_char {
-    match dataset_list_kv_inner(dataset, "metadata") {
-        Ok(s) => {
+pub unsafe extern "C" fn lance_dataset_get_table_metadata(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> *const c_char {
+    match dataset_get_table_metadata_inner(dataset, key, out_len) {
+        Ok(value) => {
             clear_last_error();
-            to_c_string(s).into_raw()
+            value
         }
         Err(err) => {
             set_last_error(err.code, err.message);
             std::ptr::null()
         }
     }
+}
+
+fn dataset_get_table_metadata_inner(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> FfiResult<*const c_char> {
+    if out_len.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
+    }
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, 0) };
+    // SAFETY: The caller provides a live dataset handle.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    // SAFETY: The caller keeps the NUL-terminated key valid for this call.
+    let key = unsafe { cstr_to_str(key, "key")? };
+    let Some(value) = handle.dataset.metadata().get(key) else {
+        return Ok(ptr::null());
+    };
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, value.len()) };
+    // The handle owns the value. A present but empty value is still non-null.
+    Ok(value.as_ptr().cast())
 }
 
 #[no_mangle]
@@ -1505,14 +1532,6 @@ fn dataset_list_kv_inner(dataset: *mut c_void, which: &'static str) -> FfiResult
     match which {
         "config" => {
             for (k, v) in ds.config().iter() {
-                out.push_str(k);
-                out.push('\t');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        "metadata" => {
-            for (k, v) in ds.metadata().iter() {
                 out.push_str(k);
                 out.push('\t');
                 out.push_str(v);

@@ -11,7 +11,7 @@ statement ok
 CREATE TABLE ns.main.t AS SELECT 1::BIGINT AS id, 'a' AS status;
 
 statement ok
-COMMENT ON TABLE ns.main.t IS 'orders';
+COMMENT ON TABLE ns.main.t IS E'orders\ncomment\tstatus';
 
 statement ok
 COMMENT ON COLUMN ns.main.t.status IS 'order status';
@@ -23,9 +23,9 @@ statement ok
 ATTACH '{TEST_DIR}/catalog_comments' AS ns (TYPE LANCE);
 
 query T
-SELECT comment FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 't';
+SELECT hex(comment) FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 't';
 ----
-orders
+6F72646572730A636F6D6D656E7409737461747573
 
 query TT
 SELECT column_name, comment FROM duckdb_columns()
@@ -56,6 +56,28 @@ quoted	a`b
 
 # A second connection discovers the table with its comments as well.
 query T con2
-SELECT comment FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 't';
+SELECT hex(comment) FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 't';
 ----
-orders
+6F72646572730A636F6D6D656E7409737461747573
+
+statement ok
+COMMENT ON TABLE ns.main.quoted IS '';
+
+statement ok
+COMMENT ON TABLE ns.main.t IS NULL;
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/catalog_comments' AS ns (TYPE LANCE);
+
+query I
+SELECT (comment = '')::INTEGER FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 'quoted';
+----
+1
+
+query I
+SELECT (comment IS NULL)::INTEGER FROM duckdb_tables() WHERE database_name = 'ns' AND table_name = 't';
+----
+1
