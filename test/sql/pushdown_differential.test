@@ -1,0 +1,96 @@
+# name: test/sql/pushdown_differential.test
+# description: Compare DuckDB predicates over native, materialized, and direct Lance data
+# group: [sql]
+
+require lance
+
+statement ok
+CREATE TEMP TABLE pushdown_source AS
+SELECT id, a, b, {'x': a} AS s, {'x': b} AS t, [a] AS xs
+FROM (VALUES
+  (1, 9221120237041090561::UBIGINT::BIT::DOUBLE, 9221120237041090560::UBIGINT::BIT::DOUBLE),
+  (2, 9221120237041090560::UBIGINT::BIT::DOUBLE, 9221120237041090560::UBIGINT::BIT::DOUBLE),
+  (3, '-0'::DOUBLE, 0::DOUBLE),
+  (4, 1::DOUBLE, 1::DOUBLE),
+  (5, 2::DOUBLE, 1::DOUBLE),
+  (6, NULL::DOUBLE, NULL::DOUBLE)
+) AS v(id, a, b);
+
+statement ok
+ATTACH '{TEST_DIR}/pushdown_differential' AS diff (TYPE LANCE);
+
+# Declare the list type explicitly to keep it variable-length in Lance.
+statement ok
+CREATE TABLE diff.main.input (id INTEGER, a DOUBLE, b DOUBLE, s STRUCT(x DOUBLE), t STRUCT(x DOUBLE), xs DOUBLE[]);
+
+statement ok
+INSERT INTO diff.main.input SELECT * FROM pushdown_source;
+
+statement ok
+CREATE TEMP TABLE pushdown_materialized AS SELECT * FROM diff.main.input;
+
+statement ok
+CREATE TEMP TABLE pushdown_keys AS
+SELECT a FROM pushdown_source JOIN (VALUES (2), (2), (4)) AS keys(id) USING (id);
+
+# Each label is seeded by the native table and checked against both Lance reads.
+foreach source pushdown_source pushdown_materialized diff.main.input
+
+# Verify that the unfiltered reads preserve the two NaN payloads and signed zero.
+query II
+SELECT id, s.x::BIT::UBIGINT FROM {source} ORDER BY id;
+----
+1	9221120237041090561
+2	9221120237041090560
+3	9223372036854775808
+4	4607182418800017408
+5	4611686018427387904
+6	NULL
+
+query I rowsort struct_comparison
+SELECT id FROM {source} WHERE s = t;
+----
+
+query I rowsort struct_leaf
+SELECT id FROM {source} WHERE s.x = 1::DOUBLE;
+----
+
+query I rowsort in_with_null
+SELECT id FROM {source} WHERE a IN ('NaN'::DOUBLE, 1::DOUBLE, NULL);
+----
+
+query I rowsort not_in
+SELECT id FROM {source} WHERE a NOT IN ('NaN'::DOUBLE, 2::DOUBLE);
+----
+
+query I rowsort between_columns
+SELECT id FROM {source} WHERE a BETWEEN -1::DOUBLE AND b;
+----
+
+query I rowsort list_signed_zero
+SELECT id FROM {source} WHERE list_has_any(xs, [0::DOUBLE]);
+----
+
+query I rowsort list_nan
+SELECT id FROM {source} WHERE list_has_all(xs, ['NaN'::DOUBLE]);
+----
+
+# The join can generate a runtime IN filter. The repeated NaN build key makes
+# the matching probe IDs appear twice.
+query I rowsort join_keys
+SELECT p.id FROM {source} AS p JOIN pushdown_keys AS k ON p.a = k.a;
+----
+
+endloop
+
+# A whole-struct comparison cannot be encoded, while a finite leaf comparison
+# still runs in Lance without a runtime fallback.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM diff.main.input WHERE s = t;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM diff.main.input WHERE s.x = 1::DOUBLE;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "0"[\s\S]*"Lance Filter IR Bytes": "[1-9][0-9]*"[\s\S]*
