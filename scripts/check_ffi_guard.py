@@ -17,8 +17,11 @@ CLEANUP = {
     "lance_close_dataset",
     "lance_close_session",
     "lance_close_stream",
+    "lance_close_writer",
+    "lance_delete_abort",
     "lance_free_batch",
     "lance_free_blob_range_results",
+    "lance_free_config_entries",
     "lance_free_exec_plan",
     "lance_free_field_stats_list",
     "lance_free_fragment_list",
@@ -28,6 +31,9 @@ CLEANUP = {
     "lance_free_schema",
     "lance_free_string",
     "lance_free_string_list",
+    "lance_free_transaction",
+    "lance_merge_abort",
+    "lance_update_abort",
 }
 FAIL_STOP = {
     "lance_debug_reset_counters",
@@ -37,7 +43,6 @@ FAIL_STOP = {
 }
 PARTITIONS = "lance_exec_plan_partition_count"
 HEADER = "src/include/lance_ffi.hpp"
-DEFERRED = "scripts/ffi_guard_deferred.txt"
 ERROR_CODES = [
     ("NamespaceTableNotFound", 57, "src/lance_storage.cpp", "LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND"),
     ("NamespaceUnsupported", 64, "src/lance_storage.cpp", "NAMESPACE_UNSUPPORTED"),
@@ -48,7 +53,7 @@ ERROR_CODES = [
 
 
 def read_sources(root):
-    files = {HEADER, DEFERRED} | {path for _, _, path, _ in ERROR_CODES}
+    files = {HEADER} | {path for _, _, path, _ in ERROR_CODES}
     files.update(path.relative_to(root).as_posix() for path in (root / "rust").rglob("*.rs"))
     return {path: (root / path).read_text() for path in files}
 
@@ -89,7 +94,7 @@ def block_end(text, start):
 def production(text):
     # Exclude individual test items as well as whole test modules.
     text = re.sub(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*;", "", text)
-    tests = re.compile(r"#\[(?:test|cfg\((?:all\()?test\b[^\]]*)\][^{;]*\{")
+    tests = re.compile(r"#\[(?:test|cfg\((?:all\()?test\b[^\]]*)\][^{};]*\{")
     for match in reversed(list(tests.finditer(text))):
         text = text[: match.start()] + text[block_end(text, match.end()) :]
     return text
@@ -139,13 +144,13 @@ def rust_exports(files):
             # The macro checks general return types. Only one symbol may use zero for failure.
             require(((result or "").strip() == "usize") == (name == PARTITIONS), f"{path}: unexpected usize on {name}")
             names.add(name)
-            policies[policy or ("error" if attribute else "deferred")].add(name)
+            require(attribute, f"{path}: missing guard on {name}")
+            policies[policy or "error"].add(name)
     compare("cleanup", policies["cleanup"], CLEANUP)
     compare("fail-stop", policies["fail_stop"], FAIL_STOP)
     require(PARTITIONS in policies["error"], "missing guarded partition count")
-    counts = tuple(len(policies[k]) for k in ("error", "cleanup", "fail_stop", "deferred"))
-    require(counts == (53, 14, 4, 80), f"review error, cleanup, fail-stop and deferred counts: {counts}")
-    return names, policies["deferred"]
+    require(len(policies["error"]) == 127, "review error policy count")
+    return names
 
 
 def declarations(text):
@@ -163,9 +168,8 @@ def declarations(text):
 def check_sources(files):
     sources = {path: clean(text) for path, text in files.items()}
     rust = {path: production(text) for path, text in sources.items() if path.endswith(".rs")}
-    names, deferred = rust_exports(rust)
+    names = rust_exports(rust)
     compare(HEADER, declarations(sources[HEADER]), names)
-    compare(DEFERRED, files[DEFERRED].split(), deferred)
 
     def check_code(path, name, code):
         text, end = (rust[path], ",") if path in rust else (sources[path], ";")
@@ -176,7 +180,7 @@ def check_sources(files):
     for variant, number, file, constant in ERROR_CODES:
         check_code("rust/error.rs", variant, number)
         check_code(file, constant, number)
-    return names, deferred
+    return names
 
 
 def symbols(lines):
@@ -197,14 +201,14 @@ def symbols(lines):
 
 
 def check(root, archives):
-    names, deferred = check_sources(read_sources(root))
+    names = check_sources(read_sources(root))
     for archive in archives:
         with subprocess.Popen(
             ["nm", "-g", "--defined-only", "-A", archive], stdout=subprocess.PIPE, universal_newlines=True
         ) as nm:
             compare(archive, symbols(nm.stdout), names)
         require(nm.returncode == 0, f"nm failed for {archive}")
-    print(f"{len(names - deferred)} guarded, {len(deferred)} deferred, {len(archives)} archives")
+    print(f"{len(names)} guarded, {len(archives)} archives")
 
 
 if __name__ == "__main__":

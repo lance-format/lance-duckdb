@@ -450,7 +450,8 @@ bool TryLanceNamespaceDescribeTable(
       delimiter_ptr, headers_ptr, &location_ptr, &options_ptr,
       expected_managed_uri.empty() ? nullptr : expected_managed_uri.c_str());
   if (rc != 0) {
-    out_error = LanceConsumeLastError();
+    out_error = LanceConsumeLastError(
+        LanceTakeCheckedError("Failed to describe Lance table"));
     if (out_error.empty()) {
       out_error = "unknown error";
     }

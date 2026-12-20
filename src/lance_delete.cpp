@@ -70,6 +70,15 @@ public:
     }
   }
 
+  // A queued sink must not reuse a partially modified handle or read the
+  // first sink's thread-local error. All accesses are under lock.
+  void CheckFailure() const {
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
+  }
+
+  std::exception_ptr failure;
   void *delete_handle = nullptr;
   idx_t rows_deleted = 0;
   mutex lock;
@@ -143,6 +152,7 @@ public:
     unique_lock<mutex> guard(gstate.lock, std::defer_lock);
     if (return_chunk) {
       guard.lock();
+      gstate.CheckFailure();
       SelectionVector selection(chunk.size());
       auto count = gstate.seen->Register(chunk.data[row_id_index], chunk.size(),
                                          selection);
@@ -162,11 +172,17 @@ public:
 
     if (!return_chunk) {
       guard.lock();
+      gstate.CheckFailure();
     }
     if (lance_delete_add_rowids(gstate.delete_handle, row_ids.data(),
                                 row_ids.size()) != 0) {
-      throw IOException("Failed to add Lance DELETE row ids" +
-                        LanceFormatErrorSuffix());
+      try {
+        throw IOException("Failed to add Lance DELETE row ids" +
+                          LanceFormatErrorSuffix());
+      } catch (...) {
+        gstate.failure = std::current_exception();
+        throw;
+      }
     }
     if (return_chunk) {
       DataChunk rows;
@@ -226,6 +242,7 @@ public:
                             OperatorSinkFinalizeInput &input) const override {
     auto &gstate = input.global_state.Cast<LanceDeleteGlobalState>();
     lock_guard<mutex> guard(gstate.lock);
+    gstate.CheckFailure();
 
     void *txn = nullptr;
     int64_t deleted_rows = 0;
@@ -237,10 +254,11 @@ public:
       throw IOException("Failed to create Lance DELETE transaction for '" +
                         dataset->DisplayUri() + "'" + LanceFormatErrorSuffix());
     }
+    LanceTransaction pending(txn);
     gstate.rows_deleted = NumericCast<idx_t>(deleted_rows);
-    if (txn) {
-      RegisterLancePinnedTransaction(context, table, dataset, txn,
-                                     LanceWriteKind::DELETE,
+    if (pending) {
+      RegisterLancePinnedTransaction(context, table, dataset,
+                                     std::move(pending), LanceWriteKind::DELETE,
                                      std::move(gstate.write_ticket));
     }
     return SinkFinalizeType::READY;
@@ -324,9 +342,9 @@ public:
                         dataset->DisplayUri() + "'" + LanceFormatErrorSuffix());
     }
     if (txn) {
-      RegisterLancePinnedTransaction(context.client, table, dataset, txn,
-                                     LanceWriteKind::REWRITE,
-                                     std::move(write_ticket));
+      RegisterLancePinnedTransaction(
+          context.client, table, dataset, LanceTransaction(txn),
+          LanceWriteKind::REWRITE, std::move(write_ticket));
     }
     chunk.data[0].Append(Value::BIGINT(deleted_rows));
     return SourceResultType::FINISHED;

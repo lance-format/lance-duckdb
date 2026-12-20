@@ -40,20 +40,6 @@ use super::util::{
     cstr_to_str, dataset_handle, optional_session_handle, slice_from_ptr, FfiError, FfiResult,
 };
 
-#[repr(C)]
-struct RawArrowArray {
-    length: i64,
-    null_count: i64,
-    offset: i64,
-    n_buffers: i64,
-    n_children: i64,
-    buffers: *mut *const c_void,
-    children: *mut *mut RawArrowArray,
-    dictionary: *mut RawArrowArray,
-    release: Option<unsafe extern "C" fn(arg1: *mut RawArrowArray)>,
-    private_data: *mut c_void,
-}
-
 pub(super) struct ReceiverRecordBatchReader {
     schema: SchemaRef,
     receiver: Receiver<RecordBatch>,
@@ -300,9 +286,14 @@ impl WriterState {
 }
 
 impl WriterHandle {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, WriterState>, &'static str> {
+        // Only Drop may drain a writer after a panic interrupted a state change.
+        self.state.lock().map_err(|_| "writer state is poisoned")
+    }
+
     fn finish(&self) -> Result<WriterResult, String> {
         let (input, join) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self.lock_state()?;
             let input = state.ensure_open().and_then(|()| {
                 if state.output_sender.is_none() {
                     let empty = state.buffered_batches.is_empty();
@@ -326,15 +317,9 @@ impl WriterHandle {
 
 impl Drop for WriterHandle {
     fn drop(&mut self) {
-        let (sender, join) = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (guard.output_sender.take(), guard.output_join.take())
-        };
-        drop(sender);
-        if let Some(join) = join {
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        drop(state.output_sender.take());
+        if let Some(join) = state.output_join.take() {
             let _ = join.join();
         }
     }
@@ -1205,6 +1190,7 @@ fn spawn_writer_thread(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_writer_with_storage_options(
     namespace_target: *const LanceNamespaceCreateTarget,
     path: *const c_char,
@@ -1255,6 +1241,7 @@ pub unsafe extern "C" fn lance_open_writer_with_storage_options(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_uncommitted_writer_with_storage_options(
     dataset: *mut c_void,
     path: *const c_char,
@@ -1648,6 +1635,7 @@ fn open_writer_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_writer_write_batch(writer: *mut c_void, array: *mut c_void) -> i32 {
     match writer_write_batch_inner(writer, array, &HashMap::new()) {
         Ok(()) => {
@@ -1748,6 +1736,7 @@ pub(super) fn parse_batch_source_options(
 /// Write one batch and the source-storage options resolved by DuckDB's secret
 /// lookup for each ingest URI it carries.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_writer_write_batch_with_source_options(
     writer: *mut c_void,
     array: *mut c_void,
@@ -1792,12 +1781,11 @@ fn writer_write_batch_inner(
 
     let handle = unsafe { &*(writer as *const WriterHandle) };
 
-    let raw_array = unsafe { ptr::read(array as *mut RawArrowArray) };
-    unsafe {
-        (*(array as *mut RawArrowArray)).release = None;
-    }
-
-    let ffi_array: arrow::ffi::FFI_ArrowArray = unsafe { std::mem::transmute(raw_array) };
+    // SAFETY: the caller hands off a live, writable ArrowArray. Arrow moves
+    // its release callback to the returned owner and empties the caller's slot.
+    let ffi_array = unsafe { arrow::ffi::FFI_ArrowArray::from_raw(array.cast()) };
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
 
     let array_data =
         unsafe { arrow_array::ffi::from_ffi_and_data_type(ffi_array, handle.data_type.clone()) }
@@ -1816,7 +1804,9 @@ fn writer_write_batch_inner(
                 FfiError::new(ErrorCode::DatasetWriteBatch, format!("record batch: {err}"))
             })?;
 
-    let mut state = handle.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = handle
+        .lock_state()
+        .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))?;
     state
         .ensure_open()
         .and_then(|()| {
@@ -1824,10 +1814,14 @@ fn writer_write_batch_inner(
                 .stage(&handle.input_schema, input_batch, source_options)
                 .map_err(|e| state.fail(e))
         })
-        .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))
+        .map_err(|e| FfiError::new(ErrorCode::DatasetWriteBatch, e))?;
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    Ok(())
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_writer_finish(writer: *mut c_void) -> i32 {
     match writer_finish_inner(writer) {
         Ok(()) => {
@@ -1853,9 +1847,8 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
         .0;
     let (destination, params) = {
         let guard = handle
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock_state()
+            .map_err(|e| FfiError::new(ErrorCode::DatasetWriteFinish, e))?;
         (guard.destination.clone(), guard.params.clone())
     };
     let mut builder = CommitBuilder::new(destination.as_lance_destination())
@@ -1868,6 +1861,8 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
     if let Some(session) = params.session {
         builder = builder.with_session(session);
     }
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
     let outcome = runtime::block_on(builder.execute(*txn));
     if let Some(publication) = &handle.publication {
         let publication = publication.lock().unwrap();
@@ -1895,6 +1890,8 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
     match outcome {
         Ok(Ok(_)) => {
             record_commit();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
             Ok(())
         }
         Ok(Err(err)) => Err(FfiError::new(
@@ -1909,15 +1906,13 @@ fn writer_finish_inner(writer: *mut c_void) -> FfiResult<()> {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_writer_finish_uncommitted(
     writer: *mut c_void,
     out_transaction: *mut *mut c_void,
 ) -> i32 {
     match writer_finish_uncommitted_inner(writer, out_transaction) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
+        Ok(()) => 0,
         Err(err) => {
             set_last_error(err.code, err.message);
             -1
@@ -1929,14 +1924,16 @@ fn writer_finish_uncommitted_inner(
     writer: *mut c_void,
     out_transaction: *mut *mut c_void,
 ) -> FfiResult<()> {
-    if writer.is_null() {
-        return Err(FfiError::new(ErrorCode::InvalidArgument, "writer is null"));
-    }
     if out_transaction.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
             "out_transaction is null",
         ));
+    }
+    // SAFETY: the caller supplies a writable, unowned output slot.
+    unsafe { out_transaction.write_unaligned(ptr::null_mut()) };
+    if writer.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "writer is null"));
     }
 
     let handle = unsafe { &*(writer as *const WriterHandle) };
@@ -1946,18 +1943,87 @@ fn writer_finish_uncommitted_inner(
         .0;
 
     let stable_row_ids = handle
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lock_state()
+        .map_err(|e| FfiError::new(ErrorCode::DatasetWriteFinishUncommitted, e))?
         .params
         .enable_stable_row_ids;
-    unsafe {
-        *out_transaction = UncommittedTransaction::new(*txn)
-            .with_stable_row_ids(stable_row_ids)
-            .into_raw();
-    }
-
+    let pending = UncommittedTransaction::new(*txn).with_stable_row_ids(stable_row_ids);
+    clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    // SAFETY: the validated slot receives sole ownership.
+    unsafe { out_transaction.write_unaligned(pending.into_raw()) };
     Ok(())
+}
+
+/// The three DML begin calls publish the same kind of owning handle.
+pub(super) unsafe fn begin_dml<T>(
+    out: *mut *mut c_void,
+    null_error: &'static str,
+    create: impl FnOnce() -> FfiResult<Box<T>>,
+) -> i32 {
+    if out.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, null_error);
+        return -1;
+    }
+    // SAFETY: the caller provides a writable, unowned slot.
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    match create() {
+        Ok(handle) => {
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: the validated output takes sole ownership of the handle.
+            unsafe { out.write_unaligned(Box::into_raw(handle).cast()) };
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+/// UPDATE and MERGE finish both consume their handle on every path and
+/// return an optional pending transaction. An unchanged dataset needs none.
+pub(super) unsafe fn finish_dml<T>(
+    handle: *mut T,
+    null_error: &'static str,
+    out: *mut *mut c_void,
+    finish: fn(T) -> FfiResult<Option<UncommittedTransaction>>,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: a supplied slot is writable and unowned.
+        unsafe { out.write_unaligned(ptr::null_mut()) };
+    }
+    if handle.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, null_error);
+        return -1;
+    }
+    // SAFETY: the caller transfers the matching Box returned by begin_dml.
+    let handle = unsafe { Box::from_raw(handle) };
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
+    if out.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_transaction is null");
+        return -1;
+    }
+    match finish(*handle) {
+        Ok(pending) => {
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if let Some(txn) = pending {
+                // SAFETY: validated above. The caller owns the transaction.
+                unsafe { out.write_unaligned(txn.into_raw()) };
+            }
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
 }
 
 /// A staged Lance transaction that DuckDB's transaction commits or frees.
@@ -1998,15 +2064,43 @@ impl UncommittedTransaction {
         unsafe { Box::from_raw(transaction as *mut Self) }
     }
 
+    /// Both commit entry points consume the pending write even if the
+    /// destination or its options fail validation.
+    unsafe fn take(transaction: *mut c_void) -> FfiResult<Box<Self>> {
+        if transaction.is_null() {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "transaction is null",
+            ));
+        }
+        // SAFETY: the caller transfers a live transaction from into_raw.
+        let pending = unsafe { Self::from_raw(transaction) };
+        #[cfg(lance_ffi_fault)]
+        super::fault::hit(1);
+        Ok(pending)
+    }
+
     fn execute(self, builder: CommitBuilder<'_>) -> FfiResult<()> {
         let builder = builder.use_stable_row_ids(self.stable_row_ids);
         let builder = match self.affected_rows {
             Some(affected_rows) => builder.with_affected_rows(affected_rows),
             None => builder,
         };
+        #[cfg(lance_ffi_fault)]
+        super::fault::hit(2);
         match runtime::block_on(builder.execute(self.transaction)) {
             Ok(Ok(_)) => {
                 record_commit();
+                #[cfg(lance_ffi_fault)]
+                {
+                    super::fault::hit(3);
+                    if super::fault::triggered(5) {
+                        return Err(FfiError::new(
+                            ErrorCode::DatasetCommitTransaction,
+                            "injected failure after commit",
+                        ));
+                    }
+                }
                 Ok(())
             }
             Ok(Err(err)) => Err(FfiError::new(
@@ -2024,6 +2118,7 @@ impl UncommittedTransaction {
 /// Validates the Arrow schema a writer would open with, so callers can reject
 /// it before changing any catalog state.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_validate_write_schema(schema: *const c_void) -> i32 {
     match validate_write_schema_inner(schema) {
         Ok(()) => {
@@ -2057,6 +2152,7 @@ fn validate_write_schema_inner(schema: *const c_void) -> FfiResult<()> {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_close_writer(writer: *mut c_void) {
     if writer.is_null() {
         return;
@@ -2067,6 +2163,7 @@ pub unsafe extern "C" fn lance_close_writer(writer: *mut c_void) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_commit_transaction_with_storage_options(
     path: *const c_char,
     option_keys: *const *const c_char,
@@ -2102,14 +2199,9 @@ fn commit_transaction_inner(
     session: *mut c_void,
     transaction: *mut c_void,
 ) -> FfiResult<()> {
+    // SAFETY: the caller transfers the transaction on entry.
+    let pending = unsafe { UncommittedTransaction::take(transaction)? };
     let path = unsafe { cstr_to_str(path, "path")? }.to_string();
-    if transaction.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "transaction is null",
-        ));
-    }
-
     if options_len > 0 && (option_keys.is_null() || option_values.is_null()) {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -2153,7 +2245,6 @@ fn commit_transaction_inner(
     }
     let session = unsafe { optional_session_handle(session)? };
 
-    let pending = unsafe { UncommittedTransaction::from_raw(transaction) };
     let mut builder = CommitBuilder::new(path.as_str()).with_store_params(store_params);
     if let Some(session) = session {
         builder = builder.with_session(session);
@@ -2162,6 +2253,7 @@ fn commit_transaction_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_commit_transaction_to_dataset(
     dataset: *mut c_void,
     transaction: *mut c_void,
@@ -2182,15 +2274,8 @@ fn commit_transaction_to_dataset_inner(
     dataset: *mut c_void,
     transaction: *mut c_void,
 ) -> FfiResult<()> {
-    if transaction.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "transaction is null",
-        ));
-    }
-    // SAFETY: the caller transfers the transaction returned by an uncommitted
-    // write. Consume it even if validating the destination fails.
-    let pending = unsafe { UncommittedTransaction::from_raw(transaction) };
+    // SAFETY: the caller transfers the transaction on entry.
+    let pending = unsafe { UncommittedTransaction::take(transaction)? };
     // SAFETY: the pending write retains the dataset cache entry until commit.
     let dataset = unsafe { dataset_handle(dataset)? }.dataset.clone();
     // A Dataset destination reuses its object store, base path, credentials,
@@ -2199,6 +2284,7 @@ fn commit_transaction_to_dataset_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_transaction(transaction: *mut c_void) {
     if transaction.is_null() {
         return;

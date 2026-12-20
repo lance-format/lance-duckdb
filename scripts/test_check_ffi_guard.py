@@ -2,7 +2,7 @@
 
 import unittest
 
-from check_ffi_guard import DEFERRED, HEADER, ROOT, check_sources, read_sources, symbols
+from check_ffi_guard import HEADER, ROOT, check_sources, read_sources, symbols
 
 
 class GuardChecks(unittest.TestCase):
@@ -38,7 +38,7 @@ fn local() {{ let guard = lock(); drop(guard); }}
             ("rust/ffi/mod.rs", "pub(crate) mod guard;", ""),
             ("rust/ffi/mod.rs", "mod stream;", ""),
             ("rust/ffi/mod.rs", "#[cfg(lance_ffi_fault)]", ""),
-            (DEFERRED, "lance_merge_abort", "lance_stream_next"),
+            ("rust/ffi/merge.rs", "(cleanup)", "(fail_stop)"),
             ("rust/error.rs", "FfiPanic = 70", "FfiPanic = 71"),
             ("src/include/lance_common.hpp", "LANCE_FFI_PANIC = 70", "LANCE_FFI_PANIC = 71"),
             (HEADER, 'extern "C" {', 'extern "C" {} {'),

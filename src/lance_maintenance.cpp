@@ -41,11 +41,11 @@ static vector<pair<string, string>> ParseTsvRows(const char *ptr) {
                       LanceFormatErrorSuffix());
   }
 
-  string joined = ptr;
-  lance_free_string(ptr);
+  std::unique_ptr<const char, decltype(&lance_free_string)> owner(
+      ptr, lance_free_string);
 
   vector<pair<string, string>> out;
-  for (auto &line : StringUtil::Split(joined, '\n')) {
+  for (auto &line : StringUtil::Split(owner.get(), '\n')) {
     if (line.empty()) {
       continue;
     }
@@ -81,7 +81,7 @@ struct LanceMaintenanceBindData final : public FunctionData {
   string options_json;
   string index_name;
   Identifier write_catalog;
-  bool destructive_cleanup = false;
+  LanceCleanupMode cleanup_mode = LanceCleanupMode::STANDARD;
 
   unique_ptr<FunctionData> Copy() const override {
     return make_uniq<LanceMaintenanceBindData>(*this);
@@ -233,7 +233,7 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
                                                 : LanceCleanupMode::STANDARD;
   auto data = make_uniq<LanceMaintenanceBindData>(
       target.Reference(), op, std::move(options_json), std::move(index_name));
-  data->destructive_cleanup = mode == LanceCleanupMode::DELETE_UNVERIFIED;
+  data->cleanup_mode = mode;
   if (target.table && mode != LanceCleanupMode::DRY_RUN) {
     data->write_catalog = target.table->ParentCatalog().GetName();
     // Mutate the transaction before DuckDB dispatches parallel pipelines.
@@ -362,22 +362,24 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // whole operation against writers of this dataset identity. COMPACT and
   // OPTIMIZE_INDEX also write data/index files before publishing, so they take
   // the writer side of the same fence.
-  const bool destructive_cleanup = bind_data.destructive_cleanup;
+  const bool destructive_cleanup =
+      bind_data.cleanup_mode == LanceCleanupMode::DELETE_UNVERIFIED;
   const bool writes_files = bind_data.op == LanceMaintenanceOp::COMPACT ||
                             bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
   LanceWriteTicketPtr cleanup_ticket;
   LanceWriteTicketPtr write_ticket;
-  if (destructive_cleanup || writes_files) {
-    auto cache_key =
-        target.table ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
-                     : LanceBuildPathDatasetCacheKey(context, target.path);
+  string cache_key;
+  if (bind_data.cleanup_mode != LanceCleanupMode::DRY_RUN) {
+    cache_key = target.table
+                    ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
+                    : LanceBuildPathDatasetCacheKey(context, target.path);
     if (destructive_cleanup) {
       auto physical_uri = LanceFencePhysicalUriForResolved(context, target);
       LanceFenceTestCleanupArrive(context, physical_uri);
       cleanup_ticket = LanceAcquireCleanupTicket(
           context, cache_key, target.table != nullptr, physical_uri);
       LanceFenceTestCleanupHold(context, physical_uri);
-    } else {
+    } else if (writes_files) {
       write_ticket = LanceAcquireWriteTicket(
           context, cache_key, target.table != nullptr,
           LanceFencePhysicalUriForResolved(context, target));
@@ -385,7 +387,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
   }
 
   string display_uri;
-  void *dataset = target.Open(context, display_uri);
+  LanceDatasetHandle dataset(target.Open(context, display_uri));
   if (!dataset) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
@@ -397,43 +399,47 @@ static void LanceMaintenanceFunc(ClientContext &context,
   LanceInterruptScope interrupt_scope(context);
   switch (bind_data.op) {
   case LanceMaintenanceOp::COMPACT:
-    rc = lance_dataset_compact_files_with_options(dataset, options_ptr,
-                                                  &metrics_ptr);
     op_name = "compact";
+    rc = lance_dataset_compact_files_with_options(dataset.get(), options_ptr,
+                                                  &metrics_ptr);
     break;
   case LanceMaintenanceOp::CLEANUP:
-    rc = lance_dataset_cleanup_old_versions_with_options(dataset, options_ptr,
-                                                         &metrics_ptr);
     op_name = "cleanup";
+    rc = lance_dataset_cleanup_old_versions_with_options(
+        dataset.get(), options_ptr, &metrics_ptr);
     break;
   case LanceMaintenanceOp::AUTO_CLEANUP:
-    rc = lance_dataset_set_auto_cleanup(dataset, options_ptr, &metrics_ptr);
     op_name = options_ptr ? "set_auto_cleanup" : "unset_auto_cleanup";
+    rc = lance_dataset_set_auto_cleanup(dataset.get(), options_ptr,
+                                        &metrics_ptr);
     break;
   case LanceMaintenanceOp::OPTIMIZE_INDEX:
+    op_name = "optimize_index";
     rc = lance_dataset_optimize_index_with_options(
-        dataset,
+        dataset.get(),
         bind_data.index_name.empty() ? nullptr : bind_data.index_name.c_str(),
         options_ptr, &metrics_ptr);
-    op_name = "optimize_index";
     break;
   default:
-    rc = -1;
-    break;
+    throw InternalException("unknown maintenance op");
   }
-  lance_close_dataset(dataset);
-
-  if (rc != 0) {
-    context.BlockingInterruptCheck();
-    throw IOException("Failed to execute Lance maintenance operation '" +
-                      op_name + "' on dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
+  std::unique_ptr<const char, decltype(&lance_free_string)> metrics(
+      metrics_ptr, lance_free_string);
+  const bool dry_run = bind_data.cleanup_mode == LanceCleanupMode::DRY_RUN;
+  string error;
+  if (!dry_run) {
+    error = LanceFinishPublication(context, cache_key, rc);
+  } else if (rc != 0) {
+    error = LanceFormatErrorSuffix();
   }
-
-  string metrics_json = "{}";
-  if (metrics_ptr) {
-    metrics_json = metrics_ptr;
-    lance_free_string(metrics_ptr);
+  if (rc != 0 || !error.empty()) {
+    auto message = "Failed to execute Lance maintenance operation '" + op_name +
+                   "' on dataset: " + display_uri + error;
+    if (dry_run) {
+      context.BlockingInterruptCheck();
+      throw IOException(message);
+    }
+    LanceThrowPublicationError(context, message);
   }
 
   if (target.table && target.table->IsNamespaceBacked()) {
@@ -444,7 +450,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
   }
   output.data[0].Append(Value(op_name));
   output.data[1].Append(Value(display_uri));
-  output.data[2].Append(Value(metrics_json));
+  output.data[2].Append(Value(metrics ? metrics.get() : "{}"));
 }
 
 struct LanceAutoCleanupShowBindData final : public FunctionData {
@@ -518,34 +524,27 @@ LanceShowAutoCleanupInitGlobal(ClientContext &context,
   auto &bind_data = input.bind_data->Cast<LanceAutoCleanupShowBindData>();
   string display_uri;
   auto target = bind_data.dataset_ref.Resolve(context);
-  void *dataset = target.Open(context, display_uri);
+  LanceDatasetHandle dataset(target.Open(context, display_uri));
   if (!dataset) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
   }
 
   vector<pair<string, string>> rows;
-  try {
-    auto all_configs = ParseTsvRows(lance_dataset_list_config(dataset));
-    unordered_map<string, string> configs(all_configs.begin(),
-                                          all_configs.end());
-    const string prefix = "lance.auto_cleanup.";
-    auto enabled = configs.count(prefix + "interval") ||
-                   configs.count(prefix + "policy_interval");
-    rows.emplace_back("enabled", enabled ? "true" : "false");
-    for (auto key :
-         {"interval", "older_than", "retain_versions", "delete_rate_limit",
-          "delete_concurrency", "policy_interval"}) {
-      auto entry = configs.find(prefix + key);
-      if (entry != configs.end()) {
-        rows.emplace_back(key, entry->second);
-      }
+  auto all_configs = ParseTsvRows(lance_dataset_list_config(dataset.get()));
+  unordered_map<string, string> configs(all_configs.begin(), all_configs.end());
+  const string prefix = "lance.auto_cleanup.";
+  auto enabled = configs.count(prefix + "interval") ||
+                 configs.count(prefix + "policy_interval");
+  rows.emplace_back("enabled", enabled ? "true" : "false");
+  for (auto key :
+       {"interval", "older_than", "retain_versions", "delete_rate_limit",
+        "delete_concurrency", "policy_interval"}) {
+    auto entry = configs.find(prefix + key);
+    if (entry != configs.end()) {
+      rows.emplace_back(key, entry->second);
     }
-  } catch (...) {
-    lance_close_dataset(dataset);
-    throw;
   }
-  lance_close_dataset(dataset);
   return make_uniq<LanceAutoCleanupShowGlobalState>(std::move(rows));
 }
 

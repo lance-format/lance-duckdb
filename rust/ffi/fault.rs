@@ -15,6 +15,7 @@ struct Probe {
     nth: u32,
     calls: u32,
     hits: u32,
+    on_hit: Option<extern "C" fn()>,
 }
 
 static PROBE: LazyLock<Mutex<Probe>> = LazyLock::new(Mutex::default);
@@ -24,13 +25,19 @@ thread_local! {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_test_arm(name: *const c_char, stage: u32, nth: u32) {
+pub unsafe extern "C" fn lance_test_arm(
+    name: *const c_char,
+    stage: u32,
+    nth: u32,
+    on_hit: Option<extern "C" fn()>,
+) {
     // SAFETY: the test driver passes a live NUL-terminated symbol name.
     let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap().to_owned();
     *PROBE.lock().unwrap() = Probe {
         name,
         stage,
         nth,
+        on_hit,
         ..Probe::default()
     };
 }
@@ -63,8 +70,8 @@ pub(super) fn enter(name: &'static str) -> Scope {
 }
 
 pub(super) fn before_call(name: &str) {
-    // Namespace probes run after parsing. Creation takes ownership of
-    // callbacks, so inject only after the owner has been established.
+    // These exports inject after parsing or taking ownership of inputs.
+    // An earlier fault would skip the transfer promised by the ABI.
     if !matches!(
         name,
         "lance_dir_namespace_list_tables"
@@ -72,6 +79,11 @@ pub(super) fn before_call(name: &str) {
             | "lance_namespace_list_namespaces"
             | "lance_create_source_session"
             | "lance_create_exec_plan"
+            | "lance_delete_finish_uncommitted"
+            | "lance_update_finish_uncommitted"
+            | "lance_merge_finish_uncommitted"
+            | "lance_commit_transaction_to_dataset"
+            | "lance_commit_transaction_with_storage_options"
     ) {
         hit(1);
     }
@@ -83,7 +95,7 @@ pub(super) fn hit(stage: u32) {
     }
 }
 
-fn triggered(stage: u32) -> bool {
+pub(super) fn triggered(stage: u32) -> bool {
     let Some((name, entry)) = CURRENT.get() else {
         return false;
     };
@@ -97,7 +109,11 @@ fn triggered(stage: u32) -> bool {
         return false;
     }
     probe.hits += 1;
+    let on_hit = probe.on_hit.take();
     drop(probe);
+    if let Some(call) = on_hit {
+        call();
+    }
     let here = thread::current().id();
     assert_eq!(entry, here);
     let _ = writeln!(

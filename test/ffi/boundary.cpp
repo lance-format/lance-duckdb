@@ -14,7 +14,8 @@
 #include <stdexcept>
 
 extern "C" {
-void lance_test_arm(const char *name, uint32_t stage, uint32_t nth);
+void lance_test_arm(const char *name, uint32_t stage, uint32_t nth,
+                    void (*on_hit)() = nullptr);
 uint32_t lance_test_calls();
 uint32_t lance_test_hits();
 bool lance_test_unwind();
@@ -83,6 +84,9 @@ void ExpectSqlPanic(duckdb::Connection &con, const std::string &name,
                 std::string::npos,
         sql + ": expected " + name + " IO failure, got " +
             (result->HasError() ? result->GetError() : "success"));
+  if (!con.IsAutoCommit()) {
+    con.Rollback();
+  }
   Check(Query(con, "SELECT 1") == Names{"1"}, "SELECT 1 after " + sql);
 }
 
@@ -203,6 +207,9 @@ void Rest(const char *endpoint) {
   Check(Query(con, scan) == expected && !lance_debug_get_counters(&after) &&
             after.dataset_open_count == before.dataset_open_count + 1,
         "expected fresh open on namespace retry");
+  ExpectSqlPanic(con, "lance_dataset_namespace_checkout_latest_if_stale", scan,
+                 PUBLISH);
+  Check(Query(con, scan) == expected, "namespace retry after refresh failure");
 
   LanceStringList out{};
   Check(lance_namespace_list_namespaces(endpoint, "unsupported", nullptr,
@@ -500,12 +507,260 @@ void CheckReadSql(const char *root) {
   fail("lance_explain_hybrid_scan_ir", "EXPLAIN " + hybrid);
   fail("lance_create_hybrid_stream_ir", "EXPLAIN ANALYZE " + hybrid, PUBLISH);
 }
+// Each open must catch under its own name, with no URI escaping on failure.
+void CheckOpens(const char *root) {
+  const char *uri = root;
+  ExpectPanic("lance_open_dataset_in_dir_namespace", PUBLISH, [&] {
+    return !lance_open_dataset_in_dir_namespace(root, "alpha", nullptr, nullptr,
+                                                0, &uri) &&
+           !uri;
+  });
+  uri = root;
+  ExpectPanic("lance_open_dataset_in_dir_namespace_with_session", PUBLISH, [&] {
+    return !lance_open_dataset_in_dir_namespace_with_session(
+               root, "alpha", nullptr, nullptr, 0, nullptr, 0, &uri) &&
+           !uri;
+  });
+  uri = root;
+  ExpectPanic("lance_open_dataset_in_namespace", PREPARE, [&] {
+    return !lance_open_dataset_in_namespace(root, "alpha", nullptr, nullptr,
+                                            nullptr, nullptr, &uri) &&
+           !uri;
+  });
+  uri = root;
+  ExpectPanic("lance_open_dataset_in_namespace_with_session", PREPARE, [&] {
+    return !lance_open_dataset_in_namespace_with_session(
+               root, "alpha", nullptr, nullptr, nullptr, nullptr, nullptr,
+               &uri) &&
+           !uri;
+  });
+  uri = root;
+  ExpectPanic("lance_open_namespace_version", PREPARE, [&] {
+    return !lance_open_namespace_version(root, "alpha", nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, 0, nullptr,
+                                         &uri) &&
+           !uri;
+  });
+}
+
+// Both calls transfer the array. Only ingest takes ownership of the schema.
+void CheckArrowInputs() {
+  for (bool ingest : {false, true}) {
+    for (auto stage : {INNER, PREPARE}) {
+      int schemas = 0, arrays = 0;
+      ArrowSchema schema{}, out_schema{};
+      ArrowArray array{}, out_array{};
+      ArrowArrayStream stream{};
+      schema.format = "+s";
+      schema.private_data = &schemas;
+      schema.release = [](ArrowSchema *s) {
+        ++*static_cast<int *>(s->private_data);
+        s->release = nullptr;
+      };
+      const void *buffers[] = {nullptr};
+      array.n_buffers = 1;
+      array.buffers = buffers;
+      array.private_data = &arrays;
+      array.release = [](ArrowArray *a) {
+        ++*static_cast<int *>(a->private_data);
+        a->release = nullptr;
+      };
+      const char *name =
+          ingest ? "lance_blob_ingest_batches" : "lance_blob_inputs_to_binary";
+      ExpectPanic(name, stage, [&] {
+        auto rc = ingest ? lance_blob_ingest_batches(&schema, &array, nullptr,
+                                                     nullptr, nullptr, nullptr,
+                                                     0, 1, nullptr, &stream)
+                         : lance_blob_inputs_to_binary(
+                               &schema, &array, nullptr, nullptr, nullptr,
+                               nullptr, 0, 1, nullptr, &out_schema, &out_array);
+        return rc == -1 && !stream.release && !out_schema.release &&
+               !out_array.release;
+      });
+      Check(arrays == (stage == PREPARE) &&
+                schemas == (ingest && stage == PREPARE),
+            "unexpected Arrow ownership transfer");
+      if (schema.release) {
+        schema.release(&schema);
+      }
+      if (array.release) {
+        array.release(&array);
+      }
+      Check(arrays == 1 && schemas == 1, "Arrow release count");
+    }
+  }
+}
+
+// Interrupt the active query at the publication fault itself, without a timer.
+void CheckInterruptedWrite(duckdb::Connection &con, const std::string &name,
+                           const std::string &sql, bool published = true) {
+  static duckdb::Connection *active;
+  active = &con;
+  lance_test_arm(name.c_str(), PUBLISH, 1, [] { active->Interrupt(); });
+  auto result = con.Query(sql);
+  active = nullptr;
+  CheckHit(name);
+  Check(result->HasError(), "expected interrupt during " + sql);
+  const auto message = result->GetError();
+  // DuckDB wraps non-fatal transaction manager errors at explicit COMMIT.
+  auto type = sql == "COMMIT" ? duckdb::ExceptionType::TRANSACTION
+                              : duckdb::ExceptionType::INTERRUPT;
+  Check(result->GetErrorType() == type &&
+            message.find("Interrupted!") != std::string::npos &&
+            (message.find("Check the dataset version before retrying") !=
+             std::string::npos) == published &&
+            (!published ||
+             message.find(name + " panicked (code=70)") != std::string::npos),
+        sql + ": " + message);
+}
+
+void CheckWrites(const char *root) {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto run = [&](const std::string &sql) { return Query(con, sql); };
+  const auto dir = std::string(root) + "/writes";
+  const auto path = "'" + dir + "/t.lance'";
+  run("SET threads=4");
+  run("ATTACH '" + dir + "' AS w (TYPE LANCE)");
+  run("CREATE TABLE w.t AS SELECT 1 AS id");
+  run("CREATE TABLE w.u AS SELECT 1 AS id");
+  const auto ids = "SELECT id FROM w.t ORDER BY id";
+  auto verify = [&](const Names &expected, int version) {
+    duckdb::Connection other(db);
+    Check(run(ids) == expected &&
+              Query(other, "SELECT id FROM " + path + " ORDER BY id") ==
+                  expected &&
+              Query(other, "SELECT max(version) FROM lance_versions(" + path +
+                               ")") == Names{std::to_string(version)},
+          "unexpected published data or version " + std::to_string(version));
+  };
+  const auto insert = "INSERT INTO w.t VALUES (2)";
+  ExpectSqlPanic(con, "lance_writer_write_batch_with_source_options", insert,
+                 PUBLISH);
+  ExpectSqlPanic(con, "lance_writer_finish_uncommitted", insert, PUBLISH);
+  ExpectSqlPanic(con, "lance_update_finish_uncommitted", "UPDATE w.t SET id=2",
+                 PUBLISH);
+  // A failed sink must stop later batches from using the same handle.
+  run("COPY (SELECT i AS id FROM range(32768) r(i)) TO '" + dir +
+      "/many.lance' (FORMAT lance, max_rows_per_file 2048)");
+  for (auto suffix : {"", " RETURNING id"}) {
+    ExpectSqlPanic(con, "lance_delete_add_rowids",
+                   std::string("DELETE FROM w.many WHERE id%2=0") + suffix,
+                   PREPARE, 2);
+    Check(run("SELECT count(*) FROM w.many") == Names{"32768"},
+          "partial delete");
+  }
+  ExpectSqlPanic(con, "lance_delete_finish_uncommitted",
+                 "DELETE FROM w.t WHERE id=1", INNER);
+  ExpectSqlPanic(con, "lance_merge_finish_uncommitted",
+                 "MERGE INTO w.t USING (SELECT 2 AS id) s ON t.id=s.id WHEN "
+                 "NOT MATCHED THEN INSERT VALUES(s.id)",
+                 PUBLISH);
+  verify({"1"}, 1);
+
+  // Exercise both sides of manifest publication. Only retry a write when
+  // its absence has been established independently.
+  const auto copy =
+      "COPY (SELECT 2 AS id) TO " + path + " (FORMAT lance, mode 'append')";
+  const char *commit = "lance_commit_transaction_with_storage_options";
+  ExpectSqlPanic(con, commit, copy, PREPARE);
+  verify({"1"}, 1);
+  CheckInterruptedWrite(con, commit, copy);
+  verify({"1", "2"}, 2);
+  lance_test_arm(commit, 5, 1);
+  auto error = con.Query(copy);
+  CheckHit(commit);
+  Check(error->HasError() &&
+            error->GetError().find("injected failure after commit") !=
+                std::string::npos,
+        "ordinary post-commit failure lost");
+  verify({"1", "2", "2"}, 3);
+
+  // The second operation fails. The first is durable, and the third must
+  // never run. A new statement must be able to acquire a write ticket.
+  run("BEGIN");
+  run("INSERT INTO w.t VALUES (3)");
+  run("INSERT INTO w.u VALUES (4)");
+  run("INSERT INTO w.t VALUES (5)");
+  lance_debug_reset_counters();
+  lance_test_arm(commit, PREPARE, 2);
+  error = con.Query("COMMIT");
+  CheckHit(commit, 2);
+  LanceDebugCounters counts{};
+  Check(error->HasError() &&
+            error->GetError().find("Previously published writes: 1") !=
+                std::string::npos &&
+            error->GetError().find("panicked (code=70)") != std::string::npos &&
+            !lance_debug_get_counters(&counts) && counts.commit_count == 1,
+        error->HasError() ? error->GetError() : "unexpected commit success");
+  verify({"1", "2", "2", "3"}, 4);
+  Check(run("SELECT id FROM w.u") == Names{"1"}, "second write published");
+  run("BEGIN");
+  run("DELETE FROM w.t WHERE id=2");
+  // Observe the manager's error before DuckDB wraps it for the SQL caller.
+  struct CommitObserver : duckdb::ClientContextState {
+    bool interrupted = false;
+    void TransactionRollback(
+        duckdb::MetaTransaction &, duckdb::ClientContext &,
+        duckdb::optional_ptr<duckdb::ErrorData> error) override {
+      interrupted = error && error->Type() == duckdb::ExceptionType::INTERRUPT;
+    }
+  };
+  auto observer = con.context->registered_state->GetOrCreate<CommitObserver>(
+      "commit_observer");
+  CheckInterruptedWrite(con, "lance_commit_transaction_to_dataset", "COMMIT");
+  Check(observer->interrupted, "transaction manager lost interrupt type");
+  con.context->registered_state->Remove("commit_observer");
+  verify({"1", "3"}, 5);
+
+  const auto create_index = "CREATE INDEX by_id ON w.t (id) USING BTREE";
+  run("BEGIN");
+  ExpectSqlPanic(con, "lance_dataset_create_index", create_index, PUBLISH);
+  CheckInterruptedWrite(con, "lance_dataset_create_index", create_index);
+  Check(run("SHOW INDEXES ON w.t") == Names{"by_id"},
+        "published index missing");
+  ExpectSqlPanic(con, "lance_get_index_list_schema", "SHOW INDEXES ON w.t");
+  CheckInterruptedWrite(con, "lance_dataset_add_columns",
+                        "ALTER TABLE w.t ADD COLUMN n BIGINT");
+  CheckInterruptedWrite(con, "lance_dataset_update_table_metadata",
+                        "COMMENT ON TABLE w.t IS 'changed'");
+  Check(run("SELECT n IS NULL FROM w.t LIMIT 1") == Names{"true"},
+        "stale schema after ALTER");
+  ExpectSqlPanic(con, "lance_dataset_update_field_metadata",
+                 "COMMENT ON COLUMN w.t.id IS 'published'", PUBLISH);
+  Check(run("SELECT comment FROM duckdb_columns() WHERE database_name='w' "
+            "AND table_name='t' AND column_name='id'") == Names{"published"},
+        "stale column comment");
+  ExpectSqlPanic(
+      con, "lance_dataset_cleanup_old_versions_with_options",
+      "VACUUM LANCE w.t WITH (older_than_seconds = 0, dry_run = true)",
+      PUBLISH);
+  CheckInterruptedWrite(
+      con, "lance_dataset_cleanup_old_versions_with_options",
+      "VACUUM LANCE w.t WITH (older_than_seconds = 0, dry_run = true)", false);
+  CheckInterruptedWrite(con, "lance_dataset_set_auto_cleanup",
+                        "ALTER TABLE w.t SET AUTO_CLEANUP WITH (interval = 5, "
+                        "older_than = '1d')");
+  CheckInterruptedWrite(con, "lance_dataset_mutate_tag",
+                        "ALTER TABLE w.t CREATE TAG 'published' AT VERSION 1");
+  CheckInterruptedWrite(
+      con, "lance_dir_namespace_mutate_branch",
+      "ALTER TABLE w.t CREATE BRANCH 'snapshot' AT VERSION 1");
+  Check(run("SHOW MAINTENANCE ON w.t") ==
+            Names{"enabled", "interval", "older_than"},
+        "published maintenance settings missing");
+  ExpectSqlPanic(con, "lance_dir_namespace_drop_table", "DROP TABLE w.u",
+                 PUBLISH);
+  CheckInterruptedWrite(con, "lance_writer_finish",
+                        "CREATE TABLE w.u (id INTEGER)");
+  Check(run("SELECT count(*) FROM w.u") == Names{"0"},
+        "published table missing");
+}
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    Check(argc == 4,
-          "usage: read_boundary <mode> <directory-root> <rest-endpoint>");
+    Check(argc == 4, "usage: boundary <mode> <directory-root> <rest-endpoint>");
     std::string mode = argv[1];
     Check(lance_test_unwind() == (mode != "abort"),
           "archive panic strategy mismatch");
@@ -536,6 +791,9 @@ int main(int argc, char **argv) {
       Local(argv[2]);
       CheckReadAbi(argv[2]);
       CheckReadSql(argv[2]);
+      CheckOpens(argv[2]);
+      CheckArrowInputs();
+      CheckWrites(argv[2]);
     } else if (mode.rfind("lance_", 0) == 0) {
       lance_test_arm(mode.c_str(), INNER, 1);
       if (mode == "lance_last_error_code") {
@@ -560,7 +818,7 @@ int main(int argc, char **argv) {
     }
     return 0;
   } catch (const std::exception &ex) {
-    std::fprintf(stderr, "read_boundary: %s\n", ex.what());
+    std::fprintf(stderr, "boundary: %s\n", ex.what());
     return 1;
   }
 }

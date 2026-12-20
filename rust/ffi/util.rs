@@ -147,12 +147,55 @@ pub(crate) unsafe fn export_string_list_with(
     }
 }
 
-pub(crate) unsafe fn export_string_list(
-    result: FfiResult<Vec<String>>,
-    out: *mut LanceStringList,
+/// Run the operation even when no report was requested. Keep the metrics
+/// and serialized string private until all fallible work has completed.
+/// A non-null output must point to a writable string slot.
+pub(super) unsafe fn export_metrics<T: serde::Serialize>(
+    out: *mut *const c_char,
+    context: &'static str,
+    code: ErrorCode,
+    operation: impl FnOnce() -> FfiResult<T>,
 ) -> i32 {
-    // SAFETY: same `out` contract as `export_string_list_with`.
-    unsafe { export_string_list_with(out, || result) }
+    if out.is_null() {
+        return mutation_status(operation().map(drop));
+    }
+    // SAFETY: the caller provided writable storage.
+    unsafe { ptr::write_unaligned(out, ptr::null()) };
+    let report = operation().and_then(|metrics| {
+        serde_json::to_string(&metrics)
+            .map(to_c_string)
+            .map_err(|err| FfiError::new(code, format!("{context} serialize: {err}")))
+    });
+    match report {
+        Ok(report) => {
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: the slot is initialized empty. The caller frees the string.
+            unsafe { ptr::write_unaligned(out, report.into_raw()) };
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+/// Mutations with no output other than a 0/-1 status share this return path.
+pub(super) fn mutation_status(result: FfiResult<()>) -> i32 {
+    match result {
+        Ok(()) => {
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
+    }
 }
 
 #[no_mangle]
@@ -468,6 +511,31 @@ pub(crate) fn schema_to_ffi_arrow_schema(
 mod tests {
     use super::*;
     use crate::error::lance_last_error_code;
+
+    #[test]
+    fn report_failure_does_not_retry_the_operation() {
+        let mut calls = 0;
+        let mut run = |out| {
+            // SAFETY: out is null or points to the writable slot below.
+            unsafe {
+                export_metrics(out, "test", ErrorCode::DatasetCompactFiles, || {
+                    calls += 1;
+                    // JSON object keys cannot be tuples.
+                    Ok(std::collections::BTreeMap::from([((1, 2), 3)]))
+                })
+            }
+        };
+        let mut out = c"stale".as_ptr();
+        assert_eq!(run(&mut out), -1);
+        assert!(out.is_null());
+        assert_eq!(
+            lance_last_error_code(),
+            ErrorCode::DatasetCompactFiles as i32
+        );
+        assert_eq!(run(ptr::null_mut()), 0);
+        assert_eq!(lance_last_error_code(), 0);
+        assert_eq!(calls, 2);
+    }
 
     fn assert_empty(out: &LanceStringList) {
         assert_eq!(out.count, 0);

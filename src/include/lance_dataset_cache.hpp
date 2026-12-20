@@ -92,6 +92,15 @@ LanceGetDatasetPinnedForWrite(ClientContext &context,
 // Whether the current statement pinned any write target.
 bool LanceHasDatasetPinnedForWrite(ClientContext &context);
 
+// After a publication attempt, invalidate the latest entry even on error.
+// Returns an empty string on success or a diagnostic suffix on failure.
+string LanceFinishPublication(ClientContext &context, const string &cache_key,
+                              int32_t status);
+
+// Preserve the publication diagnostic even when cancellation races the error.
+[[noreturn]] void LanceThrowPublicationError(ClientContext &context,
+                                             const string &message);
+
 void LanceInvalidateDatasetCache(ClientContext &context,
                                  const string &cache_key);
 void LanceInvalidateDatasetCacheForPath(ClientContext &context,
