@@ -3,27 +3,28 @@
 #include "lance_filter_ir.hpp"
 #include "lance_scan_bind_data.hpp"
 
-#include "duckdb/common/exception.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
-#include "duckdb/common/serializer/deserializer.hpp"
-#include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -245,7 +246,8 @@ static string ExecAvgCountName(idx_t agg_idx) {
   return "__lance_avg_count_" + to_string(agg_idx);
 }
 
-static bool TryMapBinaryOp(const BoundFunctionExpression &fn,
+static bool TryMapBinaryOp(ClientContext &context,
+                           const BoundFunctionExpression &fn,
                            ExecIrBinaryOp &out) {
   if (fn.GetChildren().size() != 2) {
     return false;
@@ -263,7 +265,14 @@ static bool TryMapBinaryOp(const BoundFunctionExpression &fn,
     out = ExecIrBinaryOp::MUL;
     return true;
   }
-  if (name == "/" || name == "divide") {
+  if (name == "/") {
+    // Exec IR uses IEEE division. DuckDB can bind / to return NULL or throw
+    // on zero, and divide() is an alias for //.
+    if (!fn.GetReturnType().IsFloating() ||
+        !Settings::Get<IeeeFloatingPointOpsSetting>(context) ||
+        fn.Function().GetErrorMode() != FunctionErrors::CANNOT_ERROR) {
+      return false;
+    }
     out = ExecIrBinaryOp::DIV;
     return true;
   }
@@ -271,7 +280,8 @@ static bool TryMapBinaryOp(const BoundFunctionExpression &fn,
 }
 
 static bool TryEncodeExecExpr(
-    const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
+    ClientContext &context, const LogicalGet &scan_get,
+    const LanceScanBindData &scan_bind,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
     idx_t projection_stack_offset, const Expression &expr, string &out,
     unordered_set<idx_t> &out_col_idxs);
@@ -424,6 +434,12 @@ static bool IsExecIrPushdownableExpr(const Expression &expr) {
   if (expr.HasParameter() || expr.IsVolatile()) {
     return false;
   }
+  if (BoundCastExpression::IsCast(expr)) {
+    auto &cast = expr.Cast<BoundFunctionExpression>();
+    if (BoundCastExpression::IsTryCast(cast)) {
+      return false;
+    }
+  }
   if (!expr.CanThrow()) {
     return true;
   }
@@ -442,7 +458,8 @@ static bool IsExecIrPushdownableExpr(const Expression &expr) {
 }
 
 static bool TryEncodeExecExpr(
-    const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
+    ClientContext &context, const LogicalGet &scan_get,
+    const LanceScanBindData &scan_bind,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
     idx_t projection_stack_offset, const Expression &expr, string &out,
     unordered_set<idx_t> &out_col_idxs) {
@@ -450,6 +467,9 @@ static bool TryEncodeExecExpr(
                               ? projection_stack[projection_stack_offset]
                               : nullptr;
   if (BoundCastExpression::IsCast(expr)) {
+    if (!IsExecIrPushdownableExpr(expr)) {
+      return false;
+    }
     auto &cast = expr.Cast<BoundFunctionExpression>();
     if (!cast.GetChildren()[0]) {
       return false;
@@ -472,7 +492,7 @@ static bool TryEncodeExecExpr(
     WriteU8(out, static_cast<uint8_t>(ExecIrExprTag::CAST));
     WriteBytes(out, reinterpret_cast<const_data_ptr_t>(type_hint.data()),
                type_hint.size());
-    return TryEncodeExecExpr(scan_get, scan_bind, projection_stack,
+    return TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack,
                              projection_stack_offset, *cast.GetChildren()[0],
                              out, out_col_idxs);
   }
@@ -486,7 +506,8 @@ static bool TryEncodeExecExpr(
         return false;
       }
       return TryEncodeExecExpr(
-          scan_get, scan_bind, projection_stack, projection_stack_offset + 1,
+          context, scan_get, scan_bind, projection_stack,
+          projection_stack_offset + 1,
           *(*projection_exprs)[colref.Binding().column_index], out,
           out_col_idxs);
     }
@@ -521,9 +542,10 @@ static bool TryEncodeExecExpr(
     if (projection_exprs && ref.Index() < projection_exprs->size() &&
         (*projection_exprs)[ref.Index()] &&
         (*projection_exprs)[ref.Index()].get() != &expr) {
-      return TryEncodeExecExpr(
-          scan_get, scan_bind, projection_stack, projection_stack_offset + 1,
-          *(*projection_exprs)[ref.Index()], out, out_col_idxs);
+      return TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack,
+                               projection_stack_offset + 1,
+                               *(*projection_exprs)[ref.Index()], out,
+                               out_col_idxs);
     }
 
     auto &column_ids = scan_get.GetColumnIds();
@@ -550,7 +572,7 @@ static bool TryEncodeExecExpr(
   case ExpressionClass::BOUND_FUNCTION: {
     auto &fn = expr.Cast<BoundFunctionExpression>();
     ExecIrBinaryOp bop;
-    if (!TryMapBinaryOp(fn, bop) ||
+    if (!TryMapBinaryOp(context, fn, bop) ||
         IsWrappingExecArithmetic(expr.GetReturnType())) {
       return false;
     }
@@ -584,7 +606,7 @@ static bool TryEncodeExecExpr(
         }
         return TryEncodeLiteral(v, out);
       }
-      return TryEncodeExecExpr(scan_get, scan_bind, projection_stack,
+      return TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack,
                                projection_stack_offset, *child_expr, out,
                                out_col_idxs);
     };
@@ -611,8 +633,6 @@ static bool TryEncodeExecExpr(
       bop = ExecIrBinaryOp::SUB;
     } else if (op_str == "*") {
       bop = ExecIrBinaryOp::MUL;
-    } else if (op_str == "/") {
-      bop = ExecIrBinaryOp::DIV;
     } else {
       return false;
     }
@@ -646,7 +666,7 @@ static bool TryEncodeExecExpr(
         }
         return TryEncodeLiteral(v, out);
       }
-      return TryEncodeExecExpr(scan_get, scan_bind, projection_stack,
+      return TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack,
                                projection_stack_offset, *child_expr, out,
                                out_col_idxs);
     };
@@ -665,8 +685,9 @@ static bool TryEncodeExecExpr(
 }
 
 bool TryEncodeLanceExecIRv1(
-    const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
-    const string &filter_ir_msg, const vector<idx_t> &extra_scan_col_ids,
+    ClientContext &context, const LogicalGet &scan_get,
+    const LanceScanBindData &scan_bind, const string &filter_ir_msg,
+    const vector<idx_t> &extra_scan_col_ids,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
     const LogicalAggregate &aggregate, string &out_exec_ir,
     vector<LanceExecIRAggregate> &out_aggregates) {
@@ -778,8 +799,8 @@ bool TryEncodeLanceExecIRv1(
     string expr_buf;
     unordered_set<idx_t> tmp_idxs;
     tmp_idxs.reserve(4);
-    if (!TryEncodeExecExpr(scan_get, scan_bind, projection_stack, 0, *expr,
-                           expr_buf, tmp_idxs)) {
+    if (!TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack, 0,
+                           *expr, expr_buf, tmp_idxs)) {
       if (ExecIrFailfast()) {
         throw IOException("ExecIR group expr encode failed: " +
                           expr->ToString());
@@ -938,7 +959,7 @@ bool TryEncodeLanceExecIRv1(
       if (!arg_expr) {
         return false;
       }
-      if (!TryEncodeExecExpr(scan_get, scan_bind, projection_stack, 0,
+      if (!TryEncodeExecExpr(context, scan_get, scan_bind, projection_stack, 0,
                              *arg_expr, args_buf, tmp_idxs)) {
         if (ExecIrFailfast()) {
           throw IOException("ExecIR aggregate arg encode failed: " +

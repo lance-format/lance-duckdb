@@ -64,8 +64,9 @@ struct LanceExecIRAggregate {
 //
 // `out_aggregates` describes the aggregates of `aggregate`, in order.
 bool TryEncodeLanceExecIRv1(
-    const LogicalGet &scan_get, const LanceScanBindData &scan_bind,
-    const string &filter_ir_msg, const vector<idx_t> &extra_scan_col_ids,
+    ClientContext &context, const LogicalGet &scan_get,
+    const LanceScanBindData &scan_bind, const string &filter_ir_msg,
+    const vector<idx_t> &extra_scan_col_ids,
     const vector<const vector<unique_ptr<Expression>> *> &projection_stack,
     const LogicalAggregate &aggregate, string &out_exec_ir,
     vector<LanceExecIRAggregate> &out_aggregates);
