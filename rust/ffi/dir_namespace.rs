@@ -20,8 +20,8 @@ use super::session::record_dataset_open;
 use super::source_resolver::activate_source_resolution_for_session;
 use super::types::DatasetHandle;
 use super::util::{
-    cstr_to_str, export_string_list_with, optional_session_handle, slice_from_ptr, to_c_string,
-    FfiError, FfiResult, LanceStringList,
+    cstr_to_str, export_string_list_with, mutation_status, optional_session_handle, slice_from_ptr,
+    to_c_string, FfiError, FfiResult, LanceStringList,
 };
 
 // Use the same locator for statement identity and the subsequent namespace open.
@@ -52,6 +52,7 @@ fn directory_snapshot_root(root: &str, resolve_links: bool) -> String {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_directory_snapshot_root(
     root: *const c_char,
     resolve_links: bool,
@@ -118,6 +119,7 @@ fn snapshot_identity(locator: &str, options: &HashMap<String, String>) -> String
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_snapshot_identity(
     locator: *const c_char,
     option_keys: *const *const c_char,
@@ -319,6 +321,7 @@ fn open_dataset_in_dir_namespace_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace(
     root: *const c_char,
     table_name: *const c_char,
@@ -327,8 +330,9 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace(
     options_len: usize,
     out_table_uri: *mut *const c_char,
 ) -> *mut c_void {
+    // SAFETY: forwards the inputs and optional URI slot without a session.
     unsafe {
-        lance_open_dataset_in_dir_namespace_with_session(
+        open_directory_dataset(
             root,
             table_name,
             option_keys,
@@ -342,7 +346,34 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace_with_session(
+    root: *const c_char,
+    table_name: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    session: *mut c_void,
+    version: u64,
+    out_table_uri: *mut *const c_char,
+) -> *mut c_void {
+    // SAFETY: the caller's input lifetimes and writable output contract are unchanged.
+    unsafe {
+        open_directory_dataset(
+            root,
+            table_name,
+            option_keys,
+            option_values,
+            options_len,
+            session,
+            version,
+            out_table_uri,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_directory_dataset(
     root: *const c_char,
     table_name: *const c_char,
     option_keys: *const *const c_char,
@@ -358,6 +389,8 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace_with_session(
         }
     }
 
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
     match open_dataset_in_dir_namespace_inner(
         root,
         table_name,
@@ -368,14 +401,10 @@ pub unsafe extern "C" fn lance_open_dataset_in_dir_namespace_with_session(
         version,
     ) {
         Ok((handle, table_uri)) => {
-            clear_last_error();
-            if !out_table_uri.is_null() {
-                let uri_c = CString::new(table_uri).unwrap_or_else(|_| to_c_string("invalid uri"));
-                unsafe {
-                    std::ptr::write_unaligned(out_table_uri, uri_c.into_raw() as *const c_char);
-                }
-            }
-            Box::into_raw(Box::new(handle)) as *mut c_void
+            let uri = (!out_table_uri.is_null())
+                .then(|| CString::new(table_uri).unwrap_or_else(|_| to_c_string("invalid uri")));
+            // SAFETY: the URI slot is writable when supplied.
+            unsafe { super::namespace::publish_dataset(Some(handle), uri, out_table_uri) }
         }
         Err(err) => {
             set_last_error(err.code, err.message);
@@ -396,6 +425,7 @@ pub struct LanceBranchChange {
 /// The caller keeps the change and all NUL-terminated strings live for the
 /// call. Both option arrays must contain `options_len` elements.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
     root: *const c_char,
     table_name: *const c_char,
@@ -462,16 +492,7 @@ pub unsafe extern "C" fn lance_dir_namespace_mutate_branch(
         }
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(result)
 }
 
 fn dir_namespace_drop_table_inner(
@@ -513,6 +534,7 @@ fn dir_namespace_drop_table_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dir_namespace_drop_table(
     root: *const c_char,
     table_name: *const c_char,
@@ -520,17 +542,13 @@ pub unsafe extern "C" fn lance_dir_namespace_drop_table(
     option_values: *const *const c_char,
     options_len: usize,
 ) -> i32 {
-    match dir_namespace_drop_table_inner(root, table_name, option_keys, option_values, options_len)
-    {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dir_namespace_drop_table_inner(
+        root,
+        table_name,
+        option_keys,
+        option_values,
+        options_len,
+    ))
 }
 
 #[cfg(test)]

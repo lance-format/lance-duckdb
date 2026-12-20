@@ -887,6 +887,30 @@ void LancePinSnapshot(ClientContext &context, const string &key,
                                                           std::move(snapshot));
 }
 
+string LanceFinishPublication(ClientContext &context, const string &cache_key,
+                              int32_t status) {
+  // A failure can follow a successful manifest write. Never replay it.
+  auto error = status == 0 ? LanceErrorSnapshot{} : LanceTakeError();
+  string cleanup;
+  try {
+    LanceInvalidateDatasetCache(context, cache_key);
+  } catch (const std::exception &ex) {
+    ErrorData error(ex);
+    if (error.Type() == ExceptionType::FATAL ||
+        error.Type() == ExceptionType::INTERNAL) {
+      throw;
+    }
+    cleanup = " (cache invalidation failed: " + error.Message() + ")";
+  }
+  if (status != 0) {
+    return LanceFormatErrorSuffix(error) +
+           ". Publication may have completed. Check the dataset version before "
+           "retrying." +
+           cleanup;
+  }
+  return cleanup.empty() ? string() : " (publication succeeded)" + cleanup;
+}
+
 void LanceInvalidateDatasetCache(ClientContext &context,
                                  const string &cache_key) {
   auto state = context.registered_state->Get<LanceDatasetCacheState>(

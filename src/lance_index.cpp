@@ -1293,14 +1293,15 @@ static void LancePrewarmIndex(ClientContext &context, TableFunctionInput &data,
   LanceInterruptScope interrupt_scope(context);
   if (lance_dataset_prewarm_index(dataset->Handle(), bind.index_name.c_str()) !=
       0) {
+    auto error = LanceTakeError();
     context.BlockingInterruptCheck();
     constexpr int32_t INDEX_NOT_FOUND = 67; // rust/error.rs
-    if (lance_last_error_code() == INDEX_NOT_FOUND) {
+    if (error.code == INDEX_NOT_FOUND) {
       throw CatalogException("Failed to prewarm Lance index" +
-                             LanceFormatErrorSuffix());
+                             LanceFormatErrorSuffix(error));
     }
     throw IOException("Failed to prewarm Lance index" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
@@ -1323,11 +1324,10 @@ static void ExecuteIndexMutation(ClientContext &context,
   if (stage) {
     LanceRejectWriteAfterPendingWrite(context, *table, LanceWriteKind::INDEX);
   }
+  auto cache_key = table ? LanceBuildDatasetCacheKeyForTable(context, *table)
+                         : LanceBuildPathDatasetCacheKey(context, path);
   auto write_ticket = LanceAcquireWriteTicket(
-      context,
-      table ? LanceBuildDatasetCacheKeyForTable(context, *table)
-            : LanceBuildPathDatasetCacheKey(context, path),
-      table != nullptr,
+      context, cache_key, table != nullptr,
       table ? LanceFencePhysicalUriForTable(context, *table)
             : LanceFencePhysicalUriForPath(context, path));
   string uri = path;
@@ -1339,30 +1339,30 @@ static void ExecuteIndexMutation(ClientContext &context,
   }
   auto dataset =
       make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle), uri);
-  void *pending = nullptr;
-  int32_t status;
-  {
-    LanceInterruptScope interrupt_scope(context);
-    status = mutate(handle, stage ? &pending : nullptr);
-    if (status < 0) {
-      context.BlockingInterruptCheck();
-      throw IOException("Failed to %s Lance index%s", operation,
-                        LanceFormatErrorSuffix());
-    }
-  }
-  // An IF [NOT] EXISTS no-op writes nothing: no dataset version, no pending
-  // transaction, no cache invalidation. The fence ticket is released here.
-  if (status > 0) {
+  void *raw = nullptr;
+  LanceInterruptScope interrupt_scope(context);
+  auto status = mutate(handle, stage ? &raw : nullptr);
+  LanceTransaction pending(raw);
+  if (status == 1) {
+    // IF [NOT] EXISTS did not create a version or a pending write.
     return;
   }
   if (stage) {
-    RegisterLancePinnedTransaction(context, *table, std::move(dataset), pending,
-                                   LanceWriteKind::INDEX,
+    if (status != 0 || !pending) {
+      auto error = LanceTakeError();
+      context.BlockingInterruptCheck();
+      throw IOException("Failed to %s Lance index%s", operation,
+                        LanceFormatErrorSuffix(error));
+    }
+    RegisterLancePinnedTransaction(context, *table, std::move(dataset),
+                                   std::move(pending), LanceWriteKind::INDEX,
                                    std::move(write_ticket));
-  } else if (table) {
-    LanceInvalidateDatasetCacheForTable(context, *table);
-  } else {
-    LanceInvalidateDatasetCacheForPath(context, path);
+    return;
+  }
+  auto error = LanceFinishPublication(context, cache_key, status);
+  if (!error.empty()) {
+    context.BlockingInterruptCheck();
+    throw IOException("Failed to %s Lance index%s", operation, error);
   }
 }
 

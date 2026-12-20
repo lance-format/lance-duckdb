@@ -133,36 +133,9 @@ struct UpdateHandle {
     writer: ColumnUpdateWriter,
 }
 
-#[repr(C)]
-struct RawArrowArray {
-    length: i64,
-    null_count: i64,
-    offset: i64,
-    n_buffers: i64,
-    n_children: i64,
-    buffers: *mut *const c_void,
-    children: *mut *mut RawArrowArray,
-    dictionary: *mut RawArrowArray,
-    release: Option<unsafe extern "C" fn(arg1: *mut RawArrowArray)>,
-    private_data: *mut c_void,
-}
-
-#[repr(C)]
-struct RawArrowSchema {
-    format: *const c_char,
-    name: *const c_char,
-    metadata: *const c_char,
-    flags: i64,
-    n_children: i64,
-    children: *mut *mut RawArrowSchema,
-    dictionary: *mut RawArrowSchema,
-    release: Option<unsafe extern "C" fn(arg1: *mut RawArrowSchema)>,
-    private_data: *mut c_void,
-}
-
 pub(super) fn import_struct_batch(
     array: *mut c_void,
-    schema: *mut c_void,
+    schema: *const c_void,
     list_names_from: Option<&ArrowSchema>,
 ) -> FfiResult<RecordBatch> {
     if array.is_null() || schema.is_null() {
@@ -172,18 +145,13 @@ pub(super) fn import_struct_batch(
         ));
     }
 
-    let raw_array = unsafe { ptr::read(array as *mut RawArrowArray) };
-    unsafe {
-        (*(array as *mut RawArrowArray)).release = None;
-    }
-    let ffi_array: arrow::ffi::FFI_ArrowArray = unsafe { std::mem::transmute(raw_array) };
-
-    let raw_schema = unsafe { ptr::read(schema as *mut RawArrowSchema) };
-    unsafe {
-        (*(schema as *mut RawArrowSchema)).release = None;
-    }
-    let ffi_schema: arrow_schema::ffi::FFI_ArrowSchema = unsafe { std::mem::transmute(raw_schema) };
-    let mut arrow_schema = ArrowSchema::try_from(&ffi_schema).map_err(|err| {
+    // SAFETY: the array is transferred, but the caller keeps the schema
+    // alive through conversion. A const schema must retain its release hook.
+    let ffi_array = unsafe { arrow::ffi::FFI_ArrowArray::from_raw(array.cast()) };
+    let ffi_schema = unsafe { &*schema.cast::<arrow::ffi::FFI_ArrowSchema>() };
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(2);
+    let mut arrow_schema = ArrowSchema::try_from(ffi_schema).map_err(|err| {
         FfiError::new(ErrorCode::InvalidArgument, format!("schema import: {err}"))
     })?;
     super::write::reject_variable_width_fixed_size_list(arrow_schema.fields())
@@ -233,6 +201,7 @@ pub(super) fn take_update_batch_fields(batch: &RecordBatch) -> FfiResult<Vec<Str
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_update_begin(
     dataset: *mut c_void,
     ingest_batch_budget: u64,
@@ -240,21 +209,11 @@ pub unsafe extern "C" fn lance_update_begin(
     spill_limit: u64,
     out_update_handle: *mut *mut c_void,
 ) -> i32 {
-    match update_begin_inner(
-        dataset,
-        ingest_batch_budget,
-        spill_directory,
-        spill_limit,
-        out_update_handle,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the caller supplies an empty handle slot.
+    unsafe {
+        super::write::begin_dml(out_update_handle, "out_update_handle is null", || {
+            update_begin_inner(dataset, ingest_batch_budget, spill_directory, spill_limit)
+        })
     }
 }
 
@@ -263,14 +222,7 @@ fn update_begin_inner(
     ingest_batch_budget: u64,
     spill_directory: *const c_char,
     spill_limit: u64,
-    out_update_handle: *mut *mut c_void,
-) -> FfiResult<()> {
-    if out_update_handle.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_update_handle is null",
-        ));
-    }
+) -> FfiResult<Box<UpdateHandle>> {
     let dataset = unsafe { dataset_handle(dataset)? }.dataset.clone();
     let ingest_batch_budget = if ingest_batch_budget == 0 {
         super::blob::DEFAULT_INGEST_BATCH_BUDGET
@@ -295,13 +247,11 @@ fn update_begin_inner(
         ),
         dataset,
     });
-    unsafe {
-        *out_update_handle = Box::into_raw(handle) as *mut c_void;
-    }
-    Ok(())
+    Ok(handle)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_update_add_value_batch(
     update_handle: *mut c_void,
     schema: *mut c_void,
@@ -370,6 +320,7 @@ fn update_add_value_batch_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_update_abort(update_handle: *mut c_void) {
     if update_handle.is_null() {
         return;
@@ -380,41 +331,26 @@ pub unsafe extern "C" fn lance_update_abort(update_handle: *mut c_void) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_update_finish_uncommitted(
     update_handle: *mut c_void,
     out_transaction: *mut *mut c_void,
 ) -> i32 {
-    match update_finish_uncommitted_inner(update_handle, out_transaction) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the caller transfers the matching begin handle.
+    unsafe {
+        super::write::finish_dml(
+            update_handle.cast(),
+            "update_handle is null",
+            out_transaction,
+            update_finish_uncommitted_inner,
+        )
     }
 }
 
 fn update_finish_uncommitted_inner(
-    update_handle: *mut c_void,
-    out_transaction: *mut *mut c_void,
-) -> FfiResult<()> {
-    if update_handle.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "update_handle is null",
-        ));
-    }
-    if out_transaction.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_transaction is null",
-        ));
-    }
-
-    let handle = unsafe { Box::from_raw(update_handle as *mut UpdateHandle) };
-    let UpdateHandle { dataset, writer } = *handle;
+    handle: UpdateHandle,
+) -> FfiResult<Option<UncommittedTransaction>> {
+    let UpdateHandle { dataset, writer } = handle;
     let maybe_txn = match runtime::block_on(async move {
         let (updated_fragments, fields_modified, fragment_offsets) =
             writer.finish(&RoaringTreemap::new()).await?;
@@ -447,15 +383,8 @@ fn update_finish_uncommitted_inner(
         }
     };
 
-    unsafe {
-        *out_transaction = std::ptr::null_mut();
-        if let Some(txn) = maybe_txn {
-            // No affected rows: an update rewrites columns, and Lance would
-            // rebase affected rows as deletions.
-            *out_transaction = UncommittedTransaction::new(txn).into_raw();
-        }
-    }
-    Ok(())
+    // No affected rows: Lance would rebase them as deletions.
+    Ok(maybe_txn.map(UncommittedTransaction::new))
 }
 
 /// Convert one DuckDB-exported write batch into the Lance logical value form
@@ -522,6 +451,7 @@ pub(super) fn convert_blob_batch(
 /// materialized here, before the transaction commits, so the emitted row image
 /// never exposes `LANCE_BLOB_INPUT` descriptors.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_blob_inputs_to_binary(
     schema: *mut c_void,
     array: *mut c_void,
@@ -548,8 +478,15 @@ pub unsafe extern "C" fn lance_blob_inputs_to_binary(
         out_schema,
         out_array,
     ) {
-        Ok(()) => {
+        Ok((schema, array)) => {
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: both validated outputs are distinct and empty.
+            unsafe {
+                ptr::write_unaligned(out_array, array);
+                ptr::write_unaligned(out_schema, schema);
+            }
             0
         }
         Err(err) => {
@@ -572,7 +509,7 @@ fn blob_inputs_to_binary_inner(
     session: *mut c_void,
     out_schema: *mut arrow::ffi::FFI_ArrowSchema,
     out_array: *mut arrow::ffi::FFI_ArrowArray,
-) -> FfiResult<()> {
+) -> FfiResult<(arrow::ffi::FFI_ArrowSchema, arrow::ffi::FFI_ArrowArray)> {
     if out_schema.is_null() || out_array.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -634,11 +571,7 @@ fn blob_inputs_to_binary_inner(
     let exported_array = arrow::ffi::FFI_ArrowArray::new(&data);
     let exported_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(data.data_type())
         .map_err(|err| FfiError::new(ErrorCode::BatchExport, format!("batch export: {err}")))?;
-    unsafe {
-        std::ptr::write_unaligned(out_array, exported_array);
-        std::ptr::write_unaligned(out_schema, exported_schema);
-    }
-    Ok(())
+    Ok((exported_schema, exported_array))
 }
 
 /// Field describing one update value column as the fragment updater expects

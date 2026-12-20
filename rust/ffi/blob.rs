@@ -127,6 +127,7 @@ fn normalize_source_uri(uri: &str) -> Result<String, String> {
 /// opening an object store. DuckDB's admission and secret lookup must use this
 /// resource identity, not the raw URI spelling.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_normalize_source_uri(
     uri: *const c_char,
     out_uri: *mut *const c_char,
@@ -135,6 +136,8 @@ pub unsafe extern "C" fn lance_normalize_source_uri(
         set_last_error(ErrorCode::InvalidArgument, "out_uri is null");
         return -1;
     }
+    // SAFETY: the caller supplies a writable output slot.
+    unsafe { out_uri.write_unaligned(ptr::null()) };
     let uri = match unsafe { cstr_to_str(uri, "uri") } {
         Ok(uri) => uri,
         Err(err) => {
@@ -159,10 +162,11 @@ pub unsafe extern "C" fn lance_normalize_source_uri(
             return -1;
         }
     };
-    unsafe {
-        *out_uri = normalized.into_raw();
-    }
     clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    // SAFETY: the validated slot receives sole ownership.
+    unsafe { out_uri.write_unaligned(normalized.into_raw()) };
     0
 }
 
@@ -875,6 +879,7 @@ pub(crate) fn blob_v2_array_from_bytes(
 /// Each output column contains bytes only where an input ingest must be
 /// replaced. Other union members stay in the original DuckDB vector.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_blob_ingest_batches(
     schema: *mut c_void,
     array: *mut c_void,
@@ -887,14 +892,23 @@ pub unsafe extern "C" fn lance_blob_ingest_batches(
     session: *mut c_void,
     out: *mut arrow::ffi_stream::FFI_ArrowArrayStream,
 ) -> i32 {
-    let result = (|| -> FfiResult<()> {
+    let result = (|| -> FfiResult<_> {
         if out.is_null() {
             return Err(FfiError::new(
                 ErrorCode::InvalidArgument,
                 "ingest stream output is null",
             ));
         }
-        let batch = super::update::import_struct_batch(array, schema, None)?;
+        if schema.is_null() || array.is_null() {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "array/schema is null",
+            ));
+        }
+        // SAFETY: unlike DML's const schemas, this writable schema is transferred.
+        let schema = unsafe { arrow::ffi::FFI_ArrowSchema::from_raw(schema.cast()) };
+        let batch =
+            super::update::import_struct_batch(array, std::ptr::from_ref(&schema).cast(), None)?;
         let options = super::write::parse_batch_source_options(
             source_uris,
             source_uri_keys,
@@ -938,17 +952,17 @@ pub unsafe extern "C" fn lance_blob_ingest_batches(
             arrow_array::RecordBatch::try_new(output_schema.clone(), columns)
         });
         let reader = arrow_array::RecordBatchIterator::new(batches, schema);
-        unsafe {
-            ptr::write(
-                out,
-                arrow::ffi_stream::FFI_ArrowArrayStream::new(Box::new(reader)),
-            )
-        };
-        Ok(())
+        Ok(arrow::ffi_stream::FFI_ArrowArrayStream::new(Box::new(
+            reader,
+        )))
     })();
     match result {
-        Ok(()) => {
+        Ok(stream) => {
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            // SAFETY: the caller provides an empty writable stream.
+            unsafe { out.write_unaligned(stream) };
             0
         }
         Err(e) => {

@@ -63,8 +63,8 @@ pub(super) fn enter(name: &'static str) -> Scope {
 }
 
 pub(super) fn before_call(name: &str) {
-    // Namespace probes run after parsing. Creation takes ownership of
-    // callbacks, so inject only after the owner has been established.
+    // These exports inject after parsing or taking ownership of inputs.
+    // An earlier fault would skip the transfer promised by the ABI.
     if !matches!(
         name,
         "lance_dir_namespace_list_tables"
@@ -72,6 +72,11 @@ pub(super) fn before_call(name: &str) {
             | "lance_namespace_list_namespaces"
             | "lance_create_source_session"
             | "lance_create_exec_plan"
+            | "lance_delete_finish_uncommitted"
+            | "lance_update_finish_uncommitted"
+            | "lance_merge_finish_uncommitted"
+            | "lance_commit_transaction_to_dataset"
+            | "lance_commit_transaction_with_storage_options"
     ) {
         hit(1);
     }
@@ -83,7 +88,7 @@ pub(super) fn hit(stage: u32) {
     }
 }
 
-fn triggered(stage: u32) -> bool {
+pub(super) fn triggered(stage: u32) -> bool {
     let Some((name, entry)) = CURRENT.get() else {
         return false;
     };

@@ -224,6 +224,9 @@ void lance_free_string_list(LanceStringList *list);
 int32_t lance_normalize_source_uri(const char *uri, const char **out_uri);
 
 int64_t lance_dataset_count_rows(void *dataset);
+// DELETE, UPDATE and MERGE finish consume the handle on every return path.
+// Abort only a handle that has not been passed to finish. A successful
+// finish can return a null transaction when there is nothing to publish.
 int32_t lance_delete_begin(void *dataset, void **out_delete_handle);
 int32_t lance_delete_add_rowids(void *delete_handle, const uint64_t *row_ids,
                                 size_t row_ids_len);
@@ -404,16 +407,23 @@ void *lance_open_uncommitted_writer_with_storage_options(
     const char *data_storage_version, int8_t enable_stable_row_ids,
     void *session, const ArrowSchema *schema, const uint8_t *blob_columns,
     size_t blob_columns_len, uint64_t ingest_batch_budget);
+// Input arrays transfer when Rust clears release. The caller releases any
+// still-owned array on return, including on failure. Const schemas are
+// borrowed.
 int32_t lance_writer_write_batch(void *writer, ArrowArray *array);
 int32_t lance_writer_write_batch_with_source_options(
     void *writer, ArrowArray *array, const char **source_uris,
     const char ***source_uri_keys, const char ***source_uri_values,
     const size_t *source_uri_counts, size_t source_uri_count);
+// Both finish operations borrow the writer. Close it once after either
+// outcome. Never retry a failed batch or finish on the same writer.
 int32_t lance_writer_finish(void *writer);
 int32_t lance_writer_finish_uncommitted(void *writer, void **out_transaction);
 void lance_close_writer(void *writer);
 int32_t lance_validate_write_schema(const ArrowSchema *schema);
 
+// Both commits consume a non-null transaction even on validation failure.
+// Only free transactions that have not been handed to a commit.
 int32_t lance_commit_transaction_with_storage_options(
     const char *path, const char **option_keys, const char **option_values,
     size_t options_len, void *session, void *transaction);
@@ -435,6 +445,8 @@ int32_t lance_update_finish_uncommitted(void *update_handle,
                                         void **out_transaction);
 void lance_update_abort(void *update_handle);
 
+// The mutable input schema and array transfer independently via release.
+// The caller owns the output stream only on success.
 int32_t lance_blob_ingest_batches(ArrowSchema *schema, ArrowArray *array,
                                   const char **source_uris,
                                   const char ***source_uri_keys,

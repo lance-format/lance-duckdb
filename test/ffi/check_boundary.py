@@ -41,8 +41,8 @@ def build_drivers():
     (main,) = [i for i, arg in enumerate(link) if arg.endswith("/shell_main.cpp.o")]
     (ffi,) = [i for i, arg in enumerate(link) if arg.endswith("/liblance_duckdb_ffi.a")]
     PRIVATE.mkdir(exist_ok=True)
-    link[main] = str(PRIVATE / "read_boundary.o")
-    source = ROOT / "test/ffi/read_boundary.cpp"
+    link[main] = str(PRIVATE / "boundary.o")
+    source = ROOT / "test/ffi/boundary.cpp"
     defines = [arg for arg in link if arg.startswith("-D")]
     subprocess.run(
         [link[0], *defines, "-std=c++17", "-Iduckdb/src/include", "-Isrc/include", "-c", source, "-o", link[main]],
@@ -59,12 +59,12 @@ def build_drivers():
         cargo = ["cargo", "rustc", "--locked", "--release", "--lib", "--target", TARGET, "--target-dir", target_dir]
         subprocess.run(cargo + ["--", "--cfg", "lance_ffi_fault"], cwd=ROOT, env=env, check=True)
         link[ffi] = str(target_dir / TARGET / "release/liblance_duckdb_ffi.a")
-        link[link.index("-o") + 1] = str(target_dir / "read_boundary")
+        link[link.index("-o") + 1] = str(target_dir / "boundary")
         subprocess.run(link, cwd=BUILD, check=True)
 
 
 def run(mode, root, endpoint=""):
-    exe = PRIVATE / ("abort" if mode == "abort" else "unwind") / "read_boundary"
+    exe = PRIVATE / ("abort" if mode == "abort" else "unwind") / "boundary"
     env = os.environ.copy()
     env.pop("LANCE_EXEC_PUSHDOWN_FAILFAST", None)
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"

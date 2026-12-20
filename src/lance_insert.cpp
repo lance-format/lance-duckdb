@@ -194,14 +194,12 @@ public:
     LanceBatchSourceOptions source_options;
     LanceCollectIngestSourceOptions(context.client, chunk, source_options);
 
-    ArrowArray array;
-    memset(&array, 0, sizeof(array));
-    ArrowConverter::ToArrowArray(chunk, &array, props, extension_type_cast);
+    ArrowArrayWrapper array;
+    ArrowConverter::ToArrowArray(chunk, &array.arrow_array, props,
+                                 extension_type_cast);
 
-    auto rc = LanceWriteBlobBatch(gstate.writer, &array, source_options);
-    if (array.release) {
-      array.release(&array);
-    }
+    auto rc =
+        LanceWriteBlobBatch(gstate.writer, &array.arrow_array, source_options);
     if (rc != 0) {
       throw IOException("Failed to write to Lance dataset" +
                         LanceFormatErrorSuffix());
@@ -217,20 +215,22 @@ public:
   SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &context,
                             OperatorSinkFinalizeInput &input) const override {
     auto &gstate = input.global_state.Cast<LanceInsertGlobalState>();
-    void *txn = nullptr;
+    LanceTransaction txn;
 
     {
       lock_guard<mutex> guard(gstate.lock);
       if (!gstate.writer) {
         return SinkFinalizeType::READY;
       }
-      auto rc = lance_writer_finish_uncommitted(gstate.writer, &txn);
-      lance_close_writer(gstate.writer);
-      gstate.writer = nullptr;
+      void *raw = nullptr;
+      auto rc = lance_writer_finish_uncommitted(gstate.writer, &raw);
+      txn.reset(raw);
       if (rc != 0 || !txn) {
         throw IOException("Failed to finalize Lance append transaction" +
                           LanceFormatErrorSuffix());
       }
+      lance_close_writer(gstate.writer);
+      gstate.writer = nullptr;
     }
 
     // Keep cleanup fenced until the pending transaction takes the write ticket.
@@ -238,13 +238,13 @@ public:
 
     if (gstate.dataset) {
       RegisterLancePinnedTransaction(context, table, std::move(gstate.dataset),
-                                     txn, LanceWriteKind::APPEND,
+                                     std::move(txn), LanceWriteKind::APPEND,
                                      std::move(gstate.write_ticket));
     } else {
-      RegisterLancePendingAppend(context, table, std::move(gstate.open_path),
-                                 std::move(gstate.option_keys),
-                                 std::move(gstate.option_values), txn,
-                                 std::move(gstate.write_ticket));
+      RegisterLancePendingAppend(
+          context, table, std::move(gstate.open_path),
+          std::move(gstate.option_keys), std::move(gstate.option_values),
+          std::move(txn), std::move(gstate.write_ticket));
     }
     return SinkFinalizeType::READY;
   }
