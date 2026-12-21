@@ -19,6 +19,7 @@ use super::util::{
 /// call this at bind time, so every search path rejects such a value the same
 /// way.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_normalize_distance_type(
     distance_type: *const c_char,
 ) -> *const c_char {
@@ -39,6 +40,7 @@ pub unsafe extern "C" fn lance_normalize_distance_type(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_knn_schema(
     dataset: *mut c_void,
     vector_column: *const c_char,
@@ -131,6 +133,7 @@ fn get_knn_schema_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_knn_stream_ir(
     dataset: *mut c_void,
     vector_column: *const c_char,
@@ -274,6 +277,7 @@ fn create_knn_stream_ir_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_explain_knn_scan_ir(
     dataset: *mut c_void,
     vector_column: *const c_char,

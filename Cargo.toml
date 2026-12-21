@@ -5,6 +5,9 @@ version = "0.1.0"
 publish = false
 edition = "2021"
 
+[workspace]
+members = ["ffi_guard_macros"]
+
 [lib]
 name = "lance_duckdb_ffi"
 crate-type = ["staticlib"]
@@ -18,7 +21,11 @@ panic = "abort"
 [profile.dev]
 panic = "abort"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(lance_ffi_fault)'] }
+
 [dependencies]
+ffi_guard_macros = { path = "ffi_guard_macros" }
 
 # Lance and Arrow dependencies - using compatible versions
 lance = { version = "15.0.0", default-features = false, features = ["aws", "azure", "gcp", "oss", "huggingface", "tencent"] }

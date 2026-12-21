@@ -37,8 +37,28 @@ jobs:
         with:
           components: rustfmt
       - name: Check Rust formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
+      - name: Check FFI coverage and guard policies
+        run: |
+          python3 scripts/check_ffi_guard.py
+          python3 scripts/test_check_ffi_guard.py
+          cargo test --locked -p ffi_guard_macros
       - name: Install Rust build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
       - name: Test Rust FFI and namespace behavior
         run: cargo test --locked --lib
+      - name: Report engine semantics
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/semantics.log"
+          cargo test --locked --lib engine_semantics -- --show-output | tee "$log"
+          for fixture in test/data/semantics/*.tsv; do
+            family=$(basename "$fixture" .tsv)
+            test -s "test/sql/engine_semantics_$family.test"
+            if [[ $(grep -Fc "semantics $family cases=" "$log") != 1 ]]; then
+              echo "::error::Expected one $family semantics report"
+              exit 1
+            fi
+          done
+          echo '### Arrow and DataFusion compared with DuckDB fixtures' >> "$GITHUB_STEP_SUMMARY"
+          sed -n 's/^semantics /    /p' "$log" >> "$GITHUB_STEP_SUMMARY"

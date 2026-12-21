@@ -121,6 +121,8 @@ def main() -> None:
         swapped = False
         managed_flip = False
         casepair_exists = True
+        drop_result = (200, {})
+        drop_requests = []
         # The physical table sees v2 while the namespace can reach v3 at its
         # registered manifest path. Describes always return the same table URI.
         authority_table = Path(tmp) / "authority.lance"
@@ -196,6 +198,11 @@ def main() -> None:
                     response = {"location": dataset_b if swapped else dataset_a}
                 elif "/default$SWAPPING/" in path and path.endswith("/describe"):
                     status, response = 404, {"code": 4, "error": "table not found"}
+                elif path == "/v1/table/default$drop_race/describe":
+                    response = {"location": dataset_b, "managed_versioning": False}
+                elif path == "/v1/table/default$drop_race/drop":
+                    drop_requests.append(path)
+                    status, response = drop_result
                 elif "/default$CasePair/" in path and path.endswith("/drop"):
                     casepair_exists = False
                     response = {}
@@ -310,6 +317,22 @@ def main() -> None:
 
             load = f"LOAD '{args.extension}'; "
             attach = load + mount("ns")
+
+            # The table resolves at binding, but another client can drop it
+            # before the REST request arrives.
+            for if_exists, status, code, expected_error in (
+                (True, 404, 4, None),
+                (False, 404, 4, "drop race: table not found"),
+                (True, 404, 1, "drop race: namespace not found"),
+                (True, 403, 15, "drop race: permission denied"),
+                (True, 200, None, None),
+            ):
+                messages = {4: "table not found", 1: "namespace not found", 15: "permission denied"}
+                drop_result = (status, {"code": code, "error": f"drop race: {messages[code]}"} if code else {})
+                drop_requests.clear()
+                sql = "DROP TABLE " + ("IF EXISTS " if if_exists else "") + "ns.main.drop_race"
+                duckdb(attach + sql, expected_error=expected_error)
+                assert drop_requests == ["/v1/table/default$drop_race/drop"], drop_requests
 
             def blob_query(version, selector, target="ns.main.media", offset=7):
                 return (

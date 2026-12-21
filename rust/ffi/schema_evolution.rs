@@ -27,8 +27,8 @@ use super::blob::{
     version_supports_blob_v2,
 };
 use super::util::{
-    canonicalize_lance_field_path, cstr_to_str, optional_cstr_array, to_c_string, FfiError,
-    FfiResult,
+    canonicalize_lance_field_path, cstr_to_str, export_metrics, mutation_status,
+    optional_cstr_array, to_c_string, FfiError, FfiResult,
 };
 
 /// Reject casts that silently replace a valid value with NULL.
@@ -397,26 +397,6 @@ fn parse_cleanup_options_json(
     })
 }
 
-fn write_metrics_json<T: Serialize>(
-    value: &T,
-    out_metrics_json: *mut *const c_char,
-    context: &'static str,
-    code: ErrorCode,
-) -> FfiResult<()> {
-    if out_metrics_json.is_null() {
-        return Ok(());
-    }
-    let payload = serde_json::to_string(value)
-        .map_err(|err| FfiError::new(code, format!("{context} serialize: {err}")))?;
-    unsafe {
-        ptr::write_unaligned(
-            out_metrics_json,
-            to_c_string(payload).into_raw() as *const c_char,
-        );
-    }
-    Ok(())
-}
-
 fn parse_arrow_schema(schema: *const c_void, what: &'static str) -> FfiResult<Arc<ArrowSchema>> {
     if schema.is_null() {
         return Err(FfiError::new(
@@ -439,6 +419,7 @@ fn parse_arrow_schema(schema: *const c_void, what: &'static str) -> FfiResult<Ar
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_add_columns(
     dataset: *mut c_void,
     new_columns_schema: *const c_void,
@@ -448,7 +429,7 @@ pub unsafe extern "C" fn lance_dataset_add_columns(
     blob_columns: *const u8,
     blob_columns_len: usize,
 ) -> i32 {
-    match dataset_add_columns_inner(
+    mutation_status(dataset_add_columns_inner(
         dataset,
         new_columns_schema,
         expressions,
@@ -456,16 +437,7 @@ pub unsafe extern "C" fn lance_dataset_add_columns(
         batch_size,
         blob_columns,
         blob_columns_len,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    ))
 }
 
 fn dataset_add_columns_inner(
@@ -668,21 +640,13 @@ fn dataset_add_columns_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_drop_columns(
     dataset: *mut c_void,
     columns: *const *const c_char,
     columns_len: usize,
 ) -> i32 {
-    match dataset_drop_columns_inner(dataset, columns, columns_len) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_drop_columns_inner(dataset, columns, columns_len))
 }
 
 fn dataset_drop_columns_inner(
@@ -712,21 +676,13 @@ fn dataset_drop_columns_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_alter_columns_rename(
     dataset: *mut c_void,
     path: *const c_char,
     new_name: *const c_char,
 ) -> i32 {
-    match dataset_alter_columns_rename_inner(dataset, path, new_name) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_alter_columns_rename_inner(dataset, path, new_name))
 }
 
 fn dataset_alter_columns_rename_inner(
@@ -751,21 +707,17 @@ fn dataset_alter_columns_rename_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_alter_columns_set_nullable(
     dataset: *mut c_void,
     path: *const c_char,
     nullable: u8,
 ) -> i32 {
-    match dataset_alter_columns_set_nullable_inner(dataset, path, nullable != 0) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_alter_columns_set_nullable_inner(
+        dataset,
+        path,
+        nullable != 0,
+    ))
 }
 
 fn dataset_alter_columns_set_nullable_inner(
@@ -789,21 +741,17 @@ fn dataset_alter_columns_set_nullable_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_alter_columns_cast(
     dataset: *mut c_void,
     path: *const c_char,
     new_type_schema: *const c_void,
 ) -> i32 {
-    match dataset_alter_columns_cast_inner(dataset, path, new_type_schema) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_alter_columns_cast_inner(
+        dataset,
+        path,
+        new_type_schema,
+    ))
 }
 
 fn dataset_alter_columns_cast_inner(
@@ -850,21 +798,13 @@ fn dataset_alter_columns_cast_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_update_table_metadata(
     dataset: *mut c_void,
     key: *const c_char,
     value: *const c_char,
 ) -> i32 {
-    match dataset_update_table_metadata_inner(dataset, key, value) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_update_table_metadata_inner(dataset, key, value))
 }
 
 fn dataset_update_table_metadata_inner(
@@ -910,12 +850,13 @@ struct AutoCleanupOptions {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
     dataset: *mut c_void,
     options_json: *const c_char,
     out_metrics: *mut *const c_char,
 ) -> i32 {
-    let result = (|| -> FfiResult<()> {
+    let update = || {
         let mut ds = (*unsafe { super::util::dataset_handle(dataset)? }.dataset).clone();
         // A native retention-rule scheduler shares the delete budgets with this
         // policy. Removing its budgets would leave scheduled cleanup unthrottled.
@@ -1013,30 +954,24 @@ pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
                 )
             })?;
         #[derive(Serialize)]
-        struct Metrics<'a> {
+        struct Metrics {
             enabled: bool,
             #[serde(flatten)]
-            options: Option<&'a AutoCleanupOptions>,
+            options: Option<AutoCleanupOptions>,
         }
-        write_metrics_json(
-            &Metrics {
-                enabled,
-                options: enabled.then_some(&config),
-            },
+        Ok(Metrics {
+            enabled,
+            options: enabled.then_some(config),
+        })
+    };
+    // SAFETY: the optional report slot is writable for this call.
+    unsafe {
+        export_metrics(
             out_metrics,
             "AUTO_CLEANUP metrics",
             ErrorCode::DatasetUpdateConfig,
+            update,
         )
-    })();
-    match result {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
     }
 }
 
@@ -1079,6 +1014,7 @@ unsafe fn free_utf8_bytes(ptr: *const c_char, len: usize) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_update_config_batch(
     dataset: *mut c_void,
     keys: *const *const c_char,
@@ -1087,16 +1023,9 @@ pub unsafe extern "C" fn lance_dataset_update_config_batch(
     value_lens: *const usize,
     len: usize,
 ) -> i32 {
-    match dataset_update_config_batch_inner(dataset, keys, key_lens, values, value_lens, len) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_update_config_batch_inner(
+        dataset, keys, key_lens, values, value_lens, len,
+    ))
 }
 
 fn dataset_update_config_batch_inner(
@@ -1176,21 +1105,13 @@ fn dataset_update_config_batch_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_update_schema_metadata(
     dataset: *mut c_void,
     key: *const c_char,
     value: *const c_char,
 ) -> i32 {
-    match dataset_update_schema_metadata_inner(dataset, key, value) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_update_schema_metadata_inner(dataset, key, value))
 }
 
 fn dataset_update_schema_metadata_inner(
@@ -1223,22 +1144,16 @@ fn dataset_update_schema_metadata_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_update_field_metadata(
     dataset: *mut c_void,
     field_path: *const c_char,
     key: *const c_char,
     value: *const c_char,
 ) -> i32 {
-    match dataset_update_field_metadata_inner(dataset, field_path, key, value) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_update_field_metadata_inner(
+        dataset, field_path, key, value,
+    ))
 }
 
 fn dataset_update_field_metadata_inner(
@@ -1282,58 +1197,39 @@ fn dataset_update_field_metadata_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_compact_files(dataset: *mut c_void) -> i32 {
-    match dataset_compact_files_with_options_inner(dataset, ptr::null(), ptr::null_mut()) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_compact_files_with_options_inner(dataset, ptr::null()).map(drop))
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_compact_files_with_options(
     dataset: *mut c_void,
     options_json: *const c_char,
     out_metrics_json: *mut *const c_char,
 ) -> i32 {
-    if !out_metrics_json.is_null() {
-        unsafe {
-            ptr::write_unaligned(out_metrics_json, ptr::null());
-        }
-    }
-    match dataset_compact_files_with_options_inner(dataset, options_json, out_metrics_json) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the optional report slot is writable for this call.
+    unsafe {
+        export_metrics(
+            out_metrics_json,
+            "compact_files metrics_json",
+            ErrorCode::DatasetCompactFiles,
+            || dataset_compact_files_with_options_inner(dataset, options_json),
+        )
     }
 }
 
 fn dataset_compact_files_with_options_inner(
     dataset: *mut c_void,
     options_json: *const c_char,
-    out_metrics_json: *mut *const c_char,
-) -> FfiResult<()> {
+) -> FfiResult<impl Serialize> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let mut ds = (*handle.dataset).clone();
     let options = parse_compaction_options_json(options_json)?;
 
     match runtime::block_on(compact_files(&mut ds, options, None)) {
-        Ok(Ok(metrics)) => write_metrics_json(
-            &metrics,
-            out_metrics_json,
-            "compact_files metrics_json",
-            ErrorCode::DatasetCompactFiles,
-        ),
+        Ok(Ok(metrics)) => Ok(metrics),
         Ok(Err(err)) => Err(FfiError::new(
             ErrorCode::DatasetCompactFiles,
             format!("dataset compact_files: {err}"),
@@ -1343,6 +1239,7 @@ fn dataset_compact_files_with_options_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_cleanup_old_versions(
     dataset: *mut c_void,
     older_than_seconds: i64,
@@ -1353,49 +1250,36 @@ pub unsafe extern "C" fn lance_dataset_cleanup_old_versions(
         delete_unverified: delete_unverified != 0,
         ..Default::default()
     };
-    match dataset_cleanup_old_versions_with_options_struct(dataset, options, ptr::null_mut()) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_cleanup_old_versions_with_options_struct(dataset, options).map(drop))
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_cleanup_old_versions_with_options(
     dataset: *mut c_void,
     options_json: *const c_char,
     out_metrics_json: *mut *const c_char,
 ) -> i32 {
-    if !out_metrics_json.is_null() {
-        unsafe {
-            ptr::write_unaligned(out_metrics_json, ptr::null());
-        }
-    }
-    let result = parse_cleanup_options_json(options_json).and_then(|options| {
-        dataset_cleanup_old_versions_with_options_struct(dataset, options, out_metrics_json)
-    });
-    match result {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the optional report slot is writable for this call.
+    unsafe {
+        export_metrics(
+            out_metrics_json,
+            "cleanup_old_versions metrics_json",
+            ErrorCode::DatasetCleanupOldVersions,
+            || {
+                dataset_cleanup_old_versions_with_options_struct(
+                    dataset,
+                    parse_cleanup_options_json(options_json)?,
+                )
+            },
+        )
     }
 }
 
 fn dataset_cleanup_old_versions_with_options_struct(
     dataset: *mut c_void,
     options: CleanupOldVersionsOptionsInput,
-    out_metrics_json: *mut *const c_char,
-) -> FfiResult<()> {
+) -> FfiResult<impl Serialize> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let ds = &handle.dataset;
     let mut builder = CleanupPolicyBuilder::default()
@@ -1460,12 +1344,7 @@ fn dataset_cleanup_old_versions_with_options_struct(
         })))
     });
     match result {
-        Ok(Ok(metrics)) => write_metrics_json(
-            &metrics,
-            out_metrics_json,
-            "cleanup_old_versions metrics_json",
-            ErrorCode::DatasetCleanupOldVersions,
-        ),
+        Ok(Ok(metrics)) => Ok(metrics),
         Ok(Err(err)) => Err(FfiError::new(
             ErrorCode::DatasetCleanupOldVersions,
             format!("dataset cleanup_old_versions: {err}"),
@@ -1476,13 +1355,26 @@ fn dataset_cleanup_old_versions_with_options_struct(
 
 #[repr(C)]
 pub struct LanceConfigEntry {
-    pub key: *const c_char,
-    pub key_len: usize,
-    pub value: *const c_char,
-    pub value_len: usize,
+    key: *const c_char,
+    key_len: usize,
+    value: *const c_char,
+    value_len: usize,
+}
+
+// An entry owns both buffers while the list is being assembled and after
+// publication. This also covers failure between the two allocations.
+impl Drop for LanceConfigEntry {
+    fn drop(&mut self) {
+        // SAFETY: each field is empty or came from alloc_utf8_bytes.
+        unsafe {
+            free_utf8_bytes(self.key, self.key_len);
+            free_utf8_bytes(self.value, self.value_len);
+        }
+    }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_config_entries(
     dataset: *mut c_void,
     out_entries: *mut *mut LanceConfigEntry,
@@ -1501,8 +1393,18 @@ pub unsafe extern "C" fn lance_dataset_list_config_entries(
         }
     }
     match dataset_list_config_entries_inner(dataset, out_entries, out_len) {
-        Ok(()) => {
+        Ok(entries) => {
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if !entries.is_empty() {
+                let len = entries.len();
+                // SAFETY: both outputs were checked and initialized empty.
+                unsafe {
+                    ptr::write_unaligned(out_entries, Box::into_raw(entries).cast());
+                    ptr::write_unaligned(out_len, len);
+                }
+            }
             0
         }
         Err(err) => {
@@ -1516,7 +1418,7 @@ fn dataset_list_config_entries_inner(
     dataset: *mut c_void,
     out_entries: *mut *mut LanceConfigEntry,
     out_len: *mut usize,
-) -> FfiResult<()> {
+) -> FfiResult<Box<[LanceConfigEntry]>> {
     if out_entries.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -1537,60 +1439,37 @@ fn dataset_list_config_entries_inner(
         .collect();
     pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    if pairs.is_empty() {
-        // SAFETY: `out_entries` and `out_len` are verified non-null above.
-        unsafe {
-            ptr::write_unaligned(out_entries, ptr::null_mut());
-            ptr::write_unaligned(out_len, 0);
+    let mut entries = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        let (key, key_len) = alloc_utf8_bytes(k);
+        let mut entry = LanceConfigEntry {
+            key,
+            key_len,
+            value: ptr::null(),
+            value_len: 0,
+        };
+        #[cfg(lance_ffi_fault)]
+        if entries.is_empty() {
+            super::fault::hit(2);
         }
-        return Ok(());
+        (entry.value, entry.value_len) = alloc_utf8_bytes(v);
+        entries.push(entry);
     }
-
-    let entries: Vec<LanceConfigEntry> = pairs
-        .into_iter()
-        .map(|(k, v)| {
-            let (key, key_len) = alloc_utf8_bytes(k);
-            let (value, value_len) = alloc_utf8_bytes(v);
-            LanceConfigEntry {
-                key,
-                key_len,
-                value,
-                value_len,
-            }
-        })
-        .collect();
-
-    let mut boxed = entries.into_boxed_slice();
-    let len = boxed.len();
-    let data = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-
-    // SAFETY: `out_entries` and `out_len` are verified non-null above.
-    unsafe {
-        ptr::write_unaligned(out_entries, data);
-        ptr::write_unaligned(out_len, len);
-    }
-    Ok(())
+    Ok(entries.into_boxed_slice())
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_config_entries(ptr: *mut LanceConfigEntry, len: usize) {
     if ptr.is_null() {
         return;
     }
     // SAFETY: `ptr` and `len` were produced by `lance_dataset_list_config_entries`.
-    unsafe {
-        let slice = std::slice::from_raw_parts_mut(ptr, len);
-        for entry in slice.iter() {
-            free_utf8_bytes(entry.key, entry.key_len);
-            free_utf8_bytes(entry.value, entry.value_len);
-        }
-        let boxed = Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len));
-        drop(boxed);
-    }
+    unsafe { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len))) };
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_config(dataset: *mut c_void) -> *const c_char {
     match dataset_list_kv_inner(dataset, "config") {
         Ok(s) => {
@@ -1605,11 +1484,16 @@ pub unsafe extern "C" fn lance_dataset_list_config(dataset: *mut c_void) -> *con
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_dataset_list_table_metadata(dataset: *mut c_void) -> *const c_char {
-    match dataset_list_kv_inner(dataset, "metadata") {
-        Ok(s) => {
+#[ffi_guard_macros::ffi_guard]
+pub unsafe extern "C" fn lance_dataset_get_table_metadata(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> *const c_char {
+    match dataset_get_table_metadata_inner(dataset, key, out_len) {
+        Ok(value) => {
             clear_last_error();
-            to_c_string(s).into_raw()
+            value
         }
         Err(err) => {
             set_last_error(err.code, err.message);
@@ -1618,7 +1502,31 @@ pub unsafe extern "C" fn lance_dataset_list_table_metadata(dataset: *mut c_void)
     }
 }
 
+fn dataset_get_table_metadata_inner(
+    dataset: *mut c_void,
+    key: *const c_char,
+    out_len: *mut usize,
+) -> FfiResult<*const c_char> {
+    if out_len.is_null() {
+        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
+    }
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, 0) };
+    // SAFETY: The caller provides a live dataset handle.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    // SAFETY: The caller keeps the NUL-terminated key valid for this call.
+    let key = unsafe { cstr_to_str(key, "key")? };
+    let Some(value) = handle.dataset.metadata().get(key) else {
+        return Ok(ptr::null());
+    };
+    // SAFETY: The caller provides a writable length slot.
+    unsafe { ptr::write_unaligned(out_len, value.len()) };
+    // The handle owns the value. A present but empty value is still non-null.
+    Ok(value.as_ptr().cast())
+}
+
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_schema_metadata(dataset: *mut c_void) -> *const c_char {
     match dataset_list_kv_inner(dataset, "schema_metadata") {
         Ok(s) => {
@@ -1633,6 +1541,7 @@ pub unsafe extern "C" fn lance_dataset_list_schema_metadata(dataset: *mut c_void
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_field_metadata(
     dataset: *mut c_void,
     field_path: *const c_char,
@@ -1687,14 +1596,6 @@ fn dataset_list_kv_inner(dataset: *mut c_void, which: &'static str) -> FfiResult
                 out.push('\n');
             }
         }
-        "metadata" => {
-            for (k, v) in ds.metadata().iter() {
-                out.push_str(k);
-                out.push('\t');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
         "schema_metadata" => {
             for (k, v) in ds.schema().metadata.iter() {
                 out.push_str(k);
@@ -1710,6 +1611,7 @@ fn dataset_list_kv_inner(dataset: *mut c_void, which: &'static str) -> FfiResult
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_indices(dataset: *mut c_void) -> *const c_char {
     match dataset_list_indices_inner(dataset) {
         Ok(s) => {
@@ -1756,22 +1658,19 @@ fn dataset_list_indices_inner(dataset: *mut c_void) -> FfiResult<String> {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_create_scalar_index(
     dataset: *mut c_void,
     column: *const c_char,
     index_name: *const c_char,
     replace: u8,
 ) -> i32 {
-    match dataset_create_scalar_index_inner(dataset, column, index_name, replace != 0) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    mutation_status(dataset_create_scalar_index_inner(
+        dataset,
+        column,
+        index_name,
+        replace != 0,
+    ))
 }
 
 fn dataset_create_scalar_index_inner(
@@ -1809,6 +1708,8 @@ mod tests {
     use chrono::TimeZone;
     use std::ffi::CString;
 
+    use crate::error::lance_last_error_code;
+
     #[test]
     fn sql_auto_cleanup_preserves_a_native_retention_schedule() {
         use crate::ffi::types::DatasetHandle;
@@ -1840,10 +1741,13 @@ mod tests {
         let ptr = (&mut handle as *mut DatasetHandle).cast();
         let settings = CString::new(r#"{"interval":1,"older_than":"1h"}"#).unwrap();
         for options in [settings.as_ptr(), ptr::null()] {
+            let mut metrics = settings.as_ptr();
+            // SAFETY: the dataset and options stay live, and the slot is writable.
             assert_eq!(
-                unsafe { lance_dataset_set_auto_cleanup(ptr, options, ptr::null_mut()) },
+                unsafe { lance_dataset_set_auto_cleanup(ptr, options, &mut metrics) },
                 -1
             );
+            assert!(metrics.is_null());
         }
         let reopened = runtime::block_on(Dataset::open(&uri)).unwrap().unwrap();
         assert_eq!(reopened.version_id(), version);
@@ -2052,6 +1956,87 @@ mod tests {
         // SAFETY: `entries` and `len` were returned by `lance_dataset_list_config_entries`.
         unsafe { lance_free_config_entries(entries, len) };
         result
+    }
+
+    #[test]
+    fn table_metadata_read_preserves_bytes_and_missing_empty_semantics() {
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let uri = dir.path_str();
+        let handle = create_test_dataset(uri.as_str());
+        let key = CString::new("comment").unwrap();
+
+        let mut len = usize::MAX;
+        // SAFETY: The dataset and key are live, and len is writable.
+        let missing = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(missing.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(lance_last_error_code(), 0);
+
+        let value = CString::new("orders\ncomment\tstatus").unwrap();
+        // SAFETY: The dataset and strings are live for the duration of the call.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), value.as_ptr()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        let c_uri = CString::new(uri.as_str()).unwrap();
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = 0;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let value_ptr = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(!value_ptr.is_null());
+        // SAFETY: The returned bytes are borrowed from the live dataset handle.
+        let bytes = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u8>(), len) };
+        assert_eq!(bytes, b"orders\ncomment\tstatus");
+
+        let empty = CString::new("").unwrap();
+        // SAFETY: The dataset and strings are live for the duration of the call.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), empty.as_ptr()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = usize::MAX;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let empty_ptr = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(!empty_ptr.is_null());
+        assert_eq!(len, 0);
+
+        // SAFETY: The dataset and key are live. A null value removes the key.
+        assert_eq!(
+            unsafe { lance_dataset_update_table_metadata(handle, key.as_ptr(), ptr::null()) },
+            0
+        );
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
+
+        // SAFETY: `c_uri` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { crate::ffi::dataset::lance_open_dataset(c_uri.as_ptr()) };
+        assert!(!handle.is_null());
+        len = usize::MAX;
+        // SAFETY: The dataset, key and output length are live and valid.
+        let deleted = unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), &mut len) };
+        assert!(deleted.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(lance_last_error_code(), 0);
+
+        // SAFETY: The dataset and key are live, while the null output length is intentional.
+        let invalid =
+            unsafe { lance_dataset_get_table_metadata(handle, key.as_ptr(), ptr::null_mut()) };
+        assert!(invalid.is_null());
+        assert_ne!(lance_last_error_code(), 0);
+
+        // SAFETY: The handle is valid and is no longer used after this call.
+        unsafe { crate::ffi::dataset::lance_close_dataset(handle) };
     }
 
     fn update_config_batch_raw(handle: *mut c_void, updates: &[(&str, Option<&str>)]) -> i32 {

@@ -3,7 +3,9 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "lance_common.hpp"
 
+#include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
+#include "lance_interrupt.hpp"
 #include "lance_session_state.hpp"
 #include "lance_source_resolver.hpp"
 #include "lance_table_entry.hpp"
@@ -30,14 +32,22 @@ bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
          enabled.GetValue<bool>();
 }
 
-string LanceConsumeLastError() {
-  auto code = lance_last_error_code();
-  string message;
-  if (auto *ptr = lance_last_error_message()) {
-    message = ptr;
-    lance_free_string(ptr);
-  }
+using LanceStringOwner =
+    std::unique_ptr<const char, decltype(&lance_free_string)>;
 
+LanceErrorSnapshot LanceTakeError() {
+  const auto code = lance_last_error_code();
+  LanceStringOwner message(lance_last_error_message(), lance_free_string);
+  return {code, message ? message.get() : ""};
+}
+
+string LanceConsumeLastError() {
+  return LanceConsumeLastError(LanceTakeError());
+}
+
+string LanceConsumeLastError(const LanceErrorSnapshot &error) {
+  const auto code = error.code;
+  const auto &message = error.message;
   if (code == 0 && message.empty()) {
     return "";
   }
@@ -51,26 +61,36 @@ string LanceConsumeLastError() {
 }
 
 string LanceFormatErrorSuffix() {
-  auto err = LanceConsumeLastError();
+  return LanceFormatErrorSuffix(LanceTakeError());
+}
+
+string LanceFormatErrorSuffix(const LanceErrorSnapshot &error) {
+  auto err = LanceConsumeLastError(error);
   if (err.empty()) {
     return "";
   }
   return " (Lance error: " + err + ")";
 }
 
-static int32_t LanceIsInterrupted(void *context) {
-  // Also covers `max_execution_time`. The hook is called from Rust and must
-  // not let an exception cross the FFI boundary.
-  try {
-    static_cast<ClientContext *>(context)->BlockingInterruptCheck();
-  } catch (const InterruptException &) {
-    return 1;
+LanceErrorSnapshot LanceTakeCheckedError(const string &context) {
+  auto error = LanceTakeError();
+  if (error.code == LANCE_FFI_PANIC) {
+    throw LancePanicIOException(context + LanceFormatErrorSuffix(error));
   }
-  return 0;
+  return error;
+}
+
+void LanceExportSchema(void *schema, ArrowSchema &out, const char *context) {
+  std::unique_ptr<void, decltype(&lance_free_schema)> owner(schema,
+                                                            lance_free_schema);
+  if (lance_schema_to_arrow(schema, &out) != 0) {
+    auto error = LanceTakeCheckedError(context);
+    throw IOException(string(context) + LanceFormatErrorSuffix(error));
+  }
 }
 
 LanceInterruptScope::LanceInterruptScope(ClientContext &context) {
-  lance_set_interrupt_check(LanceIsInterrupted, &context);
+  lance_set_interrupt_check(LanceIsInterrupted<ClientContext>, &context);
 }
 
 LanceInterruptScope::~LanceInterruptScope() {
@@ -392,10 +412,7 @@ static void ParseStorageOptionsTsv(const char *ptr, vector<string> &out_keys,
   if (!ptr) {
     return;
   }
-  string joined = ptr;
-  lance_free_string(ptr);
-
-  for (auto &line : StringUtil::Split(joined, '\n')) {
+  for (auto &line : StringUtil::Split(ptr, '\n')) {
     if (line.empty()) {
       continue;
     }
@@ -433,17 +450,19 @@ bool TryLanceNamespaceDescribeTable(
       delimiter_ptr, headers_ptr, &location_ptr, &options_ptr,
       expected_managed_uri.empty() ? nullptr : expected_managed_uri.c_str());
   if (rc != 0) {
-    out_error = LanceConsumeLastError();
+    out_error = LanceConsumeLastError(
+        LanceTakeCheckedError("Failed to describe Lance table"));
     if (out_error.empty()) {
       out_error = "unknown error";
     }
     return false;
   }
-  if (location_ptr) {
-    out_location = location_ptr;
-    lance_free_string(location_ptr);
+  LanceStringOwner location(location_ptr, lance_free_string);
+  LanceStringOwner options(options_ptr, lance_free_string);
+  if (location) {
+    out_location = location.get();
   }
-  ParseStorageOptionsTsv(options_ptr, out_option_keys, out_option_values);
+  ParseStorageOptionsTsv(options.get(), out_option_keys, out_option_values);
   return true;
 }
 
@@ -451,7 +470,8 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 const string &table_id,
                                 const string &bearer_token,
                                 const string &api_key, const string &delimiter,
-                                const string &headers_tsv, string &out_error) {
+                                const string &headers_tsv, bool if_exists,
+                                string &out_error) {
   (void)context;
   out_error.clear();
 
@@ -461,9 +481,9 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
   const char *delimiter_ptr = delimiter.empty() ? nullptr : delimiter.c_str();
   const char *headers_ptr = headers_tsv.empty() ? nullptr : headers_tsv.c_str();
 
-  auto rc =
-      lance_namespace_drop_table(endpoint.c_str(), table_id.c_str(), bearer_ptr,
-                                 api_key_ptr, delimiter_ptr, headers_ptr);
+  auto rc = lance_namespace_drop_table(endpoint.c_str(), table_id.c_str(),
+                                       bearer_ptr, api_key_ptr, delimiter_ptr,
+                                       headers_ptr, if_exists);
   if (rc != 0) {
     out_error = LanceConsumeLastError();
     if (out_error.empty()) {
@@ -508,6 +528,15 @@ bool TryLanceDirNamespaceListTables(ClientContext &context, const string &root,
   return true;
 }
 
+void *LanceTakeDatasetWithUri(void *dataset, const char *uri, string &out_uri) {
+  LanceDatasetHandle handle(dataset);
+  LanceStringOwner location(uri, lance_free_string);
+  if (location) {
+    out_uri = location.get();
+  }
+  return handle.release();
+}
+
 void *
 LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
                             const string &table_id, const string &bearer_token,
@@ -531,11 +560,7 @@ LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
             version.IsValid() ? NumericCast<int64_t>(version.GetIndex()) : 0,
             tag, &uri_ptr);
       });
-  if (uri_ptr) {
-    out_table_uri = uri_ptr;
-    lance_free_string(uri_ptr);
-  }
-  return dataset;
+  return LanceTakeDatasetWithUri(dataset, uri_ptr, out_table_uri);
 }
 
 void *LanceOpenDataset(ClientContext &context, const string &path) {
@@ -665,11 +690,7 @@ void *LanceOpenDirectoryDataset(void *session, const string &root,
       key_ptrs.empty() ? nullptr : key_ptrs.data(),
       value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size(),
       session, version, &uri_ptr);
-  if (uri_ptr) {
-    out_table_uri = uri_ptr;
-    lance_free_string(uri_ptr);
-  }
-  return dataset;
+  return LanceTakeDatasetWithUri(dataset, uri_ptr, out_table_uri);
 }
 
 void *LanceOpenDatasetForTable(ClientContext &context,
@@ -689,10 +710,11 @@ void *LanceOpenDatasetForTable(ClientContext &context,
                                            cfg.option_keys, cfg.option_values,
                                            out_display_uri);
         });
+    LanceDatasetHandle handle(dataset);
     if (out_display_uri.empty()) {
       out_display_uri = LanceDirectoryNamespaceDatasetUri(cfg);
     }
-    return dataset;
+    return handle.release();
   }
 
   unordered_map<string, Value> overrides = BuildNamespaceAuthOverrideOptions(
@@ -702,16 +724,13 @@ void *LanceOpenDatasetForTable(ClientContext &context,
   ResolveLanceNamespaceAuth(context, cfg.endpoint, overrides, bearer_token,
                             api_key);
 
-  string table_uri;
-  auto *dataset = LanceOpenDatasetInNamespace(
+  LanceDatasetHandle dataset(LanceOpenDatasetInNamespace(
       context, cfg.endpoint, cfg.table_id, bearer_token, api_key, cfg.delimiter,
-      cfg.headers_tsv, table_uri);
-  if (!table_uri.empty()) {
-    out_display_uri = table_uri;
-  } else {
+      cfg.headers_tsv, out_display_uri));
+  if (out_display_uri.empty()) {
     out_display_uri = cfg.endpoint + "/" + cfg.table_id;
   }
-  return dataset;
+  return dataset.release();
 }
 
 void *LanceOpenDatasetForTableAtVersion(ClientContext &context,

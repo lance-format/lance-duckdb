@@ -342,6 +342,8 @@ static LanceTableSchema ReadDirectoryInventorySchema(ClientContext &context,
                                                      void *dataset) {
   try {
     return LanceTableSchema::FromDataset(context, dataset);
+  } catch (const LancePanicIOException &) {
+    throw;
   } catch (const Exception &ex) {
     switch (ErrorData(ex).Type()) {
     case ExceptionType::NOT_IMPLEMENTED:
@@ -373,6 +375,11 @@ public:
 protected:
   Catalog &catalog;
 };
+
+static const ClientContext *&DirectoryDDLLookupContext() {
+  static thread_local const ClientContext *context = nullptr;
+  return context;
+}
 
 class LanceDirectoryDefaultGenerator : public LanceTableGenerator {
 public:
@@ -432,12 +439,19 @@ public:
     }
     auto *dataset = pinned ? pinned->Handle() : latest.get();
     if (!dataset) {
-      if (at &&
-          lance_last_error_code() != LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND) {
+      auto error =
+          LanceTakeCheckedError("Failed to open Lance directory table");
+      if (at && error.code != LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND) {
         throw IOException("Failed to open version " +
                           at->GetValue().ToString() +
                           " of Lance directory table " + entry_name +
-                          LanceFormatErrorSuffix());
+                          LanceFormatErrorSuffix(error));
+      }
+      // A directory match already won the search path. A miss could alter
+      // a different table of the same name.
+      if (!at && DirectoryDDLLookupContext() == &context) {
+        throw IOException("Failed to open Lance directory table '%s'%s",
+                          entry_name, LanceFormatErrorSuffix(error));
       }
       return nullptr;
     }
@@ -486,19 +500,16 @@ public:
     BuildStorageOptionPointerArrays(ns->option_keys, ns->option_values,
                                     key_ptrs, value_ptrs);
     for (auto &name : all) {
-      const char *uri_ptr = nullptr;
-      auto *ds = lance_open_dataset_in_dir_namespace(
+      LanceDatasetHandle ds(lance_open_dataset_in_dir_namespace(
           ns->root.c_str(), name.c_str(),
           key_ptrs.empty() ? nullptr : key_ptrs.data(),
           value_ptrs.empty() ? nullptr : value_ptrs.data(),
-          ns->option_keys.size(), &uri_ptr);
-      if (uri_ptr) {
-        lance_free_string(uri_ptr);
+          ns->option_keys.size(), nullptr));
+      if (!ds) {
+        LanceTakeCheckedError("Failed to inspect Lance directory table");
+        continue;
       }
-      if (ds) {
-        lance_close_dataset(ds);
-        valid.emplace_back(std::move(name));
-      }
+      valid.emplace_back(std::move(name));
     }
     return valid;
   }
@@ -618,27 +629,25 @@ public:
     auto pin = LanceGetPinnedSnapshot(context, key);
     if (!pin) {
       string uri;
-      std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-          LanceOpenDatasetInNamespace(
-              context, endpoint, table_id, bearer_token, api_key, delimiter,
-              headers_tsv, uri, version,
-              reference ? reference->c_str() + 4 : nullptr),
-          lance_close_dataset);
+      LanceDatasetHandle dataset(LanceOpenDatasetInNamespace(
+          context, endpoint, table_id, bearer_token, api_key, delimiter,
+          headers_tsv, uri, version,
+          reference ? reference->c_str() + 4 : nullptr));
       if (!dataset) {
         if (!uri.empty()) {
           managed_uri = std::move(uri);
           return nullptr;
         }
-        if (lance_last_error_code() == LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND) {
+        auto error = LanceTakeError();
+        if (error.code == LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND) {
           return nullptr;
         }
         throw IOException(
             "Failed to open version %s of Lance namespace table %s%s", selector,
-            table_id, LanceFormatErrorSuffix());
+            table_id, LanceFormatErrorSuffix(error));
       }
-      pin = make_shared_ptr<LanceDatasetCacheEntry>(dataset.get(),
+      pin = make_shared_ptr<LanceDatasetCacheEntry>(std::move(dataset),
                                                     std::move(uri));
-      dataset.release();
       LancePinSnapshot(context, key, pin);
     }
     auto live = LanceTableSchema::FromDataset(context, pin->Handle());
@@ -811,8 +820,9 @@ static void CheckCreateTableOptions(const CreateTableInfo &create_info) {
 // this runs on the exact Arrow schema the writer will receive, before that.
 static void CheckLanceWriteSchema(const ArrowSchema &schema) {
   if (lance_validate_write_schema(&schema) != 0) {
+    auto error = LanceTakeCheckedError("Failed to validate Lance table schema");
     throw InvalidInputException("Invalid Lance table schema%s",
-                                LanceFormatErrorSuffix());
+                                LanceFormatErrorSuffix(error));
   }
 }
 
@@ -925,11 +935,6 @@ private:
 // scans concurrently on this connection.
 static thread_local const ClientContext *metadata_lookup_context = nullptr;
 
-static const ClientContext *&DirectoryDDLLookupContext() {
-  static thread_local const ClientContext *context = nullptr;
-  return context;
-}
-
 struct ScopedLanceLookup {
   ScopedLanceLookup(const ClientContext *&slot, ClientContext &context)
       : slot(slot), previous(slot) {
@@ -1027,6 +1032,7 @@ public:
           change.Kind());
     }
     // A second physical table differing only in case can appear after binding.
+    const auto cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
     const auto &id = table.NamespaceConfig().table_id;
     auto ns = *directory_ns;
     if (change.branch) {
@@ -1047,13 +1053,15 @@ public:
       BuildStorageOptionPointerArrays(
           directory_ns->option_keys, directory_ns->option_values, keys, values);
       context.BlockingInterruptCheck();
-      if (lance_dir_namespace_mutate_branch(ns.root.c_str(), id.c_str(),
-                                            keys.data(), values.data(),
-                                            keys.size(), &branch) != 0) {
-        context.BlockingInterruptCheck();
-        throw IOException("Failed to %s Lance branch '%s'%s",
-                          change.create ? "create" : "drop", change.name,
-                          LanceFormatErrorSuffix());
+      auto rc = lance_dir_namespace_mutate_branch(ns.root.c_str(), id.c_str(),
+                                                  keys.data(), values.data(),
+                                                  keys.size(), &branch);
+      auto error = LanceFinishPublication(context, cache_key, rc);
+      if (!error.empty()) {
+        LanceThrowPublicationError(
+            context, StringUtil::Format("Failed to %s Lance branch '%s'%s",
+                                        change.create ? "create" : "drop",
+                                        change.name, error));
       }
       return;
     }
@@ -1066,13 +1074,14 @@ public:
                         LanceFormatErrorSuffix());
     }
     context.BlockingInterruptCheck();
-    if (lance_dataset_mutate_tag(dataset.get(), change.name.c_str(),
-                                 change.create ? &change.version : nullptr) !=
-        0) {
-      context.BlockingInterruptCheck();
-      throw IOException(string("Failed to ") +
-                        (change.create ? "create" : "drop") + " Lance tag" +
-                        LanceFormatErrorSuffix());
+    auto rc =
+        lance_dataset_mutate_tag(dataset.get(), change.name.c_str(),
+                                 change.create ? &change.version : nullptr);
+    auto error = LanceFinishPublication(context, cache_key, rc);
+    if (!error.empty()) {
+      LanceThrowPublicationError(
+          context, string("Failed to ") + (change.create ? "create" : "drop") +
+                       " Lance tag" + error);
     }
   }
 
@@ -1110,38 +1119,51 @@ public:
           "Lance table changed concurrently; retry ALTER");
     }
 
-    if (info.type == AlterType::SET_COMMENT) {
-      auto &comment = info.Cast<SetCommentInfo>();
-      const char *comment_ptr = nullptr;
-      string comment_str;
-      if (!comment.comment_value.IsNull()) {
-        comment_str = comment.comment_value.DefaultCastAs(LogicalType::VARCHAR)
-                          .GetValue<string>();
-        comment_ptr = comment_str.c_str();
+    try {
+      if (info.type == AlterType::SET_COMMENT) {
+        auto &comment = info.Cast<SetCommentInfo>();
+        const char *comment_ptr = nullptr;
+        string comment_str;
+        if (!comment.comment_value.IsNull()) {
+          comment_str =
+              comment.comment_value.DefaultCastAs(LogicalType::VARCHAR)
+                  .GetValue<string>();
+          comment_ptr = comment_str.c_str();
+        }
+
+        string display_uri;
+        auto cache_key =
+            LanceBuildDatasetCacheKeyForTable(context, *lance_entry);
+        LanceDatasetHandle dataset(
+            LanceOpenDatasetForTable(context, *lance_entry, display_uri));
+        if (!dataset) {
+          throw IOException("Failed to open Lance dataset: " + display_uri +
+                            LanceFormatErrorSuffix());
+        }
+        auto rc = lance_dataset_update_table_metadata(dataset.get(), "comment",
+                                                      comment_ptr);
+        auto error = LanceFinishPublication(context, cache_key, rc);
+        if (!error.empty()) {
+          LanceThrowPublicationError(
+              context, "Failed to update table comment in Lance dataset: " +
+                           display_uri + error);
+        }
       }
 
-      string display_uri;
-      void *dataset =
-          LanceOpenDatasetForTable(context, *lance_entry, display_uri);
-      if (!dataset) {
-        throw IOException("Failed to open Lance dataset: " + display_uri +
-                          LanceFormatErrorSuffix());
+      auto updated = info.type == AlterType::SET_COMMENT
+                         ? lance_entry->Rebuild(context)
+                         : lance_entry->AlterEntry(context, info);
+      if (updated) {
+        current->second = shared_ptr<CatalogEntry>(std::move(updated));
       }
-      auto rc =
-          lance_dataset_update_table_metadata(dataset, "comment", comment_ptr);
-      lance_close_dataset(dataset);
-      if (rc != 0) {
-        throw IOException("Failed to update table comment in Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
+    } catch (...) {
+      // A comment can be published before an error or failed rebuild.
+      // Column freshness checks do not compare comments.
+      if (info.type == AlterType::SET_COMMENT ||
+          info.type == AlterType::SET_COLUMN_COMMENT) {
+        tables.erase(current);
       }
-      LanceInvalidateDatasetCacheForTable(context, *lance_entry);
-    }
-
-    auto updated = info.type == AlterType::SET_COMMENT
-                       ? lance_entry->Rebuild(context)
-                       : lance_entry->AlterEntry(context, info);
-    if (updated) {
-      current->second = shared_ptr<CatalogEntry>(std::move(updated));
+      throw;
     }
   }
 
@@ -1260,6 +1282,7 @@ public:
           "Lance table changed concurrently; retry DROP");
     }
 
+    string failure;
     if (rest_ns) {
       unordered_map<string, Value> overrides;
       if (!rest_ns->bearer_token_override.empty()) {
@@ -1279,9 +1302,9 @@ public:
       string drop_error;
       if (!TryLanceNamespaceDropTable(
               context, rest_ns->endpoint, table_id_for_ops, bearer_token,
-              api_key, rest_ns->delimiter, rest_ns->headers_tsv, drop_error)) {
-        throw IOException("Failed to drop Lance table via namespace: " +
-                          (drop_error.empty() ? "unknown error" : drop_error));
+              api_key, rest_ns->delimiter, rest_ns->headers_tsv,
+              info.if_not_found == OnEntryNotFound::RETURN_NULL, drop_error)) {
+        failure = "Failed to drop Lance table via namespace: " + drop_error;
       }
     } else {
       if (!IsSafeDatasetTableName(
@@ -1311,16 +1334,56 @@ public:
           key_ptrs.empty() ? nullptr : key_ptrs.data(),
           value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size());
       if (rc != 0) {
-        throw IOException(
-            "Failed to drop Lance dataset: " + root + "/" +
-            GetDatasetDirName(lance_entry->NamespaceConfig().table_id) +
-            LanceFormatErrorSuffix());
+        failure = "Failed to drop Lance dataset: " + root + "/" +
+                  GetDatasetDirName(lance_entry->NamespaceConfig().table_id) +
+                  LanceFormatErrorSuffix();
       }
     }
 
+    // Even an error can follow a successful external DROP. Rediscover the
+    // table on the next lookup without acquiring table_lock a second time.
     historical_names.erase(lance_entry->name);
     tables.erase(current);
     LanceInvalidateDatasetCache(context, cache_key);
+    if (!failure.empty()) {
+      throw IOException(failure + ". Check the catalog before retrying.");
+    }
+  }
+
+  // REST DROP and registration can take effect before the writer commits.
+  // Discard the old identity even if opening the replacement later fails.
+  string PrepareRestCreate(ClientContext &context, const Identifier &name,
+                           const string &table_id, const string &token,
+                           const string &key, bool replace) {
+    auto cache_key = LanceBuildNamespaceDatasetCacheKey(
+        context, rest_ns->endpoint, table_id, token, key, rest_ns->delimiter,
+        rest_ns->headers_tsv);
+    string error;
+    auto dropped =
+        !replace || TryLanceNamespaceDropTable(
+                        context, rest_ns->endpoint, table_id, token, key,
+                        rest_ns->delimiter, rest_ns->headers_tsv, false, error);
+    InvalidateTableEntry(name);
+    LanceInvalidateDatasetCache(context, cache_key);
+    if (!dropped) {
+      throw IOException("Failed to drop Lance table via namespace: " + error +
+                        ". Check the catalog before retrying.");
+    }
+    return cache_key;
+  }
+
+  using TableWriter = std::unique_ptr<void, decltype(&lance_close_writer)>;
+  void FinishTableWrite(ClientContext &context, const Identifier &name,
+                        const string &cache_key, TableWriter writer,
+                        const char *operation) {
+    auto rc = lance_writer_finish(writer.get());
+    auto error = LanceFinishPublication(context, cache_key, rc);
+    InvalidateTableEntry(name);
+    if (!error.empty()) {
+      LanceThrowPublicationError(
+          context, StringUtil::Format("Failed to finalize Lance %s write%s",
+                                      operation, error));
+    }
   }
 
   optional_ptr<CatalogEntry> CreateTable(CatalogTransaction transaction,
@@ -1339,7 +1402,7 @@ public:
     auto data_storage_version =
         GetCreateTableDataStorageVersionOption(create_info);
     auto enable_stable_row_ids = GetCreateTableStableRowIdsOption(create_info);
-    string dataset_path;
+    string dataset_path, cache_key;
     string bearer_token, api_key, table_id_for_ops;
     LanceNamespaceCreateTarget create_target{};
     vector<string> option_keys;
@@ -1351,17 +1414,7 @@ public:
     LanceWriteTicketPtr write_ticket;
 
     if (rest_ns) {
-      unordered_map<string, Value> overrides;
-      if (!rest_ns->bearer_token_override.empty()) {
-        overrides["bearer_token"] = Value(rest_ns->bearer_token_override);
-      }
-      if (!rest_ns->api_key_override.empty()) {
-        overrides["api_key"] = Value(rest_ns->api_key_override);
-      }
-
-      ResolveLanceNamespaceAuth(context, rest_ns->endpoint, overrides,
-                                bearer_token, api_key);
-
+      rest_ns->ResolveAuth(context, bearer_token, api_key);
       vector<string> discovered;
       string list_error;
       if (!TryLanceNamespaceListTables(
@@ -1387,18 +1440,11 @@ public:
       write_ticket = LanceAcquireWriteTicket(
           context, "namespace|" + rest_ns->endpoint + "|" + table_id_for_ops,
           false, "");
-      if (create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT &&
-          exists) {
-        string drop_error;
-        if (!TryLanceNamespaceDropTable(context, rest_ns->endpoint,
-                                        table_id_for_ops, bearer_token, api_key,
-                                        rest_ns->delimiter,
-                                        rest_ns->headers_tsv, drop_error)) {
-          throw IOException(
-              "Failed to drop Lance table via namespace: " +
-              (drop_error.empty() ? "unknown error" : drop_error));
-        }
-      }
+      cache_key = PrepareRestCreate(
+          context, create_info.GetTableName(), table_id_for_ops, bearer_token,
+          api_key,
+          exists &&
+              create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT);
 
       create_target = {
           rest_ns->endpoint.c_str(),  table_id_for_ops.c_str(),
@@ -1481,36 +1527,32 @@ public:
     // The target has no catalog entry yet, so use the resolved path identity
     // and let cleanup fail closed on path-derived writers.
     if (!write_ticket) {
+      cache_key = LanceBuildResolvedPathDatasetCacheKey(
+          LanceNormalizeS3Scheme(dataset_path), option_keys, option_values);
       write_ticket = LanceAcquireWriteTicket(
-          context,
-          LanceBuildResolvedPathDatasetCacheKey(dataset_path, option_keys,
-                                                option_values),
-          false, LanceFencePhysicalUriForPath(context, dataset_path));
+          context, cache_key, false,
+          LanceFencePhysicalUriForPath(context, dataset_path));
     }
 
-    auto *writer = lance_open_writer_with_storage_options(
-        rest_ns ? &create_target : nullptr, dataset_path.c_str(), mode.c_str(),
-        key_ptrs.empty() ? nullptr : key_ptrs.data(),
-        value_ptrs.empty() ? nullptr : value_ptrs.data(), option_keys.size(),
-        LANCE_DEFAULT_MAX_ROWS_PER_FILE, LANCE_DEFAULT_MAX_ROWS_PER_GROUP,
-        LANCE_DEFAULT_MAX_BYTES_PER_FILE, data_storage_version_ptr,
-        enable_stable_row_ids, LanceGetSessionHandle(context),
-        &schema_root.arrow_schema,
-        blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size(),
-        LanceBlobIngestBatchBudget(context));
+    TableWriter writer(
+        lance_open_writer_with_storage_options(
+            rest_ns ? &create_target : nullptr, dataset_path.c_str(),
+            mode.c_str(), key_ptrs.empty() ? nullptr : key_ptrs.data(),
+            value_ptrs.empty() ? nullptr : value_ptrs.data(),
+            option_keys.size(), LANCE_DEFAULT_MAX_ROWS_PER_FILE,
+            LANCE_DEFAULT_MAX_ROWS_PER_GROUP, LANCE_DEFAULT_MAX_BYTES_PER_FILE,
+            data_storage_version_ptr, enable_stable_row_ids,
+            LanceGetSessionHandle(context), &schema_root.arrow_schema,
+            blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size(),
+            LanceBlobIngestBatchBudget(context)),
+        lance_close_writer);
     if (!writer) {
       throw IOException("Failed to open Lance writer: " +
                         (rest_ns ? table_id_for_ops : dataset_path) +
                         LanceFormatErrorSuffix());
     }
-    auto rc = lance_writer_finish(writer);
-    lance_close_writer(writer);
-    if (rc != 0) {
-      throw IOException("Failed to finalize Lance dataset write" +
-                        LanceFormatErrorSuffix());
-    }
-
-    InvalidateTableEntry(create_info.GetTableName());
+    FinishTableWrite(context, create_info.GetTableName(), cache_key,
+                     std::move(writer), "dataset");
     return nullptr;
   }
 
@@ -1527,6 +1569,8 @@ public:
     try {
       found->second =
           shared_ptr<CatalogEntry>(table.Rebuild(*transaction.context));
+    } catch (const LancePanicIOException &) {
+      throw;
     } catch (IOException &) {
       return false;
     }
@@ -1738,13 +1782,6 @@ private:
             *transaction.context, name);
       }
       if (!entry) {
-        // A directory match already won the search path. Treating an open
-        // failure as a miss could alter a different table with the same name.
-        if (directory_ddl) {
-          throw IOException("Failed to open Lance directory table '%s'%s",
-                            backend_name.GetIdentifierName(),
-                            LanceFormatErrorSuffix());
-        }
         return nullptr;
       }
       found = tables.emplace(name, shared_ptr<CatalogEntry>(std::move(entry)))
@@ -1757,6 +1794,8 @@ private:
           found->second = shared_ptr<CatalogEntry>(
               table.Rebuild(*transaction.context, read_schema));
         }
+      } catch (const LancePanicIOException &) {
+        throw;
       } catch (IOException &) {
         // Preserve metadata access and DROP when storage is unavailable.
         // Scan and DML binding still validate the live schema and fail closed.
@@ -2039,8 +2078,10 @@ public:
         child->headers_tsv.c_str(),
         info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT);
     if (rc != 0) {
-      throw IOException("Failed to create Lance namespace: " +
-                        child->namespace_id + LanceFormatErrorSuffix());
+      throw IOException(
+          "Failed to create Lance namespace: " + child->namespace_id +
+          LanceFormatErrorSuffix() +
+          ". Verify the remote namespace and reattach before retrying.");
     }
     schema_generator->Remember(info.SchemaName());
     return created;
@@ -2106,15 +2147,18 @@ public:
         bearer_token.c_str(), api_key.c_str(), child->delimiter.c_str(),
         child->headers_tsv.c_str(),
         info.if_not_found == OnEntryNotFound::RETURN_NULL, info.cascade);
-    if (rc != 0) {
-      // Throwing rolls back the native schema, view and dependency tombstones.
-      throw IOException("Failed to drop Lance namespace: " +
-                        child->namespace_id + LanceFormatErrorSuffix());
-    }
-    schema_generator->Forget(name);
+    auto error = rc == 0 ? string() : LanceFormatErrorSuffix();
     for (const auto &key : keys) {
       LanceInvalidateDatasetCache(context, key);
     }
+    if (rc != 0) {
+      // DuckDB rolls back the native schema, but the REST drop may have
+      // succeeded.
+      throw IOException(
+          "Failed to drop Lance namespace: " + child->namespace_id + error +
+          ". Verify the remote namespace and reattach before retrying.");
+    }
+    schema_generator->Forget(name);
   }
 
   using DuckCatalog::PlanUpdate;
@@ -2220,15 +2264,15 @@ public:
       public:
         PhysicalLanceCreateTableAs(
             PhysicalPlan &physical_plan, vector<LogicalType> types_p,
-            string endpoint, string namespace_id, string delimiter,
-            string bearer_token_override, string api_key_override,
-            string headers_tsv, string table_name, string writer_mode,
-            string data_storage_version, int8_t enable_stable_row_ids_p,
-            vector<string> column_names_p, vector<LogicalType> column_types_p,
-            idx_t estimated_cardinality)
+            LanceSchemaEntry &schema_p, string endpoint, string namespace_id,
+            string delimiter, string bearer_token_override,
+            string api_key_override, string headers_tsv, string table_name,
+            string writer_mode, string data_storage_version,
+            int8_t enable_stable_row_ids_p, vector<string> column_names_p,
+            vector<LogicalType> column_types_p, idx_t estimated_cardinality)
             : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION,
                                std::move(types_p), estimated_cardinality),
-              endpoint(std::move(endpoint)),
+              target_schema(schema_p), endpoint(std::move(endpoint)),
               namespace_id(std::move(namespace_id)),
               delimiter(std::move(delimiter)),
               bearer_token_override(std::move(bearer_token_override)),
@@ -2261,16 +2305,17 @@ public:
           int8_t enable_stable_row_ids = LANCE_STABLE_ROW_IDS_UNSPECIFIED;
 
           string table_id;
+          string cache_key;
 
           vector<string> column_names;
           vector<LogicalType> column_types;
 
           idx_t insert_count = 0;
-          void *writer = nullptr;
           // Held from the writer's first file write until Finalize publishes
           // the manifest, so cleanup cannot interleave with the CTAS write.
           LanceWriteTicketPtr write_ticket;
           ArrowSchemaWrapper schema_root;
+          LanceSchemaEntry::TableWriter writer{nullptr, lance_close_writer};
 
           explicit GlobalState(string endpoint_p, string namespace_id_p,
                                string delimiter_p, string bearer_override_p,
@@ -2292,13 +2337,6 @@ public:
                 enable_stable_row_ids(enable_stable_row_ids_p),
                 column_names(std::move(col_names_p)),
                 column_types(std::move(col_types_p)) {}
-
-          ~GlobalState() override {
-            if (writer) {
-              lance_close_writer(writer);
-              writer = nullptr;
-            }
-          }
         };
 
         unique_ptr<GlobalSinkState>
@@ -2353,23 +2391,9 @@ public:
                                    state->delimiter, discovered,
                                    state->table_id);
 
-          // REST namespace metadata changes (DROP + CREATE empty table) happen
-          // before the writer starts and are not part of the Lance data
-          // transaction. A failed write therefore publishes no Lance data
-          // version, but an overwrite cannot roll the namespace catalog entry
-          // back; this is the existing REST service boundary, not a
-          // distributed namespace transaction.
-          if (state->writer_mode == "overwrite") {
-            string drop_error;
-            if (!TryLanceNamespaceDropTable(context, state->endpoint,
-                                            state->table_id, bearer_token,
-                                            api_key, state->delimiter,
-                                            state->headers_tsv, drop_error)) {
-              throw IOException(
-                  "Failed to drop Lance table via namespace: " +
-                  (drop_error.empty() ? "unknown error" : drop_error));
-            }
-          }
+          state->cache_key = target_schema.PrepareRestCreate(
+              context, Identifier(state->table_name), state->table_id,
+              bearer_token, api_key, state->writer_mode == "overwrite");
 
           LanceNamespaceCreateTarget create_target{
               state->endpoint.c_str(),  state->table_id.c_str(),
@@ -2383,7 +2407,7 @@ public:
           auto blob_flags = LanceBlobFlagsForTypes(state->column_types);
           // The writer is opened in GetGlobalSinkState and finished in
           // Finalize; the global state owns the ticket across both.
-          state->writer = lance_open_writer_with_storage_options(
+          state->writer.reset(lance_open_writer_with_storage_options(
               &create_target, nullptr, state->writer_mode.c_str(), nullptr,
               nullptr, 0, LANCE_DEFAULT_MAX_ROWS_PER_FILE,
               LANCE_DEFAULT_MAX_ROWS_PER_GROUP,
@@ -2391,7 +2415,7 @@ public:
               state->enable_stable_row_ids, LanceGetSessionHandle(context),
               &state->schema_root.arrow_schema,
               blob_flags.empty() ? nullptr : blob_flags.data(),
-              blob_flags.size(), LanceBlobIngestBatchBudget(context));
+              blob_flags.size(), LanceBlobIngestBatchBudget(context)));
           if (!state->writer) {
             throw IOException("Failed to open Lance writer: " +
                               state->table_id + LanceFormatErrorSuffix());
@@ -2426,15 +2450,13 @@ public:
                                           source_options);
 
           LanceValidateUhugeintValues(context.client, chunk);
-          ArrowArray array;
-          memset(&array, 0, sizeof(array));
-          ArrowConverter::ToArrowArray(chunk, &array, props,
+          ArrowArrayWrapper array;
+          array.arrow_array = {};
+          ArrowConverter::ToArrowArray(chunk, &array.arrow_array, props,
                                        extension_type_cast);
 
-          auto rc = LanceWriteBlobBatch(gstate.writer, &array, source_options);
-          if (array.release) {
-            array.release(&array);
-          }
+          auto rc = LanceWriteBlobBatch(gstate.writer.get(), &array.arrow_array,
+                                        source_options);
           if (rc != 0) {
             throw IOException("Failed to write to Lance dataset" +
                               LanceFormatErrorSuffix());
@@ -2451,20 +2473,11 @@ public:
         SinkFinalizeType
         Finalize(Pipeline &, Event &, ClientContext &context,
                  OperatorSinkFinalizeInput &input) const override {
-          (void)context;
           auto &gstate = input.global_state.Cast<GlobalState>();
-
-          {
-            lock_guard<mutex> guard(gstate.lock);
-            auto rc = lance_writer_finish(gstate.writer);
-            lance_close_writer(gstate.writer);
-            gstate.writer = nullptr;
-            if (rc != 0) {
-              throw IOException("Failed to finalize Lance CTAS write" +
-                                LanceFormatErrorSuffix());
-            }
-          }
-
+          lock_guard<mutex> guard(gstate.lock);
+          target_schema.FinishTableWrite(context, Identifier(table_name),
+                                         gstate.cache_key,
+                                         std::move(gstate.writer), "CTAS");
           return SinkFinalizeType::READY;
         }
 
@@ -2496,6 +2509,7 @@ public:
         string GetName() const override { return "LanceCreateTableAs"; }
 
       private:
+        LanceSchemaEntry &target_schema;
         string endpoint;
         string namespace_id;
         string delimiter;
@@ -2554,7 +2568,7 @@ public:
       auto types = create_info.columns.GetColumnTypes();
       string mode = CreateTableModeFromConflict(create_info.on_conflict);
       auto &create_as = planner.Make<PhysicalLanceCreateTableAs>(
-          op.types, target_ns->endpoint, target_ns->namespace_id,
+          op.types, *schema, target_ns->endpoint, target_ns->namespace_id,
           target_ns->delimiter, target_ns->bearer_token_override,
           target_ns->api_key_override, target_ns->headers_tsv,
           create_info.GetTableName().GetIdentifierName(), mode,
@@ -2758,14 +2772,17 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
   return std::move(catalog);
 }
 
+void LanceTransactionDeleter::operator()(void *transaction) const {
+  lance_free_transaction(transaction);
+}
+
 struct LancePendingAppend {
   string index_table;
   string path;
   vector<string> option_keys;
   vector<string> option_values;
   string cache_key;
-  std::unique_ptr<void, decltype(&lance_free_transaction)> transaction{
-      nullptr, lance_free_transaction};
+  LanceTransaction transaction;
   shared_ptr<LanceDatasetCacheEntry> pinned_dataset;
   // Held from the writer's first external file write until the manifest is
   // published (or the transaction rolls back), so cleanup cannot interleave.
@@ -2839,38 +2856,63 @@ public:
       }
     }
 
-    // Window between removing pending state and publishing the manifest: the
-    // ticket now lives in `appends`, so cleanup must be kept out until the
-    // commit calls below have returned.
-    if (!appends.empty()) {
-      LanceFenceTestWriterWindow(context, appends.front().path);
-    }
-
-    for (auto &pending : appends) {
-      vector<const char *> key_ptrs;
-      vector<const char *> value_ptrs;
-      BuildStorageOptionPointerArrays(
-          pending.option_keys, pending.option_values, key_ptrs, value_ptrs);
-
-      auto rc =
-          pending.pinned_dataset
-              ? lance_commit_transaction_to_dataset(
-                    pending.pinned_dataset->Handle(),
-                    pending.transaction.release())
-              : lance_commit_transaction_with_storage_options(
-                    pending.path.c_str(),
-                    key_ptrs.empty() ? nullptr : key_ptrs.data(),
-                    value_ptrs.empty() ? nullptr : value_ptrs.data(),
-                    pending.option_keys.size(), LanceGetSessionHandle(context),
-                    pending.transaction.release());
-      if (rc != 0) {
-        DuckTransactionManager::RollbackTransaction(transaction_p);
-        return ErrorData(ExceptionType::TRANSACTION,
-                         "Failed to commit Lance transaction for '" +
-                             pending.path + "'" + LanceFormatErrorSuffix());
+    // Keep the tickets in appends through the last publication. A subsequent
+    // failure can roll back local catalog changes, but not published manifests.
+    idx_t published = 0;
+    try {
+      if (!appends.empty()) {
+        LanceFenceTestWriterWindow(context, appends.front().path);
       }
-      // A later commit failure cannot roll back this published write.
-      LanceInvalidateDatasetCache(context, pending.cache_key);
+      for (auto &pending : appends) {
+        int32_t rc;
+        if (pending.pinned_dataset) {
+          auto *dataset = pending.pinned_dataset->Handle();
+          rc = lance_commit_transaction_to_dataset(
+              dataset, pending.transaction.release());
+        } else {
+          vector<const char *> keys, values;
+          BuildStorageOptionPointerArrays(pending.option_keys,
+                                          pending.option_values, keys, values);
+          auto *session = LanceGetSessionHandle(context);
+          rc = lance_commit_transaction_with_storage_options(
+              pending.path.c_str(), keys.empty() ? nullptr : keys.data(),
+              values.empty() ? nullptr : values.data(), keys.size(), session,
+              pending.transaction.release());
+        }
+        auto error = LanceFinishPublication(context, pending.cache_key, rc);
+        if (!error.empty()) {
+          LanceThrowPublicationError(
+              context, "Failed to commit Lance transaction for '" +
+                           pending.path + "'" + error);
+        }
+        published++;
+      }
+    } catch (const std::exception &ex) {
+      auto failure_type = ExceptionType::TRANSACTION;
+      auto capture = [&](const std::exception &cause) {
+        ErrorData error(cause);
+        // Retain cancellation in the manager result. A fatal or internal
+        // rollback error must still reach TransactionContext directly.
+        if ((error.Type() == ExceptionType::INTERRUPT &&
+             failure_type == ExceptionType::TRANSACTION) ||
+            error.Type() == ExceptionType::FATAL ||
+            (error.Type() == ExceptionType::INTERNAL &&
+             failure_type != ExceptionType::FATAL)) {
+          failure_type = error.Type();
+        }
+        return error.Message();
+      };
+      auto failure = capture(ex);
+      if (published) {
+        failure +=
+            " Previously published writes: " + to_string(published) + ".";
+      }
+      try {
+        DuckTransactionManager::RollbackTransaction(transaction_p);
+      } catch (const std::exception &rollback_error) {
+        failure += " Local rollback failed: " + capture(rollback_error);
+      }
+      return ErrorData(failure_type, failure);
     }
 
     return DuckTransactionManager::CommitTransaction(context, transaction_p);
@@ -2927,10 +2969,10 @@ static void RegisterPendingWrite(ClientContext &context, Catalog &catalog,
 void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
                                 string dataset_uri, vector<string> option_keys,
                                 vector<string> option_values,
-                                void *lance_transaction,
+                                LanceTransaction lance_transaction,
                                 LanceWriteTicketPtr write_ticket) {
   LancePendingAppend pending;
-  pending.transaction.reset(lance_transaction);
+  pending.transaction = std::move(lance_transaction);
   pending.path = std::move(dataset_uri);
   pending.option_keys = std::move(option_keys);
   pending.option_values = std::move(option_values);
@@ -2942,11 +2984,11 @@ void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
 void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceTableEntry &table,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
-                                    void *lance_transaction,
+                                    LanceTransaction lance_transaction,
                                     LanceWriteKind kind,
                                     LanceWriteTicketPtr write_ticket) {
   LancePendingAppend pending;
-  pending.transaction.reset(lance_transaction);
+  pending.transaction = std::move(lance_transaction);
   pending.kind = kind;
   if (kind == LanceWriteKind::INDEX) {
     pending.index_table = table.schema.GetQualifiedName(table.name).ToString();

@@ -85,6 +85,8 @@ pub enum ErrorCode {
     IndexNotFound = 67,
     DatasetPrewarmIndex = 68,
     IndexAlreadyExists = 69,
+    #[cfg(panic = "unwind")]
+    FfiPanic = 70,
 }
 
 pub(crate) fn datafusion_error_code(
@@ -152,38 +154,126 @@ fn sanitize_message(message: &str) -> CString {
     }
 }
 
+// Never return a sentinel with a stale or inaccessible error slot. Only
+// replace, peek or take here; format messages and drop old values outside.
+fn with_last_error<R>(f: impl FnOnce(&mut Option<LastError>) -> R) -> R {
+    LAST_ERROR
+        .try_with(|slot| {
+            let mut slot = slot
+                .try_borrow_mut()
+                .unwrap_or_else(|_| std::process::abort());
+            f(&mut slot)
+        })
+        .unwrap_or_else(|_| std::process::abort())
+}
+
 pub fn clear_last_error() {
-    LAST_ERROR.with(|e| {
-        *e.borrow_mut() = None;
-    });
+    drop(with_last_error(Option::take));
 }
 
 pub fn set_last_error(code: ErrorCode, message: impl AsRef<str>) {
     let code = code as i32;
     let message = sanitize_message(message.as_ref());
-    LAST_ERROR.with(|e| {
-        *e.borrow_mut() = Some(LastError { code, message });
-    });
+    drop(with_last_error(|slot| {
+        slot.replace(LastError { code, message })
+    }));
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(fail_stop)]
 pub extern "C" fn lance_last_error_code() -> i32 {
-    LAST_ERROR.with(|e| e.borrow().as_ref().map(|v| v.code).unwrap_or(0))
+    with_last_error(|slot| slot.as_ref().map_or(0, |v| v.code))
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(fail_stop)]
 pub extern "C" fn lance_last_error_message() -> *const c_char {
-    LAST_ERROR.with(|e| match e.borrow_mut().take() {
+    match with_last_error(Option::take) {
         Some(err) => err.message.into_raw() as *const c_char,
         None => ptr::null(),
-    })
+    }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_string(s: *const c_char) {
     if !s.is_null() {
         unsafe {
             let _ = CString::from_raw(s as *mut c_char);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    fn expect_abort(test_name: &str, probe: impl FnOnce()) {
+        const CHILD: &str = "LANCE_TEST_TLS_ABORT";
+        if std::env::var(CHILD).as_deref() == Ok(test_name) {
+            probe();
+            std::process::exit(2);
+        }
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .env(CHILD, test_name)
+            .args(["--exact", test_name, "--quiet"])
+            .output()
+            .expect("spawn abort child")
+            .status;
+        assert_eq!(status.signal(), Some(6), "expected SIGABRT, got {status:?}");
+    }
+
+    #[test]
+    fn second_panic_during_unwind_aborts() {
+        use crate::ffi::guard::{call, Policy};
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("second panic");
+            }
+        }
+        expect_abort("error::tests::second_panic_during_unwind_aborts", || {
+            call("double_panic", -1, Policy::LastError, || {
+                let _owner = PanicOnDrop;
+                panic!("first panic");
+            });
+        });
+    }
+
+    #[test]
+    fn tls_borrow_conflict_aborts() {
+        expect_abort("error::tests::tls_borrow_conflict_aborts", || {
+            LAST_ERROR.with(|slot| {
+                let _held = slot.borrow_mut();
+                set_last_error(ErrorCode::Runtime, "reenter");
+            });
+        });
+    }
+
+    thread_local! {
+        static DESTROY_PROBE: DestroyProbe = const { DestroyProbe };
+    }
+
+    struct DestroyProbe;
+
+    impl Drop for DestroyProbe {
+        fn drop(&mut self) {
+            clear_last_error();
+        }
+    }
+
+    #[test]
+    fn tls_access_after_destroy_aborts() {
+        expect_abort("error::tests::tls_access_after_destroy_aborts", || {
+            std::thread::spawn(|| {
+                // Initialize the probe first so LAST_ERROR is destroyed first.
+                DESTROY_PROBE.with(|_| {});
+                set_last_error(ErrorCode::Runtime, "tls");
+            })
+            .join()
+            .expect("tls probe thread");
+        });
     }
 }

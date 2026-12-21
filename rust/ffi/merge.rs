@@ -98,6 +98,7 @@ impl Drop for InsertStream {
 
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_merge_begin(
     dataset: *mut c_void,
     max_rows_per_file: u64,
@@ -108,28 +109,22 @@ pub unsafe extern "C" fn lance_merge_begin(
     spill_limit: u64,
     out_merge_handle: *mut *mut c_void,
 ) -> i32 {
-    match merge_begin_inner(
-        dataset,
-        max_rows_per_file,
-        max_rows_per_group,
-        max_bytes_per_file,
-        ingest_batch_budget,
-        spill_directory,
-        spill_limit,
-        out_merge_handle,
-    ) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the caller supplies an empty handle slot.
+    unsafe {
+        super::write::begin_dml(out_merge_handle, "out_merge_handle is null", || {
+            merge_begin_inner(
+                dataset,
+                max_rows_per_file,
+                max_rows_per_group,
+                max_bytes_per_file,
+                ingest_batch_budget,
+                spill_directory,
+                spill_limit,
+            )
+        })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_begin_inner(
     dataset: *mut c_void,
     max_rows_per_file: u64,
@@ -138,14 +133,7 @@ fn merge_begin_inner(
     ingest_batch_budget: u64,
     spill_directory: *const c_char,
     spill_limit: u64,
-    out_merge_handle: *mut *mut c_void,
-) -> FfiResult<()> {
-    if out_merge_handle.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_merge_handle is null",
-        ));
-    }
+) -> FfiResult<Box<MergeHandle>> {
     let dataset = unsafe { dataset_handle(dataset)? }.dataset.clone();
 
     let max_rows_per_file = usize::try_from(max_rows_per_file).map_err(|err| {
@@ -218,13 +206,11 @@ fn merge_begin_inner(
         dataset,
     });
 
-    unsafe {
-        *out_merge_handle = Box::into_raw(handle) as *mut c_void;
-    }
-    Ok(())
+    Ok(handle)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_merge_add_delete_rowids(
     merge_handle: *mut c_void,
     row_ids: *const u64,
@@ -275,6 +261,7 @@ fn merge_add_delete_rowids_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_merge_add_update_batch(
     merge_handle: *mut c_void,
     schema: *mut c_void,
@@ -343,6 +330,7 @@ fn merge_add_update_batch_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_merge_add_insert_batch(
     merge_handle: *mut c_void,
     schema: *mut c_void,
@@ -424,46 +412,32 @@ fn merge_add_insert_batch_inner(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_merge_finish_uncommitted(
     merge_handle: *mut c_void,
     out_transaction: *mut *mut c_void,
 ) -> i32 {
-    match merge_finish_uncommitted_inner(merge_handle, out_transaction) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the caller transfers the matching begin handle.
+    unsafe {
+        super::write::finish_dml(
+            merge_handle.cast(),
+            "merge_handle is null",
+            out_transaction,
+            merge_finish_uncommitted_inner,
+        )
     }
 }
 
 fn merge_finish_uncommitted_inner(
-    merge_handle: *mut c_void,
-    out_transaction: *mut *mut c_void,
-) -> FfiResult<()> {
-    if merge_handle.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "merge_handle is null",
-        ));
-    }
-    if out_transaction.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_transaction is null",
-        ));
-    }
-
+    handle: MergeHandle,
+) -> FfiResult<Option<UncommittedTransaction>> {
     let MergeHandle {
         dataset,
         delete_row_ids,
         updates,
         inserts,
         ..
-    } = *unsafe { Box::from_raw(merge_handle as *mut MergeHandle) };
+    } = handle;
 
     let new_fragments = match inserts {
         Some(mut inserts) => inserts
@@ -531,19 +505,12 @@ fn merge_finish_uncommitted_inner(
         }
     };
 
-    unsafe {
-        *out_transaction = std::ptr::null_mut();
-        if let Some(txn) = maybe_txn {
-            // No affected rows: an update rewrites columns, and Lance would
-            // rebase affected rows as deletions.
-            *out_transaction = UncommittedTransaction::new(txn).into_raw();
-        }
-    }
-
-    Ok(())
+    // No affected rows: Lance would rebase them as deletions.
+    Ok(maybe_txn.map(UncommittedTransaction::new))
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_merge_abort(merge_handle: *mut c_void) {
     if merge_handle.is_null() {
         return;

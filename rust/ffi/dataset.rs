@@ -59,6 +59,7 @@ pub struct LanceFragmentStats {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset(path: *const c_char) -> *mut c_void {
     match open_dataset_inner(path, ptr::null_mut()) {
         Ok(handle) => {
@@ -73,6 +74,7 @@ pub unsafe extern "C" fn lance_open_dataset(path: *const c_char) -> *mut c_void 
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_with_session(
     path: *const c_char,
     session: *mut c_void,
@@ -117,6 +119,7 @@ fn open_dataset_inner(path: *const c_char, session: *mut c_void) -> FfiResult<Da
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_with_storage_options(
     path: *const c_char,
     option_keys: *const *const c_char,
@@ -143,6 +146,7 @@ pub unsafe extern "C" fn lance_open_dataset_with_storage_options(
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_with_storage_options_and_session(
     path: *const c_char,
     option_keys: *const *const c_char,
@@ -174,6 +178,7 @@ pub unsafe extern "C" fn lance_open_dataset_with_storage_options_and_session(
 /// `has_version` distinguishes "latest" from a real version number so callers
 /// never need to reserve a sentinel version value.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_open_dataset_with_storage_options_and_version(
     path: *const c_char,
     option_keys: *const *const c_char,
@@ -283,6 +288,7 @@ fn open_dataset_with_storage_options_inner(
 
 /// Report the version the dataset handle is pinned to.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_version(dataset: *mut c_void, out_version: *mut u64) -> i32 {
     if out_version.is_null() {
         set_last_error(ErrorCode::InvalidArgument, "out_version must not be null");
@@ -471,6 +477,7 @@ where
 /// every version is newer than the timestamp (`out_version` is untouched), and
 /// `-1` on error. An eligible attached head is already pinned and needs no history lookup.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
     dataset: *mut c_void,
     timestamp_micros: i64,
@@ -495,9 +502,9 @@ pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
         && cutoff.includes(handle.dataset.manifest().timestamp())
     {
         // The bound head is the greatest attached version visible to this statement.
+        clear_last_error();
         // SAFETY: out_version was checked above and is writable for this call.
         unsafe { *out_version = head };
-        clear_last_error();
         return 0;
     }
     let selected = match runtime::block_on(async {
@@ -552,13 +559,14 @@ pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
 /// Check out a version from the same dataset handle, preserving its location,
 /// branch, object store and session instead of resolving the namespace again.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_checkout_version(
     dataset: *mut c_void,
     version: u64,
     out_dataset: *mut *mut c_void,
 ) -> i32 {
     // SAFETY: The caller supplies a live dataset handle and a writable output slot.
-    unsafe { checkout_ref(dataset, Ok(Ref::from(version)), out_dataset) }
+    unsafe { checkout_ref(dataset, || Ok(Ref::from(version)), out_dataset) }
 }
 
 fn parse_named_ref(reference: &str) -> FfiResult<Ref> {
@@ -593,21 +601,23 @@ fn parse_named_ref(reference: &str) -> FfiResult<Ref> {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_checkout_named_ref(
     dataset: *mut c_void,
     reference: *const c_char,
     out_dataset: *mut *mut c_void,
 ) -> i32 {
-    // SAFETY: The caller supplies a NUL-terminated reference for the duration of this call.
-    let reference =
-        unsafe { cstr_to_str(reference, "snapshot reference") }.and_then(parse_named_ref);
+    let reference = || {
+        // SAFETY: the caller supplies a NUL-terminated reference for this call.
+        unsafe { cstr_to_str(reference, "snapshot reference") }.and_then(parse_named_ref)
+    };
     // SAFETY: Both handles follow the same contract as numeric checkout.
     unsafe { checkout_ref(dataset, reference, out_dataset) }
 }
 
 unsafe fn checkout_ref(
     dataset: *mut c_void,
-    reference: FfiResult<Ref>,
+    reference: impl FnOnce() -> FfiResult<Ref>,
     out_dataset: *mut *mut c_void,
 ) -> i32 {
     if out_dataset.is_null() {
@@ -626,7 +636,7 @@ unsafe fn checkout_ref(
             return -1;
         }
     };
-    let reference = match reference {
+    let reference = match reference() {
         Ok(reference) => reference,
         Err(err) => {
             set_last_error(err.code, err.message);
@@ -659,17 +669,18 @@ unsafe fn checkout_ref(
             return -1;
         }
     };
-    let new_handle = Box::into_raw(Box::new(handle.with_dataset(checked_out))) as *mut c_void;
-    // SAFETY: Transfer the new handle into the validated output slot.
-    unsafe {
-        ptr::write_unaligned(out_dataset, new_handle);
-    }
+    let new_handle = Box::new(handle.with_dataset(checked_out));
     clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    // SAFETY: transfer the new handle into the validated output slot.
+    unsafe { ptr::write_unaligned(out_dataset, Box::into_raw(new_handle).cast()) };
     0
 }
 
 /// Report whether the dataset manifest enables stable row ids.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_uses_stable_row_ids(
     dataset: *mut c_void,
     out_uses_stable_row_ids: *mut u8,
@@ -713,13 +724,26 @@ pub unsafe extern "C" fn lance_dataset_uses_stable_row_ids(
 ///
 /// Returns `0` on success and `-1` on error.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_checkout_latest_if_stale(
     dataset: *mut c_void,
     out_new_dataset: *mut *mut c_void,
 ) -> i32 {
-    match checkout_latest_if_stale_inner(dataset, out_new_dataset) {
-        Ok(()) => {
+    if out_new_dataset.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_new_dataset is null");
+        return -1;
+    }
+    // SAFETY: the caller provides writable storage even on failure.
+    unsafe { ptr::write_unaligned(out_new_dataset, ptr::null_mut()) };
+    match checkout_latest_if_stale_inner(dataset) {
+        Ok(refreshed) => {
             clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            if let Some(handle) = refreshed {
+                // SAFETY: the validated slot receives sole ownership of the new handle.
+                unsafe { ptr::write_unaligned(out_new_dataset, Box::into_raw(handle).cast()) };
+            }
             0
         }
         Err(err) => {
@@ -773,17 +797,8 @@ pub(crate) async fn refresh_dataset_if_stale(
     Ok(Some(refreshed_dataset))
 }
 
-fn checkout_latest_if_stale_inner(
-    dataset: *mut c_void,
-    out_new_dataset: *mut *mut c_void,
-) -> FfiResult<()> {
-    if out_new_dataset.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_new_dataset is null",
-        ));
-    }
-
+fn checkout_latest_if_stale_inner(dataset: *mut c_void) -> FfiResult<Option<Box<DatasetHandle>>> {
+    // SAFETY: the caller keeps the input handle alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
 
     let refreshed = match runtime::block_on(refresh_dataset_if_stale(&handle.dataset)) {
@@ -797,22 +812,11 @@ fn checkout_latest_if_stale_inner(
         Err(err) => return Err(FfiError::new(ErrorCode::Runtime, format!("runtime: {err}"))),
     };
 
-    let new_handle = match refreshed {
-        Some(refreshed_dataset) => {
-            Box::into_raw(Box::new(handle.with_dataset(refreshed_dataset))) as *mut c_void
-        }
-        None => ptr::null_mut(),
-    };
-
-    // SAFETY: `out_new_dataset` was null-checked above and is provided by the
-    // caller as a valid output location.
-    unsafe {
-        std::ptr::write_unaligned(out_new_dataset, new_handle);
-    }
-    Ok(())
+    Ok(refreshed.map(|dataset| Box::new(handle.with_dataset(dataset))))
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_close_dataset(dataset: *mut c_void) {
     if !dataset.is_null() {
         unsafe {
@@ -822,6 +826,7 @@ pub unsafe extern "C" fn lance_close_dataset(dataset: *mut c_void) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_count_rows(dataset: *mut c_void) -> i64 {
     match dataset_count_rows_inner(dataset) {
         Ok(v) => {
@@ -854,6 +859,7 @@ fn dataset_count_rows_inner(dataset: *mut c_void) -> FfiResult<i64> {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_schema(dataset: *mut c_void) -> *mut c_void {
     match get_schema_inner(dataset) {
         Ok(schema) => {
@@ -873,6 +879,7 @@ fn get_schema_inner(dataset: *mut c_void) -> FfiResult<super::types::SchemaHandl
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_get_schema_for_scan(dataset: *mut c_void) -> *mut c_void {
     match get_schema_for_scan_inner(dataset) {
         Ok(schema) => {
@@ -909,66 +916,63 @@ fn get_schema_for_scan_inner(dataset: *mut c_void) -> FfiResult<super::types::Sc
     Ok(Arc::new(schema))
 }
 
+/// Keep every element owned until the array and its error state are final.
+unsafe fn export_dataset_list<T>(
+    out_len: *mut usize,
+    produce: impl FnOnce() -> FfiResult<Vec<T>>,
+) -> *mut T {
+    if out_len.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_len is null");
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller supplies writable length storage even on failure.
+    unsafe { ptr::write_unaligned(out_len, 0) };
+    let items = match produce() {
+        Ok(items) => items.into_boxed_slice(),
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            return ptr::null_mut();
+        }
+    };
+    clear_last_error();
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(3);
+    // SAFETY: the length slot was initialized above. The matching free function
+    // reconstructs the boxed slice with exactly this length, including zero.
+    unsafe { ptr::write_unaligned(out_len, items.len()) };
+    Box::into_raw(items).cast()
+}
+
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_fragments(
     dataset: *mut c_void,
     out_len: *mut usize,
 ) -> *mut u64 {
-    match dataset_list_fragments_inner(dataset, out_len) {
-        Ok(ptr) => {
-            clear_last_error();
-            ptr
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            ptr::null_mut()
-        }
-    }
+    // SAFETY: the caller provides a null or writable length slot.
+    unsafe { export_dataset_list(out_len, || dataset_list_fragments_inner(dataset)) }
 }
 
-fn dataset_list_fragments_inner(dataset: *mut c_void, out_len: *mut usize) -> FfiResult<*mut u64> {
-    if out_len.is_null() {
-        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
-    }
-
+fn dataset_list_fragments_inner(dataset: *mut c_void) -> FfiResult<Vec<u64>> {
+    // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let ids: Vec<u64> = handle.dataset.fragments().iter().map(|f| f.id).collect();
 
-    let mut boxed = ids.into_boxed_slice();
-    let len = boxed.len();
-    let data = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-
-    unsafe {
-        std::ptr::write_unaligned(out_len, len);
-    }
-    Ok(data)
+    Ok(ids)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_fragment_stats(
     dataset: *mut c_void,
     out_len: *mut usize,
 ) -> *mut LanceFragmentStats {
-    match dataset_list_fragment_stats_inner(dataset, out_len) {
-        Ok(ptr) => {
-            clear_last_error();
-            ptr
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            ptr::null_mut()
-        }
-    }
+    // SAFETY: the caller provides a null or writable length slot.
+    unsafe { export_dataset_list(out_len, || dataset_list_fragment_stats_inner(dataset)) }
 }
 
-fn dataset_list_fragment_stats_inner(
-    dataset: *mut c_void,
-    out_len: *mut usize,
-) -> FfiResult<*mut LanceFragmentStats> {
-    if out_len.is_null() {
-        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
-    }
+fn dataset_list_fragment_stats_inner(dataset: *mut c_void) -> FfiResult<Vec<LanceFragmentStats>> {
+    // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
 
     let sliceable = supports_fragment_slices(&handle.dataset);
@@ -997,18 +1001,11 @@ fn dataset_list_fragment_stats_inner(
         });
     }
 
-    let mut boxed = out.into_boxed_slice();
-    let len = boxed.len();
-    let data = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-
-    unsafe {
-        std::ptr::write_unaligned(out_len, len);
-    }
-    Ok(data)
+    Ok(out)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_fragment_list(ptr: *mut u64, len: usize) {
     if ptr.is_null() {
         return;
@@ -1020,6 +1017,7 @@ pub unsafe extern "C" fn lance_free_fragment_list(ptr: *mut u64, len: usize) {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_fragment_stats_list(ptr: *mut LanceFragmentStats, len: usize) {
     if ptr.is_null() {
         return;
@@ -1031,30 +1029,13 @@ pub unsafe extern "C" fn lance_free_fragment_stats_list(ptr: *mut LanceFragmentS
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_field_stats(
     dataset: *mut c_void,
     out_len: *mut usize,
 ) -> *mut LanceFieldStats {
-    match dataset_list_field_stats_inner(dataset, out_len) {
-        Ok(ptr) => {
-            clear_last_error();
-            ptr
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            ptr::null_mut()
-        }
-    }
-}
-
-/// Transfer a boxed slice to C, writing its length to `out_len`.
-unsafe fn boxed_slice_to_c<T>(items: Vec<T>, out_len: *mut usize) -> *mut T {
-    let mut boxed = items.into_boxed_slice();
-    let len = boxed.len();
-    let data = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    std::ptr::write_unaligned(out_len, len);
-    data
+    // SAFETY: the caller provides a null or writable length slot.
+    unsafe { export_dataset_list(out_len, || dataset_list_field_stats_inner(dataset)) }
 }
 
 macro_rules! fetch_data_stats {
@@ -1072,14 +1053,8 @@ macro_rules! fetch_data_stats {
     };
 }
 
-fn dataset_list_field_stats_inner(
-    dataset: *mut c_void,
-    out_len: *mut usize,
-) -> FfiResult<*mut LanceFieldStats> {
-    if out_len.is_null() {
-        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
-    }
-
+fn dataset_list_field_stats_inner(dataset: *mut c_void) -> FfiResult<Vec<LanceFieldStats>> {
+    // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let stats = fetch_data_stats!(handle);
 
@@ -1092,10 +1067,11 @@ fn dataset_list_field_stats_inner(
         })
         .collect();
 
-    Ok(unsafe { boxed_slice_to_c(out, out_len) })
+    Ok(out)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_field_stats_list(ptr: *mut LanceFieldStats, len: usize) {
     if ptr.is_null() {
         return;
@@ -1108,26 +1084,34 @@ pub unsafe extern "C" fn lance_free_field_stats_list(ptr: *mut LanceFieldStats, 
 
 #[repr(C)]
 pub struct LanceNamedFieldStats {
-    pub name: *const c_char,
-    pub bytes_on_disk: u64,
+    name: *const c_char,
+    bytes_on_disk: u64,
+}
+
+// Elements own their names during construction as well as in the published
+// array. Dropping a partially collected Vec releases every completed name.
+impl Drop for LanceNamedFieldStats {
+    fn drop(&mut self) {
+        if !self.name.is_null() {
+            // SAFETY: every name was transferred once from CString::into_raw.
+            unsafe { drop(std::ffi::CString::from_raw(self.name.cast_mut())) };
+        }
+    }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_named_field_stats(
     dataset: *mut c_void,
     paths: *const *const c_char,
     paths_len: usize,
     out_len: *mut usize,
 ) -> *mut LanceNamedFieldStats {
-    match dataset_list_named_field_stats_inner(dataset, paths, paths_len, out_len) {
-        Ok(ptr) => {
-            clear_last_error();
-            ptr
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            ptr::null_mut()
-        }
+    // SAFETY: the caller provides a null or writable length slot.
+    unsafe {
+        export_dataset_list(out_len, || {
+            dataset_list_named_field_stats_inner(dataset, paths, paths_len)
+        })
     }
 }
 
@@ -1135,12 +1119,8 @@ fn dataset_list_named_field_stats_inner(
     dataset: *mut c_void,
     paths: *const *const c_char,
     paths_len: usize,
-    out_len: *mut usize,
-) -> FfiResult<*mut LanceNamedFieldStats> {
-    if out_len.is_null() {
-        return Err(FfiError::new(ErrorCode::InvalidArgument, "out_len is null"));
-    }
-
+) -> FfiResult<Vec<LanceNamedFieldStats>> {
+    // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let stats = fetch_data_stats!(handle);
 
@@ -1169,20 +1149,26 @@ fn dataset_list_named_field_stats_inner(
             |total, child| total.saturating_add(field_bytes(child, bytes)),
         )
     }
-    let out: Vec<LanceNamedFieldStats> = schema
+    let mut out = Vec::with_capacity(schema.fields.len());
+    for field in schema
         .fields
         .iter()
         .filter(|field| bytes.contains_key(&field.id))
-        .map(|field| LanceNamedFieldStats {
-            name: super::util::to_c_string(&field.name).into_raw(),
+    {
+        out.push(LanceNamedFieldStats {
             bytes_on_disk: field_bytes(field, &bytes),
-        })
-        .collect();
-
-    Ok(unsafe { boxed_slice_to_c(out, out_len) })
+            name: super::util::to_c_string(&field.name).into_raw(),
+        });
+        #[cfg(lance_ffi_fault)]
+        if out.len() == 1 {
+            super::fault::hit(2);
+        }
+    }
+    Ok(out)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_named_field_stats_list(
     ptr: *mut LanceNamedFieldStats,
     len: usize,
@@ -1190,16 +1176,8 @@ pub unsafe extern "C" fn lance_free_named_field_stats_list(
     if ptr.is_null() {
         return;
     }
-    unsafe {
-        let slice = std::slice::from_raw_parts_mut(ptr, len);
-        for item in slice.iter() {
-            if !item.name.is_null() {
-                let _ = std::ffi::CString::from_raw(item.name as *mut c_char);
-            }
-        }
-        let boxed = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
-        drop(boxed);
-    }
+    // SAFETY: the caller returns the unique boxed slice with its original length.
+    unsafe { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len))) };
 }
 
 #[cfg(test)]
@@ -1427,15 +1405,42 @@ mod tests {
     }
 
     #[test]
+    fn dataset_arrays_reset_lengths_on_error() {
+        let mut len = 42;
+        // SAFETY: null datasets are rejected. Each length slot is writable.
+        unsafe {
+            assert!(lance_dataset_list_fragments(ptr::null_mut(), &mut len).is_null());
+            assert_eq!(len, 0);
+            len = 42;
+            assert!(lance_dataset_list_fragment_stats(ptr::null_mut(), &mut len).is_null());
+            assert_eq!(len, 0);
+            len = 42;
+            assert!(lance_dataset_list_field_stats(ptr::null_mut(), &mut len).is_null());
+            assert_eq!(len, 0);
+            len = 42;
+            assert!(lance_dataset_list_named_field_stats(
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+                &mut len
+            )
+            .is_null());
+            assert_eq!(len, 0);
+        }
+    }
+
+    #[test]
     fn test_checkout_latest_if_stale_rejects_invalid_arguments() {
         unsafe {
-            // Null output pointer.
-            let mut refreshed: *mut c_void = ptr::null_mut();
+            // A valid output slot is cleared even on a null dataset handle.
+            let mut sentinel = 0u8;
+            let mut refreshed = ptr::addr_of_mut!(sentinel).cast();
             assert_eq!(
                 lance_dataset_checkout_latest_if_stale(ptr::null_mut(), &mut refreshed),
                 -1
             );
-            // Null dataset handle.
+            assert!(refreshed.is_null());
+            // Null output pointer.
             assert_eq!(
                 lance_dataset_checkout_latest_if_stale(ptr::null_mut(), ptr::null_mut()),
                 -1

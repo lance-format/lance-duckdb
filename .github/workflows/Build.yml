@@ -93,6 +93,19 @@ jobs:
             build/release/src/libduckdb.so*
           if-no-files-found: error
 
+      - name: Check FFI boundaries with abort and unwind
+        run: |
+          target=x86_64-unknown-linux-gnu
+          CARGO_PROFILE_RELEASE_PANIC=unwind cargo build --release --locked --target "$target" --target-dir build/unwind/cargo
+          python3 scripts/check_ffi_guard.py build/{release,unwind}/cargo/"$target"/release/liblance_duckdb_ffi.a
+
+          # Release binaries have already been uploaded. Reuse the dependency
+          # builds for the private drivers to avoid two more copies of Lance.
+          mkdir -p build/ffi-fault
+          mv build/release/cargo build/ffi-fault/abort
+          mv build/unwind/cargo build/ffi-fault/unwind
+          python3 test/ffi/check_boundary.py
+
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && success()
         uses: actions/cache/save@v6
@@ -134,6 +147,9 @@ jobs:
             echo "Tests created files in read-only test/data fixtures" >&2
             exit 1
           fi
+
+      - name: Compare Lance query and write results with DuckDB
+        run: python3 test/scripts/check_engine_semantics.py --library build/release/src/libduckdb.so
 
       - name: Check aggregate memory lifecycle
         run: python3 test/scripts/check_exec_memory_lifecycle.py --library build/release/src/libduckdb.so

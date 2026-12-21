@@ -26,41 +26,30 @@ struct DeleteHandle {
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_delete_begin(
     dataset: *mut c_void,
     out_delete_handle: *mut *mut c_void,
 ) -> i32 {
-    match delete_begin_inner(dataset, out_delete_handle) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
+    // SAFETY: the caller supplies an empty handle slot.
+    unsafe {
+        super::write::begin_dml(out_delete_handle, "out_delete_handle is null", || {
+            delete_begin_inner(dataset)
+        })
     }
 }
 
-fn delete_begin_inner(dataset: *mut c_void, out_delete_handle: *mut *mut c_void) -> FfiResult<()> {
-    if out_delete_handle.is_null() {
-        return Err(FfiError::new(
-            ErrorCode::InvalidArgument,
-            "out_delete_handle is null",
-        ));
-    }
+fn delete_begin_inner(dataset: *mut c_void) -> FfiResult<Box<DeleteHandle>> {
     let dataset = unsafe { dataset_handle(dataset)? }.dataset.clone();
     let handle = Box::new(DeleteHandle {
         dataset,
         row_ids: RoaringTreemap::new(),
     });
-    unsafe {
-        *out_delete_handle = Box::into_raw(handle) as *mut c_void;
-    }
-    Ok(())
+    Ok(handle)
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_delete_add_rowids(
     delete_handle: *mut c_void,
     row_ids: *const u64,
@@ -101,41 +90,41 @@ fn delete_add_rowids_inner(
         // Row ids arrive in no particular order, and a join (`USING`) can
         // repeat one; the set counts every row once.
         handle.row_ids.extend(ids.iter().copied());
+        #[cfg(lance_ffi_fault)]
+        super::fault::hit(2);
     }
     Ok(())
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_delete_finish_uncommitted(
     delete_handle: *mut c_void,
     out_transaction: *mut *mut c_void,
     out_deleted_rows: *mut i64,
 ) -> i32 {
-    match delete_finish_uncommitted_inner(delete_handle, out_transaction, out_deleted_rows) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    let result = delete_finish_uncommitted_inner(delete_handle, out_transaction, out_deleted_rows);
+    // SAFETY: the inner function validates both slots before returning success.
+    unsafe { delete_result(out_transaction, out_deleted_rows, result) }
 }
 
 fn delete_finish_uncommitted_inner(
     delete_handle: *mut c_void,
     out_transaction: *mut *mut c_void,
     out_deleted_rows: *mut i64,
-) -> FfiResult<()> {
+) -> FfiResult<(Option<UncommittedTransaction>, i64)> {
+    // SAFETY: each non-null output is writable and unowned.
+    unsafe { clear_delete_result(out_transaction, out_deleted_rows) };
     if delete_handle.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
             "delete_handle is null",
         ));
     }
-    // Takes ownership: the handle is released on every path.
+    // SAFETY: finish consumes the handle even when its outputs are invalid.
     let handle = unsafe { Box::from_raw(delete_handle as *mut DeleteHandle) };
+    #[cfg(lance_ffi_fault)]
+    super::fault::hit(1);
     if out_transaction.is_null() || out_deleted_rows.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -143,19 +132,9 @@ fn delete_finish_uncommitted_inner(
         ));
     }
 
-    let (maybe_txn, deleted_rows) =
-        match runtime::block_on(row_id_delete_transaction(handle.dataset, handle.row_ids)) {
-            Ok(Ok(v)) => v,
-            Ok(Err(message)) => return Err(FfiError::new(ErrorCode::DatasetDelete, message)),
-            Err(err) => {
-                return Err(FfiError::new(
-                    ErrorCode::DatasetDelete,
-                    format!("runtime: {err}"),
-                ))
-            }
-        };
-    unsafe { write_delete_result(out_transaction, out_deleted_rows, maybe_txn, deleted_rows) };
-    Ok(())
+    runtime::block_on(row_id_delete_transaction(handle.dataset, handle.row_ids))
+        .map_err(|err| FfiError::new(ErrorCode::DatasetDelete, format!("runtime: {err}")))?
+        .map_err(|message| FfiError::new(ErrorCode::DatasetDelete, message))
 }
 
 async fn row_id_delete_transaction(
@@ -202,28 +181,24 @@ async fn row_id_delete_transaction(
 /// A plain `DELETE FROM t`: remove every fragment of the dataset version
 /// pinned for the statement, without streaming its row ids.
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_delete_all_uncommitted(
     dataset: *mut c_void,
     out_transaction: *mut *mut c_void,
     out_deleted_rows: *mut i64,
 ) -> i32 {
-    match delete_all_uncommitted_inner(dataset, out_transaction, out_deleted_rows) {
-        Ok(()) => {
-            clear_last_error();
-            0
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            -1
-        }
-    }
+    let result = delete_all_uncommitted_inner(dataset, out_transaction, out_deleted_rows);
+    // SAFETY: the inner function validates both slots before returning success.
+    unsafe { delete_result(out_transaction, out_deleted_rows, result) }
 }
 
 fn delete_all_uncommitted_inner(
     dataset: *mut c_void,
     out_transaction: *mut *mut c_void,
     out_deleted_rows: *mut i64,
-) -> FfiResult<()> {
+) -> FfiResult<(Option<UncommittedTransaction>, i64)> {
+    // SAFETY: each non-null output is writable and unowned.
+    unsafe { clear_delete_result(out_transaction, out_deleted_rows) };
     if out_transaction.is_null() || out_deleted_rows.is_null() {
         return Err(FfiError::new(
             ErrorCode::InvalidArgument,
@@ -233,8 +208,7 @@ fn delete_all_uncommitted_inner(
     let dataset = unsafe { dataset_handle(dataset)? }.dataset.clone();
     let deleted_fragment_ids: Vec<u64> = dataset.manifest.fragments.iter().map(|f| f.id).collect();
     if deleted_fragment_ids.is_empty() {
-        unsafe { write_delete_result(out_transaction, out_deleted_rows, None, 0) };
-        return Ok(());
+        return Ok((None, 0));
     }
 
     let deleted_rows = match runtime::block_on(dataset.count_rows(None)) {
@@ -257,33 +231,46 @@ fn delete_all_uncommitted_inner(
     // Removing whole fragments has no row addresses to rebase with, as for
     // Lance's own delete of everything.
     let txn = Transaction::new(dataset.manifest.version, operation, None);
-    unsafe {
-        write_delete_result(
-            out_transaction,
-            out_deleted_rows,
-            Some(UncommittedTransaction::new(txn)),
-            deleted_rows,
-        )
-    };
-    Ok(())
+    Ok((Some(UncommittedTransaction::new(txn)), deleted_rows))
 }
 
-unsafe fn write_delete_result(
+unsafe fn clear_delete_result(out_transaction: *mut *mut c_void, out_deleted_rows: *mut i64) {
+    // SAFETY: every supplied output is writable and unowned.
+    if !out_transaction.is_null() {
+        unsafe { out_transaction.write_unaligned(std::ptr::null_mut()) };
+    }
+    if !out_deleted_rows.is_null() {
+        unsafe { out_deleted_rows.write_unaligned(0) };
+    }
+}
+
+unsafe fn delete_result(
     out_transaction: *mut *mut c_void,
     out_deleted_rows: *mut i64,
-    txn: Option<UncommittedTransaction>,
-    deleted_rows: i64,
-) {
-    unsafe {
-        *out_deleted_rows = deleted_rows;
-        *out_transaction = match txn {
-            Some(txn) => txn.into_raw(),
-            None => std::ptr::null_mut(),
-        };
+    result: FfiResult<(Option<UncommittedTransaction>, i64)>,
+) -> i32 {
+    match result {
+        Ok((txn, rows)) => {
+            clear_last_error();
+            #[cfg(lance_ffi_fault)]
+            super::fault::hit(3);
+            let txn = txn.map_or(std::ptr::null_mut(), UncommittedTransaction::into_raw);
+            // SAFETY: both slots are validated and writable. Publish together.
+            unsafe {
+                out_deleted_rows.write_unaligned(rows);
+                out_transaction.write_unaligned(txn);
+            }
+            0
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            -1
+        }
     }
 }
 
 #[no_mangle]
+#[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_delete_abort(delete_handle: *mut c_void) {
     if delete_handle.is_null() {
         return;
@@ -388,6 +375,90 @@ mod tests {
                 dataset as *const DatasetHandle as *mut c_void,
                 txn,
             )
+        }
+    }
+
+    #[test]
+    fn commit_consumes_staged_delete_on_invalid_destination() {
+        use crate::ffi::write::{
+            lance_commit_transaction_to_dataset, lance_commit_transaction_with_storage_options,
+        };
+        use std::ptr::{null, null_mut};
+
+        let (uri, dataset) = write_dataset("invalid-commit", false);
+        let dataset = DatasetHandle::new(dataset);
+        let stage = || {
+            let (pending, _) = stage_delete(&dataset, &[1]);
+            assert!(!pending.is_null());
+            let properties = Arc::new(std::collections::HashMap::new());
+            // SAFETY: stage_delete returned an exclusive pending transaction.
+            // Its property reference must disappear even on validation errors.
+            let txn = unsafe { &mut *pending.cast::<UncommittedTransaction>() };
+            txn.transaction.transaction_properties = Some(properties.clone());
+            (pending, properties)
+        };
+        let invalid = c"\xff".as_ptr();
+        let unused = c"unused".as_ptr();
+        for (path, options, len, code) in [
+            (null(), null(), 0, ErrorCode::InvalidArgument),
+            (unused, null(), 1, ErrorCode::InvalidArgument),
+            (unused, std::ptr::from_ref(&invalid), 1, ErrorCode::Utf8),
+        ] {
+            let (pending, properties) = stage();
+            // SAFETY: null pointers exercise validation. All other inputs are live.
+            let rc = unsafe {
+                lance_commit_transaction_with_storage_options(
+                    path,
+                    options,
+                    options,
+                    len,
+                    null_mut(),
+                    pending,
+                )
+            };
+            assert_eq!(rc, -1);
+            assert_eq!(crate::error::lance_last_error_code(), code as i32);
+            assert_eq!(Arc::strong_count(&properties), 1);
+        }
+        let (pending, properties) = stage();
+        // SAFETY: commit consumes the live transaction even for a null target.
+        let rc = unsafe { lance_commit_transaction_to_dataset(null_mut(), pending) };
+        assert_eq!(rc, -1);
+        assert_eq!(Arc::strong_count(&properties), 1);
+        assert_eq!(remaining_ids(&uri), (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn invalid_outputs_still_consume_dml_handles() {
+        use crate::ffi::merge::{lance_merge_begin, lance_merge_finish_uncommitted};
+        use crate::ffi::update::{lance_update_begin, lance_update_finish_uncommitted};
+        use std::ptr::{null, null_mut};
+
+        let (_, dataset) = write_dataset("null-output", false);
+        let dataset = DatasetHandle::new(dataset);
+        let source = std::ptr::from_ref(&dataset).cast_mut().cast();
+        let refs = Arc::strong_count(&dataset.dataset);
+        let mut handle = null_mut();
+        // SAFETY: source stays live for all calls. Each begin returns one
+        // owned handle and the matching finish consumes it on failure.
+        unsafe {
+            assert_eq!(lance_delete_begin(source, &mut handle), 0);
+            let mut rows = -1;
+            assert_eq!(
+                lance_delete_finish_uncommitted(handle, null_mut(), &mut rows),
+                -1
+            );
+            assert_eq!(rows, 0);
+            assert_eq!(Arc::strong_count(&dataset.dataset), refs);
+            assert_eq!(lance_update_begin(source, 0, null(), 0, &mut handle), 0);
+            assert_eq!(lance_update_finish_uncommitted(handle, null_mut()), -1);
+            assert_eq!(Arc::strong_count(&dataset.dataset), refs);
+            assert_eq!(
+                lance_merge_begin(source, 0, 0, 0, 0, null(), 0, &mut handle),
+                0
+            );
+            assert_eq!(lance_merge_finish_uncommitted(handle, null_mut()), -1);
+            assert_eq!(Arc::strong_count(&dataset.dataset), refs);
         }
     }
 

@@ -146,14 +146,18 @@ static void ReadTableArrowSchema(void *dataset, ArrowSchemaWrapper &root) {
   std::unique_ptr<void, decltype(&lance_free_schema)> handle(
       lance_get_schema(dataset), lance_free_schema);
   if (!handle) {
+    auto error =
+        LanceTakeCheckedError("Failed to get schema from Lance dataset");
     throw IOException("Failed to get schema from Lance dataset" +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   root.arrow_schema = {};
   if (lance_schema_to_arrow(handle.get(), &root.arrow_schema) != 0) {
+    auto error = LanceTakeCheckedError(
+        "Failed to export Lance schema to Arrow C Data Interface");
     throw InvalidInputException(
         "Failed to export Lance schema to Arrow C Data Interface" +
-        LanceFormatErrorSuffix());
+        LanceFormatErrorSuffix(error));
   }
 }
 
@@ -230,38 +234,17 @@ LanceTableEntry::LanceTableEntry(Catalog &catalog, SchemaCatalogEntry &schema,
   timestamp = 0;
 }
 
-static unordered_map<string, string> ParseTsvKvs(const char *ptr) {
-  unordered_map<string, string> out;
-  if (!ptr) {
-    return out;
-  }
-
-  string joined = ptr;
-  lance_free_string(ptr);
-
-  for (auto &line : StringUtil::Split(joined, '\n')) {
-    if (line.empty()) {
-      continue;
-    }
-    auto parts = StringUtil::Split(line, '\t');
-    if (parts.size() != 2) {
-      continue;
-    }
-    out[std::move(parts[0])] = std::move(parts[1]);
-  }
-  return out;
-}
-
 void LanceTableSchema::LoadTableComment(void *dataset) {
-  auto *table_metadata = lance_dataset_list_table_metadata(dataset);
-  if (!table_metadata) {
-    throw IOException("Failed to list table metadata from Lance dataset" +
-                      LanceFormatErrorSuffix());
+  size_t len = 0;
+  auto *value = lance_dataset_get_table_metadata(dataset, "comment", &len);
+  if (value) {
+    comment = Value(len == 0 ? string() : string(value, len));
+    return;
   }
-  auto table_kvs = ParseTsvKvs(table_metadata);
-  auto it = table_kvs.find("comment");
-  if (it != table_kvs.end()) {
-    comment = Value(it->second);
+  auto error = LanceTakeCheckedError("Failed to read Lance table comment");
+  if (error.code != 0) {
+    throw IOException("Failed to read Lance table comment" +
+                      LanceFormatErrorSuffix(error));
   }
 }
 
@@ -304,20 +287,15 @@ static unique_ptr<CatalogEntry> BuildUpdatedLanceTableEntry(
     ClientContext &context, const LanceTableEntry &base, bool internal,
     LanceTableSchema::Reader read_schema = LanceTableSchema::FromDataset) {
   string display_uri;
-  void *dataset = LanceOpenDatasetForTable(context, base, display_uri);
+  LanceDatasetHandle dataset(
+      LanceOpenDatasetForTable(context, base, display_uri));
   if (!dataset) {
+    auto error = LanceTakeCheckedError("Failed to open Lance dataset");
     throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
-  unique_ptr<LanceTableEntry> entry;
-  try {
-    entry = BuildLanceTableEntryFromDataset(context, base, internal, dataset,
-                                            read_schema);
-  } catch (...) {
-    lance_close_dataset(dataset);
-    throw;
-  }
-  lance_close_dataset(dataset);
+  auto entry = BuildLanceTableEntryFromDataset(context, base, internal,
+                                               dataset.get(), read_schema);
   return unique_ptr_cast<LanceTableEntry, CatalogEntry>(std::move(entry));
 }
 
@@ -527,7 +505,8 @@ OpenAtClauseDataset(ClientContext &context, const LanceTableEntry &table,
                       " of Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
   }
-  return make_shared_ptr<LanceDatasetCacheEntry>(dataset, display_uri);
+  return make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(dataset),
+                                                 display_uri);
 }
 
 unique_ptr<LanceTableEntry>
@@ -562,9 +541,9 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
   // ADD COLUMN with an expression and ALTER COLUMN TYPE rewrite fragment data
   // files before publishing the new manifest, so destructive cleanup must not
   // interleave with the DDL.
+  auto cache_key = LanceBuildDatasetCacheKeyForTable(context, *this);
   auto write_ticket = LanceAcquireWriteTicket(
-      context, LanceBuildDatasetCacheKeyForTable(context, *this), true,
-      LanceFencePhysicalUriForTable(context, *this));
+      context, cache_key, true, LanceFencePhysicalUriForTable(context, *this));
 
   string display_uri;
   std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
@@ -575,6 +554,12 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
                       LanceFormatErrorSuffix());
   }
 
+  auto finish_alter = [&](int32_t status, const char *operation) {
+    auto error = LanceFinishPublication(context, cache_key, status);
+    if (!error.empty()) {
+      LanceThrowPublicationError(context, operation + display_uri + error);
+    }
+  };
   switch (info.type) {
   case AlterType::ALTER_TABLE: {
     auto &alter = info.Cast<AlterTableInfo>();
@@ -674,10 +659,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           dataset.get(), &new_schema_root.arrow_schema,
           expr_ptrs.empty() ? nullptr : expr_ptrs.data(), expr_ptrs.size(), 0,
           blob_flags.empty() ? nullptr : blob_flags.data(), blob_flags.size());
-      if (rc != 0) {
-        throw IOException("Failed to add column to Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to add column to Lance dataset: ");
 
       break;
     }
@@ -688,10 +670,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
       }
       const char *cols[1] = {drop.removed_column.c_str()};
       auto rc = lance_dataset_drop_columns(dataset.get(), cols, 1);
-      if (rc != 0) {
-        throw IOException("Failed to drop column from Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to drop column from Lance dataset: ");
       break;
     }
     case AlterTableType::RENAME_COLUMN: {
@@ -700,10 +679,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
                                        &rename.new_name);
       auto rc = lance_dataset_alter_columns_rename(
           dataset.get(), column.c_str(), rename.new_name.c_str());
-      if (rc != 0) {
-        throw IOException("Failed to rename column in Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to rename column in Lance dataset: ");
       break;
     }
     case AlterTableType::ALTER_COLUMN_TYPE: {
@@ -734,10 +710,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
 
       auto rc = lance_dataset_alter_columns_cast(dataset.get(), column.c_str(),
                                                  &new_type_schema.arrow_schema);
-      if (rc != 0) {
-        throw IOException("Failed to change column type in Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to change column type in Lance dataset: ");
       break;
     }
     case AlterTableType::SET_NOT_NULL: {
@@ -750,10 +723,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           ResolveAlterColumn(context, dataset.get(), nn.column_path[0]);
       auto rc = lance_dataset_alter_columns_set_nullable(dataset.get(),
                                                          column.c_str(), 0);
-      if (rc != 0) {
-        throw IOException("Failed to set NOT NULL in Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to set NOT NULL in Lance dataset: ");
       break;
     }
     case AlterTableType::DROP_NOT_NULL: {
@@ -766,10 +736,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           ResolveAlterColumn(context, dataset.get(), nn.column_path[0]);
       auto rc = lance_dataset_alter_columns_set_nullable(dataset.get(),
                                                          column.c_str(), 1);
-      if (rc != 0) {
-        throw IOException("Failed to drop NOT NULL in Lance dataset: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to drop NOT NULL in Lance dataset: ");
       break;
     }
     case AlterTableType::SET_TABLE_OPTIONS: {
@@ -836,10 +803,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           key_lens.empty() ? nullptr : key_lens.data(),
           val_ptrs.empty() ? nullptr : val_ptrs.data(),
           val_lens.empty() ? nullptr : val_lens.data(), key_ptrs.size());
-      if (rc != 0) {
-        throw IOException("Failed to update Lance dataset config: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to update Lance dataset config: ");
       break;
     }
     case AlterTableType::RESET_TABLE_OPTIONS: {
@@ -872,10 +836,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           key_lens.empty() ? nullptr : key_lens.data(),
           val_ptrs.empty() ? nullptr : val_ptrs.data(),
           val_lens.empty() ? nullptr : val_lens.data(), key_ptrs.size());
-      if (rc != 0) {
-        throw IOException("Failed to reset Lance dataset config: " +
-                          display_uri + LanceFormatErrorSuffix());
-      }
+      finish_alter(rc, "Failed to reset Lance dataset config: ");
       break;
     }
     default:
@@ -897,10 +858,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
         ResolveAlterColumn(context, dataset.get(), comment.column_name);
     auto rc = lance_dataset_update_field_metadata(dataset.get(), column.c_str(),
                                                   "comment", comment_ptr);
-    if (rc != 0) {
-      throw IOException("Failed to update column comment in Lance dataset: " +
-                        display_uri + LanceFormatErrorSuffix());
-    }
+    finish_alter(rc, "Failed to update column comment in Lance dataset: ");
     break;
   }
   default:
@@ -908,7 +866,6 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
   }
 
   dataset.reset();
-  LanceInvalidateDatasetCacheForTable(context, *this);
   return BuildUpdatedLanceTableEntry(context, *this, internal);
 }
 
@@ -1093,8 +1050,9 @@ LanceTableEntry::FetchLiveSchema(ClientContext &context,
       LanceGetOrOpenDatasetEntryForTable(context, *this, out_display_uri);
   auto *dataset = entry ? entry->Handle() : nullptr;
   if (!dataset) {
+    auto error = LanceTakeCheckedError("Failed to open Lance dataset");
     throw IOException("Failed to open Lance dataset: " + out_display_uri +
-                      LanceFormatErrorSuffix());
+                      LanceFormatErrorSuffix(error));
   }
   return read_schema(context, dataset);
 }

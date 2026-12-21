@@ -11,6 +11,11 @@ class LogicalInsert;
 class PhysicalPlanGenerator;
 class LanceDatasetCacheEntry;
 
+struct LanceTransactionDeleter {
+  void operator()(void *transaction) const;
+};
+using LanceTransaction = std::unique_ptr<void, LanceTransactionDeleter>;
+
 // What a staged Lance transaction does to its table.
 enum class LanceWriteKind : uint8_t {
   APPEND,  // INSERT
@@ -29,7 +34,7 @@ PhysicalOperator &PlanLanceInsertAppend(ClientContext &context,
 void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
                                 string dataset_uri, vector<string> option_keys,
                                 vector<string> option_values,
-                                void *lance_transaction,
+                                LanceTransaction lance_transaction,
                                 LanceWriteTicketPtr write_ticket);
 
 // Retains the dataset used to build the staged write. At commit, Lance uses
@@ -38,7 +43,7 @@ void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
 void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceTableEntry &table,
                                     shared_ptr<LanceDatasetCacheEntry> dataset,
-                                    void *lance_transaction,
+                                    LanceTransaction lance_transaction,
                                     LanceWriteKind kind,
                                     LanceWriteTicketPtr write_ticket);
 

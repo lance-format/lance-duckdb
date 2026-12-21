@@ -251,7 +251,11 @@ static string NormalizeFenceUri(ClientContext &context, const string &uri) {
   unique_ptr<const char, decltype(&lance_free_string)> value(
       lance_directory_snapshot_root(normalized.c_str(), true),
       lance_free_string);
-  return value ? string(value.get()) : string();
+  if (!value) {
+    LanceTakeCheckedError("Failed to resolve Lance write fence identity");
+    return {};
+  }
+  return value.get();
 }
 
 string LanceFencePhysicalUriForTable(ClientContext &context,

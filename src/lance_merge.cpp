@@ -168,9 +168,9 @@ static void AddInsertChunkToMergeHandle(void *merge_handle, DataChunk &chunk,
   LanceBlobSourceOptionArrays option_arrays;
   BuildLanceBlobSourceOptionArrays(source_options, option_arrays);
 
-  ArrowArray array;
-  memset(&array, 0, sizeof(array));
-  ArrowConverter::ToArrowArray(chunk, &array, props, extension_type_cast);
+  ArrowArrayWrapper array;
+  ArrowConverter::ToArrowArray(chunk, &array.arrow_array, props,
+                               extension_type_cast);
 
   ArrowSchemaWrapper schema;
   schema.arrow_schema = {};
@@ -178,12 +178,10 @@ static void AddInsertChunkToMergeHandle(void *merge_handle, DataChunk &chunk,
                                 column_names, props);
 
   auto rc = lance_merge_add_insert_batch(
-      merge_handle, &schema.arrow_schema, &array, option_arrays.Uris(),
-      option_arrays.KeyOffsets(), option_arrays.ValueOffsets(),
-      option_arrays.Counts(), option_arrays.counts.size());
-  if (array.release) {
-    array.release(&array);
-  }
+      merge_handle, &schema.arrow_schema, &array.arrow_array,
+      option_arrays.Uris(), option_arrays.KeyOffsets(),
+      option_arrays.ValueOffsets(), option_arrays.Counts(),
+      option_arrays.counts.size());
 
   if (rc != 0) {
     throw IOException("Failed to add MERGE insert batch to Lance transaction" +
@@ -206,9 +204,9 @@ static void AddUpdateChunkToMergeHandle(void *merge_handle, DataChunk &chunk,
   unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>>
       extension_type_cast;
 
-  ArrowArray array;
-  memset(&array, 0, sizeof(array));
-  ArrowConverter::ToArrowArray(chunk, &array, props, extension_type_cast);
+  ArrowArrayWrapper array;
+  ArrowConverter::ToArrowArray(chunk, &array.arrow_array, props,
+                               extension_type_cast);
 
   vector<string> names = column_names;
   names.push_back("_rowid");
@@ -223,12 +221,10 @@ static void AddUpdateChunkToMergeHandle(void *merge_handle, DataChunk &chunk,
   BuildLanceBlobSourceOptionArrays(source_options, option_arrays);
 
   auto rc = lance_merge_add_update_batch(
-      merge_handle, &schema.arrow_schema, &array, option_arrays.Uris(),
-      option_arrays.KeyOffsets(), option_arrays.ValueOffsets(),
-      option_arrays.Counts(), option_arrays.counts.size());
-  if (array.release) {
-    array.release(&array);
-  }
+      merge_handle, &schema.arrow_schema, &array.arrow_array,
+      option_arrays.Uris(), option_arrays.KeyOffsets(),
+      option_arrays.ValueOffsets(), option_arrays.Counts(),
+      option_arrays.counts.size());
   if (rc != 0) {
     throw IOException("Failed to add MERGE UPDATE values to Lance transaction" +
                       LanceFormatErrorSuffix());
@@ -843,7 +839,7 @@ PhysicalLanceMergeInto::Finalize(Pipeline &, Event &, ClientContext &context,
     return SinkFinalizeType::READY;
   }
 
-  RegisterLancePinnedTransaction(context, table, dataset, txn,
+  RegisterLancePinnedTransaction(context, table, dataset, LanceTransaction(txn),
                                  LanceWriteKind::REWRITE,
                                  std::move(gstate.write_ticket));
   return SinkFinalizeType::READY;
