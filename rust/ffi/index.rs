@@ -623,11 +623,11 @@ fn dataset_create_index_inner(
     };
 
     let if_not_exists = if_clause != 0;
-    let unsupported_stage = stage && index_type_norm != "BTREE";
+    let unsupported_stage = stage && !matches!(index_type_norm.as_str(), "BTREE" | "INVERTED");
     let staging_error = || {
         FfiError::new(
             ErrorCode::DatasetCreateIndex,
-            "only BTREE creation is supported in explicit Lance transactions",
+            "only BTREE and INVERTED indexes can be created in explicit Lance transactions",
         )
     };
     // Only IF NOT EXISTS can avoid creation. Reject other unsupported
