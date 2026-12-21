@@ -19,6 +19,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include "lance_common.hpp"
+#include "lance_config.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
@@ -34,29 +35,6 @@
 namespace duckdb {
 
 static string EscapeJsonString(const string &s);
-
-static vector<pair<string, string>> ParseTsvRows(const char *ptr) {
-  if (!ptr) {
-    throw IOException("Failed to read Lance dataset config" +
-                      LanceFormatErrorSuffix());
-  }
-
-  std::unique_ptr<const char, decltype(&lance_free_string)> owner(
-      ptr, lance_free_string);
-
-  vector<pair<string, string>> out;
-  for (auto &line : StringUtil::Split(owner.get(), '\n')) {
-    if (line.empty()) {
-      continue;
-    }
-    auto parts = StringUtil::Split(line, '\t');
-    if (parts.size() != 2) {
-      continue;
-    }
-    out.emplace_back(std::move(parts[0]), std::move(parts[1]));
-  }
-  return out;
-}
 
 enum class LanceMaintenanceOp : uint8_t {
   COMPACT = 1,
@@ -522,18 +500,14 @@ static unique_ptr<GlobalTableFunctionState>
 LanceShowAutoCleanupInitGlobal(ClientContext &context,
                                TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceAutoCleanupShowBindData>();
-  string display_uri;
-  auto target = bind_data.dataset_ref.Resolve(context);
-  LanceDatasetHandle dataset(target.Open(context, display_uri));
-  if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
-  }
-
-  vector<pair<string, string>> rows;
-  auto all_configs = ParseTsvRows(lance_dataset_list_config(dataset.get()));
-  unordered_map<string, string> configs(all_configs.begin(), all_configs.end());
   const string prefix = "lance.auto_cleanup.";
+  unordered_map<string, string> configs;
+  for (auto &entry : LanceReadConfig(context, bind_data.dataset_ref)) {
+    if (StringUtil::StartsWith(entry.first, prefix)) {
+      configs.emplace(std::move(entry));
+    }
+  }
+  vector<pair<string, string>> rows;
   auto enabled = configs.count(prefix + "interval") ||
                  configs.count(prefix + "policy_interval");
   rows.emplace_back("enabled", enabled ? "true" : "false");

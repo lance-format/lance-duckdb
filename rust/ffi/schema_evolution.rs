@@ -1470,21 +1470,6 @@ pub unsafe extern "C" fn lance_free_config_entries(ptr: *mut LanceConfigEntry, l
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
-pub unsafe extern "C" fn lance_dataset_list_config(dataset: *mut c_void) -> *const c_char {
-    match dataset_list_kv_inner(dataset, "config") {
-        Ok(s) => {
-            clear_last_error();
-            to_c_string(s).into_raw()
-        }
-        Err(err) => {
-            set_last_error(err.code, err.message);
-            std::ptr::null()
-        }
-    }
-}
-
-#[no_mangle]
-#[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_get_table_metadata(
     dataset: *mut c_void,
     key: *const c_char,
@@ -1528,7 +1513,7 @@ fn dataset_get_table_metadata_inner(
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_list_schema_metadata(dataset: *mut c_void) -> *const c_char {
-    match dataset_list_kv_inner(dataset, "schema_metadata") {
+    match dataset_list_schema_metadata_inner(dataset) {
         Ok(s) => {
             clear_last_error();
             to_c_string(s).into_raw()
@@ -1582,31 +1567,16 @@ fn dataset_list_field_metadata_inner(
     Ok(out)
 }
 
-fn dataset_list_kv_inner(dataset: *mut c_void, which: &'static str) -> FfiResult<String> {
+fn dataset_list_schema_metadata_inner(dataset: *mut c_void) -> FfiResult<String> {
+    // SAFETY: the caller provides a live dataset handle.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let ds = (*handle.dataset).clone();
     let mut out = String::new();
-
-    match which {
-        "config" => {
-            for (k, v) in ds.config().iter() {
-                out.push_str(k);
-                out.push('\t');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        "schema_metadata" => {
-            for (k, v) in ds.schema().metadata.iter() {
-                out.push_str(k);
-                out.push('\t');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        _ => return Err(FfiError::new(ErrorCode::InvalidArgument, "unknown kv type")),
+    for (k, v) in handle.dataset.schema().metadata.iter() {
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(v);
+        out.push('\n');
     }
-
     Ok(out)
 }
 
