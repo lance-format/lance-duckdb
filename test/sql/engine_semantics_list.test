@@ -32,7 +32,7 @@ CREATE VIEW list_scan AS FROM '{TEST_DIR}/list_cases.lance';
 statement ok
 CREATE TEMP TABLE list_readback AS FROM list_scan;
 
-# Direct ordering also runs in check_engine_semantics.py, which reports known differences.
+# check_engine_semantics.py compares direct list ordering against DuckDB.
 foreach source list_cases list_readback
 
 query I rowsort list_less
@@ -59,5 +59,10 @@ endloop
 
 query II
 EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM list_scan WHERE lhs = rhs;
+----
+analyzed_plan	<REGEX>:[\s\S]*"type": "FILTER"[\s\S]*"Lance Filter IR Bytes": "0"[\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM list_scan WHERE id = 8;
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "0"[\s\S]*"Lance Filter IR Bytes": "[1-9][0-9]*"[\s\S]*

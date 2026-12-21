@@ -547,7 +547,8 @@ Filter semantics:
 
 These notes apply when predicate pushdown is enabled. Hybrid search enables it with `prefilter=true`.
 
-- Comparison predicates (`=`, `>`, numeric `IN`, ...) and string predicates (`starts_with`, `LIKE`, `regexp_matches`) push down into Lance.
+- Supported scalar comparisons (`=`, `>`, numeric `IN`, ...) and string predicates (`starts_with`, `LIKE`, `regexp_matches`) push down into Lance.
+- DuckDB evaluates list and array comparisons such as `lhs = rhs`. Requiring such a comparison with `prefilter=true` raises an error. With `prefilter=false`, DuckDB filters only the top-k rows, so it can miss qualifying rows farther away. For exact vector search over matching rows, first run `CREATE TABLE ns.main.eligible AS SELECT id, vec FROM ns.main.items WHERE lhs = rhs` in an attached Lance namespace. Search `ns.main.eligible` with `use_index=false`. Refresh this copy when the source changes.
 - `ILIKE`, `lower`/`upper`, and regular expressions that use `\d`, `\w`, `\s` or `\b` are evaluated by DuckDB, because Lance applies Unicode rules to case mapping and to these classes, so its results would differ from DuckDB's. With `prefilter=true` they raise an error; apply them after the search with `prefilter := false`.
 - Containment predicates over list columns — `array_has_any` and `array_has_all` — push down. With `prefilter=true` and a `LABEL_LIST` index on the list column, Lance answers them from the index; without one, Lance evaluates them with a scan. The index is used for `VARCHAR[]` and `BIGINT[]` element types; narrower integer widths still push and prefilter, but scan.
 - `IS NULL` / `IS NOT NULL` on list columns push down. No scalar index answers them.
