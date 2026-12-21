@@ -101,7 +101,37 @@ custom.note	updated
 lance.compaction.materialize_deletions	true
 lance.compaction.target_rows_per_fragment	1048576
 
-# Config persists across DETACH / ATTACH and is visible via auto_cleanup interoperability.
+# A note that looks like two settings still occupies a single config entry.
+statement ok
+ALTER TABLE cfg_ns.main.t SET (
+  'custom.note' = E'notes\nlance.auto_cleanup.interval\t123\nlance.auto_cleanup.policy_interval\t42'
+);
+
+statement ok
+DETACH cfg_ns;
+
+query TT
+SHOW MAINTENANCE ON '{TEST_DIR}/table_config_ns/t.lance';
+----
+enabled	false
+
+statement ok
+ATTACH '{TEST_DIR}/table_config_ns' AS cfg_ns (TYPE LANCE);
+
+query II
+SELECT count(*) FILTER (WHERE key LIKE 'lance.auto_cleanup.%'),
+       count(*) FILTER (WHERE key = 'custom.note' AND
+         value = E'notes\nlance.auto_cleanup.interval\t123\nlance.auto_cleanup.policy_interval\t42')
+FROM lance_config('cfg_ns.main.t');
+----
+0	1
+
+query TT
+SHOW MAINTENANCE ON cfg_ns.main.t;
+----
+enabled	false
+
+# Only real cleanup entries should appear, even with the note still present.
 statement ok
 ALTER TABLE cfg_ns.main.t SET (
   'lance.auto_cleanup.interval' = 5,
@@ -249,6 +279,23 @@ statement error
 SELECT * FROM lance_config('{TEST_DIR}/missing_config_target.lance');
 ----
 missing_config_target
+
+statement ok
+CREATE TABLE cfg_ns.scheduled AS SELECT 1 AS id;
+
+statement ok
+ALTER TABLE cfg_ns.scheduled SET (
+  'lance.auto_cleanup.policy_interval' = 50,
+  'lance.auto_cleanup.keep_one.per_interval' = '1day',
+  'lance.auto_cleanup.delete_rate_limit' = 17
+);
+
+query TT
+SHOW MAINTENANCE ON cfg_ns.scheduled;
+----
+enabled	true
+delete_rate_limit	17
+policy_interval	50
 
 statement ok
 DETACH cfg_ns;

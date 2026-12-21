@@ -292,7 +292,6 @@ int32_t lance_dataset_list_config_entries(void *dataset,
                                           LanceConfigEntry **out_entries,
                                           size_t *out_len);
 void lance_free_config_entries(LanceConfigEntry *ptr, size_t len);
-const char *lance_dataset_list_config(void *dataset);
 // Returns bytes borrowed from the dataset, or NULL for a missing key or error.
 // The caller must use out_len and keep the dataset handle alive while reading.
 const char *lance_dataset_get_table_metadata(void *dataset, const char *key,
