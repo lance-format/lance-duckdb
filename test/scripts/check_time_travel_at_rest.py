@@ -381,6 +381,13 @@ def main() -> None:
                     )
                     if search_lookups != [3] or search_queries:
                         raise RuntimeError(f"Unexpected search requests: {search_lookups}, {search_queries}")
+            duckdb(
+                attach + "SELECT * FROM lance_vector_search('ns.main.indexed', 'vec', "
+                "[[1,0,0,0]]::FLOAT[][], version=3)",
+                expected_error="multi-vector queries require a dataset path or URI",
+            )
+            if search_queries:
+                raise RuntimeError(f"Unexpected delegated multi-vector search: {search_queries}")
             search = f"SELECT count(*) FROM lance_fts('ns.main.indexed',{term},version="
             duckdb(attach + search + "4)", expected_error="search version not registered")
             if args.library:

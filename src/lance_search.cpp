@@ -840,9 +840,13 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
   auto target = ResolveSearchDataset(context, input.inputs[0],
                                      "lance_vector_search", version.get());
   auto table = target.table;
-  if (table && result->query.token_width) {
-    throw InvalidInputException("lance_vector_search multi-vector queries "
-                                "require a dataset path or URI");
+  // Directory snapshots use the dataset KNN API, which preserves token width.
+  if (table && result->query.token_width &&
+      (!version || !table->IsNamespaceBacked() ||
+       !table->NamespaceConfig().IsDirectory())) {
+    throw InvalidInputException(
+        "lance_vector_search multi-vector queries require a dataset path "
+        "or URI, or an explicit version on a directory-attached table");
   }
   if (table && table->IsNamespaceBacked()) {
     if (result->query.is_uint8 && !version) {
