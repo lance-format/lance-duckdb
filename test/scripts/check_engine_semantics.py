@@ -12,9 +12,7 @@ from check_directory_time_travel import binding_connections
 
 # Observed rows missing from and added to the DuckDB reference, with multiplicity.
 # Retire resolved entries with the fix so a recurrence fails the next run.
-KNOWN = {
-    "timestamp text": ([("1969-12-31 23:59:59.123456",)], [("1969-12-31T23:59:59.123456",)]),
-}
+KNOWN = {}
 
 
 # Use the same family names and row IDs as the Rust kernel reports.
@@ -45,7 +43,7 @@ def reads():
     join = "SELECT id FROM {} JOIN (VALUES (9),(9),(14),(14),(10)) t(k) ON id=k WHERE lhs < rhs ORDER BY id"
     yield "list", "join", join, "filter + residual"
     yield "regex", "scan", "SELECT id FROM {} WHERE regexp_matches(s, '[a&&b]') ORDER BY id", "filter"
-    yield "timestamp", "text", "SELECT max(ts::VARCHAR) AS formatted FROM {}", "exec"
+    yield "timestamp", "text", "SELECT max(ts::VARCHAR) AS formatted FROM {}", "scan"
 
 
 def scan_path(profile):
@@ -177,6 +175,7 @@ def report(results, strict=False):
 
     # A correct case can silently drop out just as easily as a known failure.
     required = {f"{family} {op}" for family in INPUTS for op in ("scan", "groups")}
+    required.add("timestamp text")
     missing_checks = (required | KNOWN.keys()) - seen
     if missing_checks:
         raise AssertionError(f"missing comparisons: {sorted(missing_checks)}")

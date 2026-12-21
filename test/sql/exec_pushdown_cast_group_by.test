@@ -1,5 +1,5 @@
 # name: test/sql/exec_pushdown_cast_group_by.test
-# description: Exec pushdown preserves CAST semantics in GROUP BY
+# description: Preserve DuckDB temporal casts in groups, aggregates and HAVING
 # group: [sql]
 
 require lance
@@ -19,14 +19,12 @@ COPY (
     3.0::DOUBLE AS v
 ) TO '{TEST_DIR}/exec_pushdown_cast_group_by.lance' (FORMAT lance, mode 'overwrite');
 
-query II
-EXPLAIN (FORMAT JSON)
-SELECT CAST(ts AS DATE) AS d, sum(v) AS s
+query IT
+SELECT count(*), max(ts::VARCHAR)
 FROM '{TEST_DIR}/exec_pushdown_cast_group_by.lance'
-GROUP BY d
-ORDER BY d;
+HAVING max(ts::VARCHAR) = '2020-01-02 00:00:00';
 ----
-physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+3	2020-01-02 00:00:00
 
 query TR
 SELECT CAST(ts AS DATE) AS d, sum(v) AS s
@@ -36,3 +34,21 @@ ORDER BY d;
 ----
 2020-01-01	3.0
 2020-01-02	3.0
+
+statement ok
+COPY (FROM (VALUES
+    (DATE '-infinity', TIMESTAMP '-infinity'),
+    (DATE 'infinity', TIMESTAMP 'infinity')
+) t(d, ts)) TO '{TEST_DIR}/exec_temporal_infinity.lance' (FORMAT lance);
+
+query TT
+SELECT min(d::TIMESTAMP), max(d::TIMESTAMP)
+FROM '{TEST_DIR}/exec_temporal_infinity.lance';
+----
+-infinity	infinity
+
+query TT
+SELECT min(ts::DATE), max(ts::DATE)
+FROM '{TEST_DIR}/exec_temporal_infinity.lance';
+----
+-infinity	infinity
