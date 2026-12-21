@@ -1091,7 +1091,29 @@ Notes:
 
 ```sql
 SHOW INDEXES ON 'path/to/dataset.lance';
+SHOW INDEXES ON ns.main.docs WITH COVERAGE;
 ```
+
+`WITH COVERAGE` appends five `UBIGINT` columns after `details`. Plain
+`SHOW INDEXES` keeps its five columns. Both forms also accept `FROM` in place of `ON`.
+
+| Column | Meaning |
+| --- | --- |
+| `segment_count` | Number of segments visible for the logical index |
+| `covered_fragment_count` | Current fragments covered by at least one segment |
+| `current_fragment_count` | Fragments in the selected dataset snapshot |
+| `missing_fragment_count` | Current fragments outside the index |
+| `stale_fragment_count` | Fragment IDs in the index that are absent from the snapshot |
+
+Lance accounts for fragment reuse before reporting coverage. Overlapping
+segments count a fragment once. All four fragment counts are `NULL` for system
+indexes such as `__lance_frag_reuse` and when Lance reports unknown coverage.
+An untrained BTree can have zero covered fragments.
+
+After an append, a positive `missing_fragment_count` can help identify indexes
+to catch up with `ALTER INDEX ... OPTIMIZE`. If all fragments are covered,
+`segment_count` can still grow. Use it to decide how many segments to
+consolidate with `mode = 'merge'`. The existing `rows_indexed` is an estimate.
 
 ### `CALL lance_prewarm_index`
 

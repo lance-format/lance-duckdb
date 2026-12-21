@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::index::scalar::IndexDetails;
@@ -49,9 +49,9 @@ struct OptimizeIndexMetricsOutput {
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
-pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
+pub extern "C" fn lance_get_index_list_schema(with_coverage: u8) -> *mut c_void {
     clear_last_error();
-    Box::into_raw(Box::new(index_list_schema())) as *mut c_void
+    Box::into_raw(Box::new(index_list_schema(with_coverage != 0))) as *mut c_void
 }
 
 #[no_mangle]
@@ -59,10 +59,11 @@ pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
 pub unsafe extern "C" fn lance_create_index_list_stream(
     dataset: *mut c_void,
     pending: *const c_void,
+    with_coverage: u8,
 ) -> *mut c_void {
     // The SQL statement borrows its own transaction until the stream owns its batches.
     let pending = unsafe { pending.cast::<UncommittedTransaction>().as_ref() };
-    match create_index_list_stream_inner(dataset, pending) {
+    match create_index_list_stream_inner(dataset, pending, with_coverage != 0) {
         Ok(stream) => {
             clear_last_error();
             Box::into_raw(Box::new(stream)) as *mut c_void
@@ -157,13 +158,28 @@ struct IndexListRow {
     name: String,
     index_type: String,
     fields: String,
-    rows_indexed: u64,
+    stats: IndexListStats,
     details: Option<String>,
+}
+
+struct IndexListStats {
+    rows_indexed: u64,
+    segment_count: u64,
+    fragments: Option<FragmentCounts>,
+}
+
+#[derive(Debug, PartialEq)]
+struct FragmentCounts {
+    covered: u64,
+    current: u64,
+    missing: u64,
+    stale: u64,
 }
 
 fn create_index_list_stream_inner(
     dataset: *mut c_void,
     pending: Option<&UncommittedTransaction>,
+    with_coverage: bool,
 ) -> FfiResult<StreamHandle> {
     let dataset = &unsafe { dataset_handle(dataset)? }.dataset;
     let (added, removed) = match pending.map(|p| &p.transaction.operation) {
@@ -208,13 +224,15 @@ fn create_index_list_stream_inner(
             .field_path(id)
             .unwrap_or_else(|_| format!("_field_id_{id}"))
     };
-    let rows_covered = |metadata: &[IndexMetadata], fallback| {
-        estimate_rows_indexed(
+    let stats = |metadata: &[IndexMetadata],
+                 description: Option<&dyn lance_index::IndexDescription>| {
+        index_list_stats(
             dataset_total_rows,
             &dataset_frag_ids,
             &frag_rows,
             metadata,
-            fallback,
+            description,
+            with_coverage,
         )
     };
     let mut rows: Vec<_> = indices
@@ -229,7 +247,7 @@ fn create_index_list_stream_inner(
                     .map(|&id| field(id as i32))
                     .collect::<Vec<_>>()
                     .join(","),
-                rows_indexed: rows_covered(d.metadata(), d.rows_indexed()),
+                stats: stats(d.segments(), Some(d.as_ref())),
                 details: d.details().ok(),
             },
             ListedIndex::Legacy(group) => {
@@ -256,7 +274,7 @@ fn create_index_list_stream_inner(
                         .map(field)
                         .collect::<Vec<_>>()
                         .join(","),
-                    rows_indexed: rows_covered(&group, 0),
+                    stats: stats(&group, None),
                     details: Some("{}".to_owned()),
                 }
             }
@@ -289,7 +307,7 @@ fn create_index_list_stream_inner(
                     .map(field)
                     .collect::<Vec<_>>()
                     .join(","),
-                rows_indexed: rows_covered(std::slice::from_ref(meta), 0),
+                stats: stats(std::slice::from_ref(meta), None),
                 details: plugin
                     .details_as_json(&detail.0)
                     .ok()
@@ -298,26 +316,38 @@ fn create_index_list_stream_inner(
         );
     }
 
-    let schema = index_list_schema();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.name))),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|r| &r.index_type),
-            )),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|r| &r.fields),
-            )),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|r| r.rows_indexed),
-            )),
-            Arc::new(StringArray::from_iter(
-                rows.iter().map(|r| r.details.as_deref()),
-            )),
-        ],
-    )
-    .map_err(|err| {
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.name))),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| &r.index_type),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| &r.fields),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.stats.rows_indexed),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.details.as_deref()),
+        )),
+    ];
+    if with_coverage {
+        columns.push(Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.stats.segment_count),
+        )));
+        let counts = |get: fn(&FragmentCounts) -> u64| -> ArrayRef {
+            Arc::new(UInt64Array::from_iter(
+                rows.iter().map(|r| r.stats.fragments.as_ref().map(get)),
+            ))
+        };
+        columns.extend([
+            counts(|f| f.covered),
+            counts(|f| f.current),
+            counts(|f| f.missing),
+            counts(|f| f.stale),
+        ]);
+    }
+    let batch = RecordBatch::try_new(index_list_schema(with_coverage), columns).map_err(|err| {
         FfiError::new(
             ErrorCode::IndexStreamCreate,
             format!("index list batch: {err}"),
@@ -426,19 +456,89 @@ fn list_scalar_indexed_columns_inner(dataset: *mut c_void) -> FfiResult<Vec<Stri
     Ok(cols)
 }
 
-fn estimate_rows_indexed(
+// Used only when Lance has no description (a pending build or a legacy
+// survivor of a pending drop). As in Lance's IndexDescription, an external
+// plugin can manage its own coverage and leave an empty bitmap.
+fn has_fragment_coverage(segment: &IndexMetadata) -> bool {
+    if lance_index::is_system_index(segment) {
+        return false;
+    }
+    let Some(bitmap) = &segment.fragment_bitmap else {
+        return false;
+    };
+    if !bitmap.is_empty() {
+        return true;
+    }
+    let Some(details) = &segment.index_details else {
+        return true;
+    };
+    let details = IndexDetails(details.clone());
+    details.is_vector()
+        || details
+            .get_plugin()
+            .is_ok_and(|p| p.supports_optimization())
+}
+
+fn index_list_stats(
     dataset_total_rows: u64,
     dataset_frag_ids: &roaring::RoaringBitmap,
     frag_rows: &std::collections::HashMap<u32, u64>,
     metadata: &[IndexMetadata],
-    fallback_rows: u64,
-) -> u64 {
+    description: Option<&dyn lance_index::IndexDescription>,
+    with_coverage: bool,
+) -> IndexListStats {
     let mut bitmap = roaring::RoaringBitmap::new();
     for meta in metadata {
         if let Some(b) = &meta.fragment_bitmap {
             bitmap |= b;
         }
     }
+    let fragments = if !with_coverage {
+        None
+    } else if let Some(index) = description {
+        // Lance describes the query view after fragment reuse. A missing
+        // summary (including system indices) must remain unknown.
+        index.fragment_coverage().map(|c| FragmentCounts {
+            covered: c.covered_fragment_count,
+            current: c.current_fragment_count,
+            missing: c.missing_fragment_count,
+            stale: c.stale_fragment_count,
+        })
+    } else if metadata.iter().all(has_fragment_coverage) {
+        // A staged build or legacy survivor has no native description.
+        // Reuse the union used for its row estimate, counting each ID once.
+        let covered = bitmap.intersection_len(dataset_frag_ids);
+        Some(FragmentCounts {
+            covered,
+            current: dataset_frag_ids.len(),
+            missing: dataset_frag_ids.len() - covered,
+            stale: bitmap.len() - covered,
+        })
+    } else {
+        None
+    };
+    IndexListStats {
+        rows_indexed: estimate_rows_indexed(
+            dataset_total_rows,
+            dataset_frag_ids,
+            frag_rows,
+            metadata,
+            &bitmap,
+            description.map_or(0, |d| d.rows_indexed()),
+        ),
+        segment_count: metadata.len() as u64,
+        fragments,
+    }
+}
+
+fn estimate_rows_indexed(
+    dataset_total_rows: u64,
+    dataset_frag_ids: &roaring::RoaringBitmap,
+    frag_rows: &std::collections::HashMap<u32, u64>,
+    metadata: &[IndexMetadata],
+    bitmap: &roaring::RoaringBitmap,
+    fallback_rows: u64,
+) -> u64 {
     if bitmap.is_empty() {
         // Prefer an explicit 0 for indices without fragment coverage (e.g. untrained scalar).
         // Fall back to the description-provided value if we don't have any bitmap information.
@@ -453,7 +553,7 @@ fn estimate_rows_indexed(
 
     // If we can't get per-fragment row counts, but the index covers all fragments, then we can
     // still provide a reasonable estimate.
-    if dataset_total_rows != u64::MAX && bitmap == *dataset_frag_ids {
+    if dataset_total_rows != u64::MAX && bitmap == dataset_frag_ids {
         return dataset_total_rows;
     }
 
@@ -1309,15 +1409,24 @@ where
         .map_err(|_| FfiError::new(ErrorCode::Runtime, "thread panicked"))
 }
 
-fn index_list_schema() -> SchemaHandle {
-    let schema = Schema::new(vec![
+fn index_list_schema(with_coverage: bool) -> SchemaHandle {
+    let mut fields = vec![
         Field::new("index_name", DataType::Utf8, false),
         Field::new("index_type", DataType::Utf8, false),
         Field::new("fields", DataType::Utf8, false),
         Field::new("rows_indexed", DataType::UInt64, false),
         Field::new("details", DataType::Utf8, true),
-    ]);
-    Arc::new(schema)
+    ];
+    if with_coverage {
+        fields.extend([
+            Field::new("segment_count", DataType::UInt64, false),
+            Field::new("covered_fragment_count", DataType::UInt64, true),
+            Field::new("current_fragment_count", DataType::UInt64, true),
+            Field::new("missing_fragment_count", DataType::UInt64, true),
+            Field::new("stale_fragment_count", DataType::UInt64, true),
+        ]);
+    }
+    Arc::new(Schema::new(fields))
 }
 
 #[cfg(test)]
@@ -1426,7 +1535,49 @@ mod tests {
         assert!(
             matches!(visible.as_slice(), [ListedIndex::Legacy(group)] if group.len() == 1 && group[0].uuid == keep.uuid)
         );
-        assert!(surviving_indices(&ds, &[keep]).await.is_err());
+        assert!(surviving_indices(&ds, std::slice::from_ref(&keep))
+            .await
+            .is_err());
+        check_legacy_coverage(keep);
+    }
+
+    fn check_legacy_coverage(keep: IndexMetadata) {
+        let current = [0u32, 1].into_iter().collect();
+        let counts = |segments: &[IndexMetadata]| {
+            index_list_stats(2, &current, &[(0, 1), (1, 1)].into(), segments, None, true)
+        };
+        let mut second = keep.clone();
+        second.uuid = "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        second.fragment_bitmap = Some([0u32, 9].into_iter().collect());
+        let stats = counts(&[keep.clone(), second.clone()]);
+        assert_eq!(stats.rows_indexed, 1);
+        assert_eq!(stats.segment_count, 2);
+        assert_eq!(
+            stats.fragments,
+            Some(FragmentCounts {
+                covered: 1,
+                current: 2,
+                missing: 1,
+                stale: 1
+            })
+        );
+        second.fragment_bitmap = Some([9u32].into_iter().collect());
+        assert_eq!(
+            counts(std::slice::from_ref(&second))
+                .fragments
+                .unwrap()
+                .covered,
+            0
+        );
+        second.fragment_bitmap = None;
+        assert!(!has_fragment_coverage(&second));
+        second.fragment_bitmap = Some(Default::default());
+        assert!(has_fragment_coverage(&second));
+        second.index_details = Some(Default::default());
+        assert_eq!(counts(&[keep, second.clone()]).fragments, None);
+        second.name = "__lance_frag_reuse".into();
+        second.index_details = None;
+        assert_eq!(counts(&[second]).fragments, None);
     }
 
     fn nested_schema() -> lance_core::datatypes::Schema {
