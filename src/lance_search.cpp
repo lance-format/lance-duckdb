@@ -722,12 +722,8 @@ ResolveSearchDataset(ClientContext &context, const Value &target,
                      const string &function_name,
                      optional_ptr<BoundAtClause> at) {
   SearchName(target, "dataset path or table name");
-  auto scope = at && LanceTableEntry::IsNumericAtVersion(*at)
-                   ? LanceVersionScope::ALL_NAMESPACES
-                   : LanceVersionScope::DIRECTORY;
-  return ResolveLanceDataset(context, target,
-                             LanceResolvePolicy::FALLBACK_TO_PATH,
-                             function_name, at, scope);
+  return ResolveLanceDataset(
+      context, target, LanceResolvePolicy::FALLBACK_TO_PATH, function_name, at);
 }
 
 static bool UseNamespaceSearch(ClientContext &context,
@@ -736,28 +732,6 @@ static bool UseNamespaceSearch(ClientContext &context,
   return !version && !table.HasBlobColumns() &&
          (table.NamespaceConfig().IsDirectory() ||
           LanceNamespaceQueryTableEnabled(context));
-}
-
-static shared_ptr<LanceDatasetCacheEntry>
-OpenSearchDataset(ClientContext &context, const LanceResolvedDataset &target,
-                  optional_ptr<BoundAtClause> at, string &display_uri,
-                  bool &cache_hit) {
-  if (!at || target.table) {
-    return target.GetOrOpenCached(context, display_uri, &cache_hit);
-  }
-  display_uri = target.path;
-  if (auto reference = LanceTableEntry::NamedAtReference(*at)) {
-    return LanceGetNamedSnapshotForPath(context, target.path, *reference);
-  }
-  auto version = at->GetValue().GetValue<uint64_t>();
-  auto *dataset = LanceOpenDatasetAtVersion(context, target.path, version);
-  if (!dataset) {
-    throw IOException("Failed to open version %llu of Lance dataset %s%s",
-                      static_cast<unsigned long long>(version), target.path,
-                      LanceFormatErrorSuffix());
-  }
-  return make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(dataset),
-                                                 target.path);
 }
 
 static unique_ptr<FunctionData>
@@ -898,9 +872,8 @@ LanceSearchVectorBind(ClientContext &context, TableFunctionBindInput &input,
         "namespace-backed tables");
   }
 
-  result->dataset_entry =
-      OpenSearchDataset(context, target, version.get(), result->file_path,
-                        result->dataset_cache_hit);
+  result->dataset_entry = target.GetOrOpenSnapshot(
+      context, version.get(), result->file_path, &result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
 
@@ -1726,9 +1699,8 @@ static unique_ptr<FunctionData> LanceFtsBind(ClientContext &context,
         "tables");
   }
 
-  result->dataset_entry =
-      OpenSearchDataset(context, target, version.get(), result->file_path,
-                        result->dataset_cache_hit);
+  result->dataset_entry = target.GetOrOpenSnapshot(
+      context, version.get(), result->file_path, &result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
 
@@ -1806,9 +1778,8 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
         "lance_hybrid_search UINT8 query vectors require a dataset path, "
         "URI or attached table with a supported explicit version");
   }
-  result->dataset_entry =
-      OpenSearchDataset(context, target, version.get(), result->file_path,
-                        result->dataset_cache_hit);
+  result->dataset_entry = target.GetOrOpenSnapshot(
+      context, version.get(), result->file_path, &result->dataset_cache_hit);
   result->dataset =
       result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   // Distance parsing also uses the FFI. Preserve the original open error

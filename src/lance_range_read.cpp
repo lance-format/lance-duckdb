@@ -15,6 +15,7 @@
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
 #include "lance_resolver.hpp"
+#include "lance_table_entry.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -165,6 +166,11 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
   auto result = make_uniq<LanceBlobRangeReadBindData>();
   auto identifier = input.inputs[0].GetValue<string>();
   result->column = input.inputs[1].GetValue<string>();
+  if (identifier.find('\0') != string::npos ||
+      result->column.find('\0') != string::npos) {
+    throw BinderException("lance_read_blob_ranges: dataset and column names "
+                          "cannot contain a NUL byte");
+  }
   if (identifier.empty()) {
     throw BinderException(
         "lance_read_blob_ranges: dataset path or table name must not be empty");
@@ -185,15 +191,27 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
         selector);
   }
 
-  optional_idx version;
-  if (!input.inputs[2].IsNull()) {
-    auto version_value = input.inputs[2].GetValue<int64_t>();
-    if (version_value < 1) {
+  const auto &version = input.inputs[2];
+  unique_ptr<BoundAtClause> at;
+  if (!version.IsNull()) {
+    if (version.type().id() != LogicalTypeId::VARCHAR &&
+        !version.type().IsNumeric() &&
+        version.type().id() != LogicalTypeId::BIGNUM) {
       throw BinderException(
-          "lance_read_blob_ranges: version must be a positive integer or "
-          "NULL for the latest version");
+          "lance_read_blob_ranges: expected a positive version, "
+          "tag or branch reference, or NULL");
     }
-    version = optional_idx(NumericCast<idx_t>(version_value));
+    at = make_uniq<BoundAtClause>(Identifier("VERSION"), version);
+    if (version.type().id() == LogicalTypeId::VARCHAR &&
+        !LanceTableEntry::NamedAtReference(*at)) {
+      // Keep BIGINT's integer spellings (e.g. '01' and '+1'), but never
+      // let a decimal or exponent round to a different snapshot.
+      const auto &text = StringValue::Get(version);
+      const bool strict = text.find_first_of(".eE") != string::npos;
+      at = make_uniq<BoundAtClause>(
+          Identifier("VERSION"),
+          version.DefaultCastAs(LogicalType::BIGINT, strict));
+    }
   } else if (result->selector == LANCE_FFI_BLOB_SELECTOR_ROW_ADDRESS) {
     // Physical row addresses cannot be reinterpreted against an open-ended
     // snapshot; a persisted address must always be bound to the version it
@@ -238,20 +256,16 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
   }
   result->request_id_type = input.input_table_types[result->request_id_idx];
 
-  unique_ptr<BoundAtClause> at;
-  if (version.IsValid()) {
-    at = make_uniq<BoundAtClause>(Identifier("VERSION"),
-                                  Value::UBIGINT(version.GetIndex()));
-  }
-  auto target = ResolveLanceDataset(
-      context, input.inputs[0], LanceResolvePolicy::FALLBACK_TO_PATH,
-      "lance_read_blob_ranges", at.get(), LanceVersionScope::ALL_NAMESPACES);
-  if (target.table) {
+  auto target = ResolveLanceDataset(context, input.inputs[0],
+                                    LanceResolvePolicy::FALLBACK_TO_PATH,
+                                    "lance_read_blob_ranges", at.get());
+  if (target.table || at) {
     string display_uri;
-    result->dataset = target.GetOrOpenCached(context, display_uri, nullptr);
+    result->dataset =
+        target.GetOrOpenSnapshot(context, at.get(), display_uri, nullptr);
   } else {
     LanceDatasetHandle handle(
-        LanceOpenDatasetAtVersion(context, target.path, version));
+        LanceOpenDatasetAtVersion(context, target.path, optional_idx()));
     if (handle) {
       result->dataset = make_shared_ptr<LanceDatasetCacheEntry>(
           std::move(handle), target.path);
@@ -268,8 +282,7 @@ LanceBlobRangeReadBind(ClientContext &context, TableFunctionBindInput &input,
   }
   result->dataset_version = actual_version;
 
-  if (result->selector == LANCE_FFI_BLOB_SELECTOR_ROW_ID &&
-      !version.IsValid()) {
+  if (result->selector == LANCE_FFI_BLOB_SELECTOR_ROW_ID && !at) {
     // `_rowid` is only a stable identity when the manifest enables stable row
     // ids. Otherwise it is the physical address, which must stay bound to the
     // snapshot it was read from.
@@ -478,7 +491,7 @@ void RegisterLanceRangeRead(ExtensionLoader &loader) {
       FunctionSignature()
           .AddPositionalOnly("dataset", LogicalType::VARCHAR)
           .AddPositionalOnly("column", LogicalType::VARCHAR)
-          .AddPositionalOnly("version", LogicalType::BIGINT)
+          .AddPositionalOnly("version", LogicalType::ANY)
           .AddPositionalOnly("selector", LogicalType::VARCHAR)
           .AddPositionalOnly("requests", LogicalType::TABLE),
       nullptr, LanceBlobRangeReadBind);

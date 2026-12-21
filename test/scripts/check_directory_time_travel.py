@@ -100,7 +100,8 @@ def main():
             for target, marker in ((branched, 11), (branched / "tree" / "dev", 91)):
                 locator = str(target).replace("'", "''")
                 sql(
-                    f"COPY (SELECT {marker} AS id, [0,0]::FLOAT[2] AS vec) TO '{locator}' (FORMAT lance, mode 'overwrite')"
+                    f"COPY (SELECT {marker} AS id, [0,0]::FLOAT[2] AS vec, 'x{marker}y'::BLOB AS payload) "
+                    f"TO '{locator}' (FORMAT lance, mode 'overwrite')"
                 )
             escaped_root = str(root).replace("'", "''")
             sql(f"ATTACH '{escaped_root}' AS history (TYPE lance)")
@@ -111,6 +112,12 @@ def main():
                     assert sql(
                         f"SELECT id FROM lance_vector_search('{locator}', 'vec', [0,0], k=1, version='{ref}')", 1
                     ) == [marker]
+                    assert sql(
+                        f"SELECT version, decode(data)::INT FROM lance_read_blob_ranges('{locator}', "
+                        f"'payload', '{ref}', 'row_address', (SELECT 1 AS request_id, _rowaddr AS row_value, "
+                        f"1 AS offset, 2 AS length FROM history.search_fixture AT (VERSION => '{ref}')))",
+                        2,
+                    ) == [4, marker]
 
             original_cwd = Path.cwd()
             current, staged = root / "current", root / "next"
@@ -120,7 +127,10 @@ def main():
                 target = str(path / "t.lance").replace("'", "''")
                 sql(f"COPY (SELECT {marker} AS id) TO '{target}' (FORMAT lance)")
                 vectors = str(path / "vectors.lance").replace("'", "''")
-                sql(f"COPY (SELECT {marker} AS id, [0, 0]::FLOAT[2] AS vec) TO '{vectors}' (FORMAT lance)")
+                sql(
+                    f"COPY (SELECT {marker} AS id, [0, 0]::FLOAT[2] AS vec, 'a'::BLOB AS payload) "
+                    f"TO '{vectors}' (FORMAT lance)"
+                )
             escaped = str(root).replace("'", "''")
             current.symlink_to(root / "first", target_is_directory=True)
             staged.symlink_to(root / "second", target_is_directory=True)
@@ -166,7 +176,7 @@ def main():
             assert sql("SELECT count(*) FROM b.t AT (VERSION => 'tag:release')", 1) == [2]
 
             # Move a tag between a direct path search and an attached scan, in both bind orders.
-            sql("INSERT INTO physical.vectors VALUES (92, [1,0]::FLOAT[2])", client=writer)
+            sql("INSERT INTO physical.vectors VALUES (92, [1,0]::FLOAT[2], 'b')", client=writer)
             sql("ALTER TABLE physical.vectors CREATE TAG 'release' AT VERSION 1", client=writer)
 
             def set_vector_tag(version):
@@ -189,6 +199,17 @@ def main():
             )
             assert counts == [2, 2], counts
             assert sql(f"SELECT count(*) FROM {search}'tag:release')", 1) == [1]
+
+            ranges = (
+                f"lance_read_blob_ranges('{escaped}/current/vectors.lance', 'payload', 'tag:release', "
+                "'row_id', (SELECT 1 AS request_id, 0 AS row_value, 0 AS offset, 1 AS length))"
+            )
+            assert sql(
+                f"SELECT (SELECT version FROM {ranges}), "
+                "(SELECT count(*) FROM b.vectors AT (VERSION => CASE WHEN advance_tag()=1 THEN 'tag:release' END))",
+                2,
+            ) == [1, 1]
+            assert sql(f"SELECT version FROM {ranges}", 1) == [2]
 
             link = root / "vector-alias.lance"
             next_link = root / "next-vector-alias.lance"

@@ -25,6 +25,8 @@ static bool HasUnquotedPathSeparator(const string &input) {
   return false;
 }
 
+enum class LanceVersionScope : uint8_t { DIRECTORY, ALL_NAMESPACES };
+
 static bool CanResolveVersionedTable(ClientContext &context,
                                      const QualifiedName &name,
                                      LanceVersionScope scope) {
@@ -93,8 +95,7 @@ LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
                                          const Value &input,
                                          LanceResolvePolicy policy,
                                          const string &function_name,
-                                         optional_ptr<BoundAtClause> version,
-                                         LanceVersionScope scope) {
+                                         optional_ptr<BoundAtClause> version) {
   if (input.IsNull()) {
     throw InvalidInputException(
         function_name + " requires a non-null dataset path or table name");
@@ -118,6 +119,9 @@ LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
   if (QualifiedName::TryParse(input_str, name, error)) {
     // Only a missing/non-Lance entry falls back to a path. Namespace and
     // storage failures must propagate instead of being retried as path opens.
+    auto scope = version && LanceTableEntry::IsNumericAtVersion(*version)
+                     ? LanceVersionScope::ALL_NAMESPACES
+                     : LanceVersionScope::DIRECTORY;
     auto entry = LookupDatasetTable(context, name, version, scope);
     if (entry) {
       auto *table = dynamic_cast<LanceTableEntry *>(entry.get());
@@ -126,7 +130,7 @@ LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
             (!table->IsNamespaceBacked() ||
              !table->NamespaceConfig().IsDirectory() ||
              !table->IsHistorical())) {
-          throw BinderException("Search by version requires a dataset path, "
+          throw BinderException("Named versions require a dataset path, "
                                 "URI or directory-attached Lance table");
         }
         if (version && !table->IsHistorical()) {
@@ -176,13 +180,27 @@ void *LanceResolvedDataset::Open(ClientContext &context,
   return LanceOpenDataset(context, path);
 }
 
-shared_ptr<LanceDatasetCacheEntry> LanceResolvedDataset::GetOrOpenCached(
-    ClientContext &context, string &display_uri, bool *cache_hit) const {
+shared_ptr<LanceDatasetCacheEntry> LanceResolvedDataset::GetOrOpenSnapshot(
+    ClientContext &context, optional_ptr<BoundAtClause> version,
+    string &display_uri, bool *cache_hit) const {
   if (table) {
     return LanceGetOrOpenDatasetEntryForTable(context, *table, display_uri,
                                               cache_hit);
   }
   display_uri = path;
+  if (version) {
+    if (auto reference = LanceTableEntry::NamedAtReference(*version)) {
+      return LanceGetNamedSnapshotForPath(context, path, *reference);
+    }
+    auto number = LanceTableEntry::ParseNumericAtVersion(*version);
+    LanceDatasetHandle handle(LanceOpenDatasetAtVersion(context, path, number));
+    if (!handle) {
+      throw IOException("Failed to open version %llu of Lance dataset %s%s",
+                        static_cast<unsigned long long>(number), path,
+                        LanceFormatErrorSuffix());
+    }
+    return make_shared_ptr<LanceDatasetCacheEntry>(std::move(handle), path);
+  }
   auto entry = LanceGetOrOpenDatasetEntry(context, path, cache_hit);
   if (entry) {
     display_uri = entry->DisplayUri();

@@ -353,6 +353,9 @@ def main() -> None:
             media_denied = False
             media_allow_current = True
             duckdb(
+                attach + blob_query("'tag:release'", "row_id"), expected_error="directory-attached Lance table", cwd=tmp
+            )
+            duckdb(
                 attach + "PREPARE latest_blob AS " + blob_query("NULL", "row_id") + "; "
                 "PREPARE fixed_blob AS " + fixed_blob + "; EXECUTE latest_blob; "
                 f"COPY (SELECT 1) TO '{media_published}'; EXECUTE latest_blob; EXECUTE fixed_blob;",
