@@ -110,6 +110,12 @@ statement ok
 ALTER TABLE ns.main.alter_table_schema_evolution
   ADD COLUMN null_timestamp_default TIMESTAMP_MS DEFAULT NULL;
 
+statement error
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN timestamp_infinity_default TIMESTAMP DEFAULT TIMESTAMP 'infinity';
+----
+<REGEX>:.*produced NULL for non-NULL value.*
+
 statement ok
 INSERT INTO ns.main.alter_table_schema_evolution (id)
 VALUES (5);
