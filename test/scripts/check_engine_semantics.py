@@ -13,10 +13,7 @@ from check_directory_time_travel import binding_connections
 # Observed rows missing from and added to the DuckDB reference, with multiplicity.
 # Retire resolved entries with the fix so a recurrence fails the next run.
 KNOWN = {
-    "regex scan": ([(1,), (2,), (3,)], []),
-    "regex update": ([(1, "changed"), (2, "changed"), (3, "changed")], [(1, "a"), (2, "b"), (3, "&")]),
     "timestamp text": ([("1969-12-31 23:59:59.123456",)], [("1969-12-31T23:59:59.123456",)]),
-    "default values": ([(1, 2, "1970-01-01 00:00:00.124")], [(1, 1, "1970-01-01 00:00:00.123")]),
 }
 
 
