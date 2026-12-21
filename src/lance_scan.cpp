@@ -891,10 +891,12 @@ static void CastRowIdToDuckDBRowType(Vector &src, Vector &dst, idx_t count) {
   }
 }
 
+template <class IsRowId>
 static bool TryExtractRowIdValues(const Expression &expr,
+                                  const IsRowId &is_row_id,
                                   vector<Value> &values) {
   if (auto child = ExpressionFilter::GetOptionalFilterChild(expr)) {
-    return TryExtractRowIdValues(*child, values);
+    return TryExtractRowIdValues(*child, is_row_id, values);
   }
   if (BoundComparisonExpression::IsComparison(expr)) {
     auto &comparison_expr = expr.Cast<BoundFunctionExpression>();
@@ -904,12 +906,10 @@ static bool TryExtractRowIdValues(const Expression &expr,
       return false;
     }
     Value value;
-    if (ExpressionFilter::IsSimpleFilterColumnRef(
-            *comparison_expr.GetChildren()[0]) &&
+    if (is_row_id(*comparison_expr.GetChildren()[0]) &&
         TryGetRowIdConstant(*comparison_expr.GetChildren()[1], value)) {
       values.push_back(std::move(value));
-    } else if (ExpressionFilter::IsSimpleFilterColumnRef(
-                   *comparison_expr.GetChildren()[1]) &&
+    } else if (is_row_id(*comparison_expr.GetChildren()[1]) &&
                TryGetRowIdConstant(*comparison_expr.GetChildren()[0], value)) {
       values.push_back(std::move(value));
     } else {
@@ -918,8 +918,7 @@ static bool TryExtractRowIdValues(const Expression &expr,
   } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
              expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
     const auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-    if (children.size() < 2 ||
-        !ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
+    if (children.size() < 2 || !is_row_id(*children[0])) {
       return false;
     }
     for (idx_t i = 1; i < children.size(); i++) {
@@ -935,21 +934,44 @@ static bool TryExtractRowIdValues(const Expression &expr,
   return true;
 }
 
+// A positive WHERE predicate selects each source row at most once. Lance take
+// preserves request multiplicity, so collect unique ids in first-seen order.
+template <class IsRowId>
 static bool TryExtractTakeRowIdsFromExpression(const Expression &expr,
+                                               const IsRowId &is_row_id,
                                                vector<uint64_t> &out_row_ids) {
   vector<Value> values;
-  if (!TryExtractRowIdValues(expr, values)) {
-    return false;
+  vector<const Expression *> pending{&expr};
+  while (!pending.empty()) {
+    auto &current = *pending.back();
+    pending.pop_back();
+    if (current.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+        current.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+      auto &children = current.Cast<BoundConjunctionExpression>().GetChildren();
+      for (auto it = children.rbegin(); it != children.rend(); ++it) {
+        pending.push_back(it->get());
+      }
+    } else if (!TryExtractRowIdValues(current, is_row_id, values)) {
+      return false;
+    }
   }
+
+  unordered_set<uint64_t> seen;
   for (const auto &value : values) {
+    if (value.IsNull()) {
+      continue;
+    }
     uint64_t row_id;
     if (!TryParseRowIdValue(value, row_id)) {
       throw InvalidInputException("Lance point lookup requires non-negative "
                                   "integer rowid/_rowid values");
     }
-    out_row_ids.push_back(row_id);
+    if (seen.insert(row_id).second) {
+      out_row_ids.push_back(row_id);
+    }
   }
-  return true;
+  // An empty take list means a full scan. Leave all-NULL predicates to DuckDB.
+  return !out_row_ids.empty();
 }
 
 static bool TryExtractTakeRowIdsFromFilter(const TableFilter &filter,
@@ -961,8 +983,9 @@ static bool TryExtractTakeRowIdsFromFilter(const TableFilter &filter,
   // single-value equality filter prunes the rowid projection before physical
   // planning, so a fallback that recreates the logical filter would reference
   // a binding that no longer exists.
-  return TryExtractTakeRowIdsFromExpression(*expression_filter.expr,
-                                            out_row_ids);
+  return TryExtractTakeRowIdsFromExpression(
+      *expression_filter.expr, ExpressionFilter::IsSimpleFilterColumnRef,
+      out_row_ids);
 }
 
 static bool IsTakeRowIdFilter(const TableFilter &filter) {
@@ -988,7 +1011,8 @@ static bool TryExtractRuntimeTakeRowIds(const Expression &expr,
     return false;
   }
   vector<Value> values;
-  if (!TryExtractRowIdValues(expr, values)) {
+  if (!TryExtractRowIdValues(expr, ExpressionFilter::IsSimpleFilterColumnRef,
+                             values)) {
     return false;
   }
   vector<uint64_t> row_ids;
@@ -1005,6 +1029,33 @@ static bool TryExtractRuntimeTakeRowIds(const Expression &expr,
   row_ids.erase(std::unique(row_ids.begin(), row_ids.end()), row_ids.end());
   out_row_ids = std::move(row_ids);
   return true;
+}
+
+static bool TryExtractTakeRowIdsFromExpression(const LogicalGet &get,
+                                               const Expression &expr,
+                                               vector<uint64_t> &out_row_ids) {
+  auto is_row_id = [&](const Expression &candidate) {
+    const auto &columns = get.GetColumnIds();
+    idx_t index;
+    if (candidate.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+      const auto &binding =
+          candidate.Cast<BoundColumnRefExpression>().Binding();
+      if (binding.table_index != get.table_index) {
+        return false;
+      }
+      index = binding.column_index.GetIndex();
+    } else if (candidate.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+      index = candidate.Cast<BoundReferenceExpression>().Index();
+    } else {
+      return false;
+    }
+    if (index >= columns.size()) {
+      return false;
+    }
+    auto id = columns[index].GetPrimaryIndex();
+    return id == COLUMN_IDENTIFIER_ROW_ID || IsLanceVirtualRowIdColumnId(id);
+  };
+  return TryExtractTakeRowIdsFromExpression(expr, is_row_id, out_row_ids);
 }
 
 // A point lookup would replace the sample. Keep the predicate so DuckDB
@@ -1054,110 +1105,6 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
     get_column_names.push_back(scan_bind.names[col_id]);
   }
 
-  auto is_rowid_ref = [&](const BoundColumnRefExpression &colref) {
-    if (colref.Binding().table_index != get.table_index ||
-        colref.Binding().column_index >= col_ids.size()) {
-      return false;
-    }
-    auto col_id = col_ids[colref.Binding().column_index].GetPrimaryIndex();
-    return col_id == COLUMN_IDENTIFIER_ROW_ID ||
-           IsLanceVirtualRowIdColumnId(col_id);
-  };
-
-  std::function<bool(const Expression &, vector<uint64_t> &)>
-      try_extract_rowids;
-  try_extract_rowids = [&](const Expression &expr, vector<uint64_t> &out) {
-    if (expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
-        expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
-      auto &op = expr.Cast<BoundOperatorExpression>();
-      if (op.GetChildren().size() <= 1 || !op.GetChildren()[0] ||
-          op.GetChildren()[0]->GetExpressionClass() !=
-              ExpressionClass::BOUND_COLUMN_REF) {
-        return false;
-      }
-      auto &colref = op.GetChildren()[0]->Cast<BoundColumnRefExpression>();
-      if (!is_rowid_ref(colref)) {
-        return false;
-      }
-      out.clear();
-      out.reserve(op.GetChildren().size() - 1);
-      for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-        auto &child = op.GetChildren()[i];
-        Value value;
-        if (!child || !TryGetRowIdConstant(*child, value)) {
-          return false;
-        }
-        uint64_t row_id = 0;
-        if (!TryParseRowIdValue(value, row_id)) {
-          throw InvalidInputException(
-              "Lance point lookup requires non-negative integer rowid/_rowid "
-              "values");
-        }
-        out.push_back(row_id);
-      }
-      return true;
-    }
-
-    if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
-        BoundComparisonExpression::IsComparison(expr)) {
-      auto &cmp = expr.Cast<BoundFunctionExpression>();
-      if (!cmp.GetChildren()[0] || !cmp.GetChildren()[1]) {
-        return false;
-      }
-      auto extract_one = [&](const Expression &lhs,
-                             const Expression &rhs) -> bool {
-        if (lhs.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-          return false;
-        }
-        auto &colref = lhs.Cast<BoundColumnRefExpression>();
-        if (!is_rowid_ref(colref)) {
-          return false;
-        }
-        uint64_t row_id = 0;
-        Value value;
-        if (!TryGetRowIdConstant(rhs, value)) {
-          return false;
-        }
-        if (!TryParseRowIdValue(value, row_id)) {
-          throw InvalidInputException(
-              "Lance point lookup requires non-negative integer rowid/_rowid "
-              "values");
-        }
-        out.clear();
-        out.push_back(row_id);
-        return true;
-      };
-      if (extract_one(*cmp.GetChildren()[0], *cmp.GetChildren()[1])) {
-        return true;
-      }
-      if (extract_one(*cmp.GetChildren()[1], *cmp.GetChildren()[0])) {
-        return true;
-      }
-      return false;
-    }
-
-    if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR &&
-        expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-      auto &conj = expr.Cast<BoundConjunctionExpression>();
-      vector<uint64_t> child_out;
-      out.clear();
-      out.reserve(conj.GetChildren().size());
-      for (auto &child : conj.GetChildren()) {
-        if (!child) {
-          return false;
-        }
-        child_out.clear();
-        if (!try_extract_rowids(*child, child_out) || child_out.empty()) {
-          return false;
-        }
-        out.insert(out.end(), child_out.begin(), child_out.end());
-      }
-      return !out.empty();
-    }
-
-    return false;
-  };
-
   for (auto &expr : filters) {
     if (!expr || expr->HasParameter() || expr->IsVolatile()) {
       continue;
@@ -1165,10 +1112,9 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
     if (CanPushDownRowIdLookup(get, scan_bind) &&
         scan_bind.take_row_ids.empty()) {
       vector<uint64_t> take_row_ids;
-      if (try_extract_rowids(*expr, take_row_ids) && !take_row_ids.empty()) {
+      if (TryExtractTakeRowIdsFromExpression(get, *expr, take_row_ids)) {
         scan_bind.take_row_ids = std::move(take_row_ids);
-        // Point selections are already narrow and may contain repeated ids.
-        // A SEMI join on those ids would not preserve LIMIT cardinality.
+        // Point selections already avoid a full payload scan.
         get.function.late_materialization = false;
       }
     }
@@ -3045,142 +2991,6 @@ static bool IsLanceScanTableFunction(const BoundTableFunction &fn) {
          fn.GetName() == "__lance_namespace_scan";
 }
 
-static bool IsLanceRowIdColumn(const LogicalGet &get,
-                               const LanceScanBindData &scan_bind,
-                               const BoundColumnRefExpression &colref) {
-  if (colref.Binding().table_index != get.table_index) {
-    return false;
-  }
-  auto &col_ids = get.GetColumnIds();
-  if (colref.Binding().column_index >= col_ids.size()) {
-    return false;
-  }
-
-  auto col_id = col_ids[colref.Binding().column_index].GetPrimaryIndex();
-  (void)scan_bind;
-  return col_id == COLUMN_IDENTIFIER_ROW_ID ||
-         IsLanceVirtualRowIdColumnId(col_id);
-}
-
-static bool IsLanceRowIdColumn(const LogicalGet &get,
-                               const LanceScanBindData &scan_bind,
-                               const BoundReferenceExpression &ref) {
-  auto &col_ids = get.GetColumnIds();
-  auto idx = NumericCast<idx_t>(ref.Index());
-  if (idx >= col_ids.size()) {
-    return false;
-  }
-
-  auto col_id = col_ids[idx].GetPrimaryIndex();
-  (void)scan_bind;
-  return col_id == COLUMN_IDENTIFIER_ROW_ID ||
-         IsLanceVirtualRowIdColumnId(col_id);
-}
-
-static bool TryExtractTakeRowIdsFromExpression(
-    const LogicalGet &get, const LanceScanBindData &scan_bind,
-    const Expression &expr, vector<uint64_t> &out_row_ids) {
-  auto is_row_id = [&](const Expression &candidate) {
-    switch (candidate.GetExpressionClass()) {
-    case ExpressionClass::BOUND_COLUMN_REF:
-      return IsLanceRowIdColumn(get, scan_bind,
-                                candidate.Cast<BoundColumnRefExpression>());
-    case ExpressionClass::BOUND_REF:
-      return IsLanceRowIdColumn(get, scan_bind,
-                                candidate.Cast<BoundReferenceExpression>());
-    default:
-      return false;
-    }
-  };
-
-  auto parse_row_id = [&](const Value &v, uint64_t &out) {
-    if (!TryParseRowIdValue(v, out)) {
-      throw InvalidInputException("Lance point lookup requires non-negative "
-                                  "integer rowid/_rowid values");
-    }
-    return true;
-  };
-
-  if (expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
-      expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
-    auto &op = expr.Cast<BoundOperatorExpression>();
-    if (op.GetChildren().size() <= 1 || !op.GetChildren()[0] ||
-        !is_row_id(*op.GetChildren()[0])) {
-      return false;
-    }
-
-    out_row_ids.clear();
-    out_row_ids.reserve(op.GetChildren().size() - 1);
-    for (idx_t i = 1; i < op.GetChildren().size(); i++) {
-      auto &child = op.GetChildren()[i];
-      Value value;
-      if (!child || !TryGetRowIdConstant(*child, value)) {
-        return false;
-      }
-      uint64_t row_id = 0;
-      parse_row_id(value, row_id);
-      out_row_ids.push_back(row_id);
-    }
-    return true;
-  }
-
-  auto try_extract_equal = [&](const Expression &candidate, uint64_t &out) {
-    if (candidate.GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
-        !BoundComparisonExpression::IsComparison(candidate)) {
-      return false;
-    }
-    auto &cmp = candidate.Cast<BoundFunctionExpression>();
-    if (!cmp.GetChildren()[0] || !cmp.GetChildren()[1]) {
-      return false;
-    }
-
-    Value value;
-    if (is_row_id(*cmp.GetChildren()[0]) &&
-        TryGetRowIdConstant(*cmp.GetChildren()[1], value)) {
-      parse_row_id(value, out);
-      return true;
-    }
-    if (is_row_id(*cmp.GetChildren()[1]) &&
-        TryGetRowIdConstant(*cmp.GetChildren()[0], value)) {
-      parse_row_id(value, out);
-      return true;
-    }
-    return false;
-  };
-
-  if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR &&
-      expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-    out_row_ids.clear();
-    vector<const Expression *> stack;
-    stack.push_back(&expr);
-    while (!stack.empty()) {
-      auto *current = stack.back();
-      stack.pop_back();
-      if (!current) {
-        continue;
-      }
-      if (current->GetExpressionType() == ExpressionType::CONJUNCTION_OR &&
-          current->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-        auto &conj = current->Cast<BoundConjunctionExpression>();
-        // Preserve left-to-right evaluation order.
-        for (auto it = conj.GetChildren().rbegin();
-             it != conj.GetChildren().rend(); ++it) {
-          stack.push_back(it->get());
-        }
-        continue;
-      }
-      uint64_t row_id = 0;
-      if (!try_extract_equal(*current, row_id)) {
-        return false;
-      }
-      out_row_ids.push_back(row_id);
-    }
-    return !out_row_ids.empty();
-  }
-
-  return false;
-}
-
 static unique_ptr<LogicalOperator>
 LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
   for (auto &child : op->children) {
@@ -3228,8 +3038,8 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
     bool can_take = scan_bind.take_row_ids.empty();
     if (can_take) {
       auto filter_expr = rowid_filter->ToExpression(*colref);
-      can_take = TryExtractTakeRowIdsFromExpression(*filter_expr, row_ids) &&
-                 !row_ids.empty();
+      can_take = TryExtractTakeRowIdsFromExpression(
+          *filter_expr, ExpressionFilter::IsSimpleFilterColumnRef, row_ids);
     }
     if (can_take) {
       scan_bind.take_row_ids = std::move(row_ids);
@@ -3295,8 +3105,8 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
   idx_t idx = 0;
   bool found = false;
   for (idx_t i = 0; i < filter_op.expressions.size(); i++) {
-    if (TryExtractTakeRowIdsFromExpression(
-            get, scan_bind, *filter_op.expressions[i], row_ids)) {
+    if (TryExtractTakeRowIdsFromExpression(get, *filter_op.expressions[i],
+                                           row_ids)) {
       found = true;
       idx = i;
       break;
@@ -3306,7 +3116,7 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
     return op;
   }
 
-  scan_bind.take_row_ids = row_ids;
+  scan_bind.take_row_ids = std::move(row_ids);
   filter_op.expressions.erase(filter_op.expressions.begin() +
                               NumericCast<std::ptrdiff_t>(idx));
   if (filter_op.expressions.empty()) {
