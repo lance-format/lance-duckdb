@@ -16,6 +16,18 @@ COPY (
   ) t(s)
 ) TO '{TEST_DIR}/regex_pushdown.lance' (FORMAT lance, mode 'overwrite');
 
+statement ok
+ATTACH '{TEST_DIR}/regex_pushdown_update' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.regex_values AS SELECT * FROM (VALUES
+  (1, 'a'),
+  (2, 'b'),
+  (3, '&'),
+  (4, 'c'),
+  (5, NULL)
+) t(id, s);
+
 # Basic regexp_matches
 query I
 SELECT count(*) FROM '{TEST_DIR}/regex_pushdown.lance' WHERE regexp_matches(s, 'a.c');
@@ -50,3 +62,24 @@ query II
 EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM '{TEST_DIR}/regex_pushdown.lance' WHERE regexp_matches(s, 'a.c', 'p');
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "[1-9][0-9]*"[\s\S]*
+
+# RE2 treats && literally in a character class. Keep this predicate in DuckDB
+# because Rust regex interprets it as character class intersection.
+query I
+SELECT string_agg(id::VARCHAR, ',' ORDER BY id)
+FROM ns.main.regex_values
+WHERE regexp_matches(s, '[a&&b]');
+----
+1,2,3
+
+statement ok
+UPDATE ns.main.regex_values SET s = 'changed' WHERE regexp_matches(s, '[a&&b]');
+
+query II
+SELECT id, s FROM ns.main.regex_values ORDER BY id;
+----
+1	changed
+2	changed
+3	changed
+4	c
+5	NULL
