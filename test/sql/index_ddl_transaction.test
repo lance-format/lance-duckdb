@@ -171,13 +171,70 @@ read-only
 statement ok writer
 ROLLBACK;
 
+# A raw tokenizer matches the whole value. Only SHOW sees the pending index.
+statement ok writer
+CREATE TABLE idx.articles AS SELECT * FROM (VALUES (1, 'orchid'), (2, 'orchid petal')) t(id, body);
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX IF NOT EXISTS by_text ON idx.articles (body) USING INVERTED WITH (base_tokenizer='raw');
+
+query TTTIT writer
+SHOW INDEXES ON idx.articles;
+----
+by_text	Inverted	body	2	<REGEX>:.*
+
+query TTTIT observer
+SHOW INDEXES ON idx.articles;
+----
+
+query I writer
+SELECT id FROM lance_fts('idx.main.articles', 'body', 'orchid') ORDER BY id;
+----
+1
+2
+
+statement error observer
+VACUUM LANCE idx.main.articles WITH (older_than_seconds=0, delete_unverified=true);
+----
+delete_unverified cannot run while a transaction has uncommitted Lance writes
+
+statement ok writer
+ROLLBACK;
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.articles');
+----
+1
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+CREATE INDEX by_text ON idx.articles (body) USING INVERTED WITH (base_tokenizer='raw');
+
+statement ok writer
+COMMIT;
+
+query I observer
+SELECT id FROM lance_fts('idx.main.articles', 'body', 'orchid') ORDER BY id;
+----
+1
+
+query I observer
+SELECT max(version) FROM lance_versions('idx.main.articles');
+----
+2
+
 statement ok writer
 BEGIN;
 
 statement error writer
 CREATE INDEX unsupported ON idx.main.t (id) USING BITMAP;
 ----
-only BTREE creation
+only BTREE and INVERTED indexes
 
 statement ok writer
 ROLLBACK;
@@ -279,7 +336,7 @@ SELECT count(*) FROM idx.other;
 2
 
 # A migration may repeat a full-text or vector index definition in BEGIN.
-# Only actual creation requires BTREE.
+# Skipping an existing vector index is allowed even though creating one is not.
 statement ok writer
 CREATE TABLE idx.docs AS SELECT 'document' AS body, [i, 1]::FLOAT[2] AS vec
 FROM range(512) t(i);
@@ -314,9 +371,9 @@ statement ok writer
 BEGIN;
 
 statement error writer
-CREATE INDEX IF NOT EXISTS missing ON idx.docs (body) USING INVERTED;
+CREATE INDEX IF NOT EXISTS missing ON idx.docs (vec) USING IVF_FLAT WITH (num_partitions=1);
 ----
-only BTREE creation
+only BTREE and INVERTED indexes
 
 statement ok writer
 ROLLBACK;
@@ -327,7 +384,7 @@ BEGIN;
 statement error writer
 CREATE INDEX by_body ON idx.docs (body) USING INVERTED;
 ----
-only BTREE creation
+Lance index already exists: name=by_body
 
 statement ok writer
 ROLLBACK;

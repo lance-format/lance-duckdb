@@ -1018,9 +1018,11 @@ Notes:
 ## Index DDL
 
 Index DDL accepts a dataset path or an attached table name. On an attached
-table, an explicit transaction can create one BTREE index or drop one index.
-`SHOW INDEXES` on the table reflects that change in the writing connection.
-`COMMIT` publishes the new version and `ROLLBACK` discards the change.
+table, an explicit transaction can create one BTREE or INVERTED index or
+drop one index. The writing connection sees the pending change in
+`SHOW INDEXES`. Searches and other connections use committed indexes until
+`COMMIT` publishes the new version. `ROLLBACK` discards the change.
+Unpublished index files may remain until Lance cleans them up.
 Run other writes in a separate transaction. Index DDL on a path takes effect
 immediately.
 
