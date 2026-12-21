@@ -62,6 +62,76 @@ SELECT sum(const_col) FROM ns.main.alter_table_schema_evolution
 126
 
 statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN rounded_default INTEGER DEFAULT 1.5;
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN millisecond_default TIMESTAMP_MS
+  DEFAULT TIMESTAMP '1970-01-01 00:00:00.123999';
+
+statement ok
+INSERT INTO ns.main.alter_table_schema_evolution (id)
+VALUES (4);
+
+query IIT
+SELECT id, rounded_default, epoch_us(millisecond_default)
+FROM ns.main.alter_table_schema_evolution
+WHERE id IN (1, 4)
+ORDER BY id;
+----
+1	2	124000
+4	2	124000
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN decimal_default DECIMAL(38, 18)
+  DEFAULT '123456789012345678.123456789012345678';
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN huge_default HUGEINT
+  DEFAULT '123456789012345678901234567890';
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN time_default TIME DEFAULT '12:34:56.123456';
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN timestamptz_default TIMESTAMPTZ
+  DEFAULT '2020-01-01 12:00:00.123456+01:00';
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN uuid_default UUID DEFAULT '12345678-1234-1234-1234-123456789012';
+
+statement ok
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN null_timestamp_default TIMESTAMP_MS DEFAULT NULL;
+
+statement error
+ALTER TABLE ns.main.alter_table_schema_evolution
+  ADD COLUMN timestamp_infinity_default TIMESTAMP DEFAULT TIMESTAMP 'infinity';
+----
+<REGEX>:.*produced NULL for non-NULL value.*
+
+statement ok
+INSERT INTO ns.main.alter_table_schema_evolution (id)
+VALUES (5);
+
+query ITTRITI
+SELECT id, decimal_default::VARCHAR, huge_default::VARCHAR,
+       time_default::VARCHAR, epoch_ms(timestamptz_default),
+       uuid_default::VARCHAR, null_timestamp_default IS NULL
+FROM ns.main.alter_table_schema_evolution
+WHERE id IN (1, 5)
+ORDER BY id;
+----
+1	123456789012345678.123456789012345678	123456789012345678901234567890	12:34:56.123456	1577876400123	12345678-1234-1234-1234-123456789012	1
+5	123456789012345678.123456789012345678	123456789012345678901234567890	12:34:56.123456	1577876400123	12345678-1234-1234-1234-123456789012	1
+
+statement ok
 COMMENT ON COLUMN ns.main.alter_table_schema_evolution.age_plus_one IS 'col comment';
 
 query T

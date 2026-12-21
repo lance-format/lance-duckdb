@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
 use arrow::compute;
-use arrow_array::RecordBatch;
+use arrow_array::{make_array, Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Duration, Utc};
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, RemovalStats};
@@ -30,6 +30,53 @@ use super::util::{
     canonicalize_lance_field_path, cstr_to_str, export_metrics, mutation_status,
     optional_cstr_array, to_c_string, FfiError, FfiResult,
 };
+
+/// Reject casts that silently replace a valid value with NULL.
+///
+/// Arrow's cast kernel can report success while producing NULL for an
+/// unsupported textual conversion. Check child arrays as well so nested
+/// defaults cannot hide the same loss below a valid list or struct value.
+fn reject_new_nulls(input: &dyn Array, output: &dyn Array, path: &str) -> Result<(), String> {
+    if input.len() != output.len() {
+        return Err(format!(
+            "{path} cast changed the row count from {} to {}",
+            input.len(),
+            output.len()
+        ));
+    }
+    if matches!(input.data_type(), DataType::Null) || input.null_count() == input.len() {
+        return Ok(());
+    }
+    for row in 0..input.len() {
+        if input.is_valid(row) && output.is_null(row) {
+            return Err(format!(
+                "{path} cast produced NULL for non-NULL value at row {row}"
+            ));
+        }
+    }
+
+    let input_data = input.to_data();
+    let output_data = output.to_data();
+    let input_children = input_data.child_data();
+    let output_children = output_data.child_data();
+    if input_children.len() != output_children.len() {
+        return Err(format!(
+            "{path} cast changed the number of nested arrays from {} to {}",
+            input_children.len(),
+            output_children.len()
+        ));
+    }
+    for (idx, (input_child, output_child)) in
+        input_children.into_iter().zip(output_children).enumerate()
+    {
+        reject_new_nulls(
+            make_array(input_child.clone()).as_ref(),
+            make_array(output_child.clone()).as_ref(),
+            &format!("{path}.child[{idx}]"),
+        )?;
+    }
+    Ok(())
+}
 
 fn parse_batch_size_from_config(dataset: &Dataset) -> Option<u32> {
     dataset
@@ -536,18 +583,29 @@ fn dataset_add_columns_inner(
                     ) {
                         arr
                     } else {
-                        compute::cast(&arr, &DataType::LargeBinary).map_err(|err| {
-                            lance::Error::invalid_input(format!(
-                                "expression[{idx}] blob cast: {err}"
-                            ))
-                        })?
+                        let casted =
+                            compute::cast(&arr, &DataType::LargeBinary).map_err(|err| {
+                                lance::Error::invalid_input(format!(
+                                    "expression[{idx}] blob cast: {err}"
+                                ))
+                            })?;
+                        reject_new_nulls(
+                            arr.as_ref(),
+                            casted.as_ref(),
+                            &format!("expression[{idx}] blob"),
+                        )
+                        .map_err(lance::Error::invalid_input)?;
+                        casted
                     };
                     blob_v2_array_from_bytes(field.name(), arr.as_ref())
                         .map_err(lance::Error::invalid_input)?
                 } else if arr.data_type() != field.data_type() {
-                    compute::cast(&arr, field.data_type()).map_err(|err| {
+                    let casted = compute::cast(&arr, field.data_type()).map_err(|err| {
                         lance::Error::invalid_input(format!("expression[{idx}] cast: {err}"))
-                    })?
+                    })?;
+                    reject_new_nulls(arr.as_ref(), casted.as_ref(), &format!("expression[{idx}]"))
+                        .map_err(lance::Error::invalid_input)?;
+                    casted
                 } else {
                     arr
                 };
