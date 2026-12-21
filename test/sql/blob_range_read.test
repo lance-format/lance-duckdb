@@ -17,6 +17,83 @@ FROM lance_read_blob_ranges('blobs.main.blob_range_fixture', 'payload', 1, 'row_
 statement ok
 DETACH blobs;
 
+statement ok
+ATTACH '{TEST_DIR}' AS media (TYPE LANCE);
+
+statement ok
+CREATE TABLE media.main.docs AS
+SELECT 1 AS id, [1,0]::FLOAT[2] AS vec, 'iris' AS body, 'first'::BLOB AS payload;
+
+statement ok
+ALTER TABLE media.main.docs CREATE TAG 'Release' AT VERSION 1;
+
+statement ok
+PREPARE tagged AS
+SELECT version, request_id, hex(data) FROM lance_read_blob_ranges(
+  'media.docs', 'payload', 'tag:Release', 'row_id',
+  (SELECT id AS request_id, _rowid AS row_value, 1 AS offset, 3 AS length
+   FROM lance_hybrid_search('{TEST_DIR}/docs.lance', 'vec', [1,0]::FLOAT[2], 'body', 'iris',
+                            version = 'tag:Release', k = 1, use_index = false)));
+
+statement ok
+COPY (SELECT 2 AS id, [1,0]::FLOAT[2] AS vec, 'iris' AS body, 'other'::BLOB AS payload)
+TO '{TEST_DIR}/docs.lance' (FORMAT lance, mode 'overwrite');
+
+query IIT
+EXECUTE tagged;
+----
+1	1	697273
+
+statement ok
+ALTER TABLE media.main.docs DROP TAG 'Release';
+
+statement error
+EXECUTE tagged;
+----
+does not exist
+
+statement ok
+ALTER TABLE media.main.docs CREATE TAG 'Release' AT VERSION 2;
+
+query IIT
+EXECUTE tagged;
+----
+2	2	746865
+
+statement error
+SELECT * FROM lance_read_blob_ranges('media.docs', 'payload', 'tag:Release' || chr(0), 'row_id',
+  (SELECT 0 AS request_id, 0 AS row_value, 0 AS offset, 1 AS length));
+----
+cannot contain a NUL byte
+
+statement ok
+PREPARE by_version AS SELECT version, hex(data)
+FROM lance_read_blob_ranges('media.docs', 'payload', $1, 'row_id',
+  (SELECT 0 AS request_id, 0 AS row_value, 0 AS offset, 1 AS length));
+
+query IT
+EXECUTE by_version('01');
+----
+1	66
+
+statement error
+EXECUTE by_version(1.5);
+----
+requires an integer value
+
+statement error
+EXECUTE by_version('1.5');
+----
+Could not convert string
+
+statement error
+EXECUTE by_version(true);
+----
+expected a positive version
+
+statement ok
+DETACH media;
+
 # test/data/blob_range_fixture.lance holds two versions written with Blob v2
 # columns: version 1 (ids 0-4, touching inline, packed, NULL, empty and
 # dedicated layouts) and version 2 (id 5 in a second fragment).

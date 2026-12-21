@@ -271,10 +271,13 @@ Positional arguments:
   namespace, credentials and version resolution as a scan. Use an explicit
   relative path such as `'./media.lance'` if its name also identifies a table.
 - `column` (VARCHAR): A top-level blob column.
-- `version` (BIGINT): Dataset version to pin. `NULL` means the latest version
-  and is only allowed for `row_id` requests against a dataset whose manifest
-  enables stable row ids. Without stable row ids `_rowid` is the physical row
-  address, so both selectors require an explicit version there.
+- `version`: A positive integer pins a dataset version. Paths, object store
+  URIs and directory-attached tables also accept `'tag:release'`,
+  `'branch:dev'` or `'branch:dev:3'`. Use the same reference as the search
+  that supplies the row IDs in this statement. A new statement resolves the
+  reference again. To reuse physical addresses later, keep both the branch
+  and the version number. `NULL` selects the latest version and requires
+  `row_id` on a dataset with stable row IDs.
 - `selector` (VARCHAR): One selector kind for the whole call. `row_address`
   addresses the physical `row_address` value reported by a previous call at the
   same version. `row_id` addresses the dataset row id exposed as `_rowid`:
@@ -297,7 +300,7 @@ The function returns one row per request:
 - `row_address` (UBIGINT): Physical row address of the selected blob at the
   pinned version.
 - `data` (BLOB): The requested bytes.
-- `version` (UBIGINT): The dataset version the handle was actually pinned to.
+- `version` (UBIGINT): The version number on the selected branch.
 
 `offset` and `length` are relative to the logical blob value, and ranges of
 blobs that reference an external source are translated by Lance. A NULL blob

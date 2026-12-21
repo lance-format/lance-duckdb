@@ -46,7 +46,7 @@ Invalid Input Error: lance_vector_search requires vector_column to name an exist
 statement error
 SELECT id FROM lance_fts('ns.main."{LANCE_NAMESPACE_TABLE}"', 'text', 'orchid', version = 'tag:release');
 ----
-Search by version requires a dataset path, URI or directory-attached Lance table
+Named versions require a dataset path, URI or directory-attached Lance table
 
 statement ok
 DETACH ns;
