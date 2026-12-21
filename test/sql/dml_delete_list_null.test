@@ -1,0 +1,28 @@
+# name: test/sql/dml_delete_list_null.test
+# description: DELETE evaluates list comparisons with NULL elements using DuckDB semantics
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/delete_list_null_namespace' AS delete_list_null (TYPE LANCE);
+
+statement ok
+CREATE TABLE delete_list_null.main.items AS
+SELECT * FROM (VALUES
+    (1, [1]::INTEGER[], [NULL]::INTEGER[]),
+    (2, [NULL]::INTEGER[], [1]::INTEGER[])
+) AS values(id, lhs, rhs);
+
+query I
+DELETE FROM delete_list_null.main.items WHERE lhs < rhs;
+----
+1
+
+query I
+SELECT id FROM delete_list_null.main.items ORDER BY id;
+----
+2
+
+statement ok
+DETACH delete_list_null;

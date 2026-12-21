@@ -192,13 +192,29 @@ static bool HasFloatingInput(const Expression &expr) {
       [](const LogicalType &type) { return type.IsFloating(); });
 }
 
+static bool HasListInput(const Expression &expr) {
+  const auto &type = expr.GetReturnType();
+  return type.id() == LogicalTypeId::LIST ||
+         type.id() == LogicalTypeId::ARRAY ||
+         TypeVisitor::Contains(type, [](const LogicalType &nested_type) {
+           return nested_type.id() == LogicalTypeId::LIST ||
+                  nested_type.id() == LogicalTypeId::ARRAY;
+         });
+}
+
 static bool
 CanEncodeLanceFilterComparison(const unique_ptr<Expression> &left,
                                const unique_ptr<Expression> &right) {
   // DuckDB treats NaN as greater than every finite value and normalizes
   // signed zero for scalar comparisons. Rechecking after Lance applies a
   // different ordering or equality cannot recover discarded rows.
-  return left && right && !HasFloatingInput(*left) && !HasFloatingInput(*right);
+  //
+  // DuckDB's ordering for lists containing NULL elements also differs from
+  // DataFusion's list ordering. Keep list comparisons in DuckDB so filters,
+  // DELETE, and UPDATE all use DuckDB's result.
+  return left && right && !HasFloatingInput(*left) &&
+         !HasFloatingInput(*right) && !HasListInput(*left) &&
+         !HasListInput(*right);
 }
 
 // RE2 matches `\d \w \s \b` (and their negations) against ASCII only, the
