@@ -1105,13 +1105,15 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
         return false;
       }
 
-      // RE2 treats && literally in character classes, while Rust regex uses it
-      // for intersection. Avoid parsing class boundaries (e.g. []a&&b]).
+      // Rust regex interprets &&, -- and ~~ as class set operators unlike RE2.
+      // Check the whole pattern to avoid parsing class boundaries like []a&&b].
       string pattern_value;
       if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
                                         pattern_value) ||
           RegexHasUnicodeSensitiveClass(pattern_value) ||
-          pattern_value.find("&&") != string::npos) {
+          pattern_value.find("&&") != string::npos ||
+          pattern_value.find("--") != string::npos ||
+          pattern_value.find("~~") != string::npos) {
         return false;
       }
       string pattern_ir;
