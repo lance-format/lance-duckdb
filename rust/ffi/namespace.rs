@@ -17,6 +17,7 @@ use lance_io::object_store::{
 };
 use lance_table::io::commit::{
     external_manifest::ExternalManifestCommitHandler, CommitHandler, ManifestLocation,
+    ManifestNamingScheme,
 };
 use lance_table_runtime::branch_location::BranchLocation;
 use object_store::path::Path as ObjectPath;
@@ -136,8 +137,7 @@ impl RegisteredManifest {
             .map_err(|_| "invalid registered manifest size".to_string())?;
         if path.extension() != Some("manifest") {
             let filename = path.filename().unwrap_or_default();
-            let scheme =
-                lance_table::io::commit::ManifestNamingScheme::detect_scheme_staging(filename);
+            let scheme = ManifestNamingScheme::detect_scheme_staging(filename);
             let valid = filename
                 .split_once(".manifest-")
                 .is_some_and(|(base, suffix)| {
@@ -2051,29 +2051,22 @@ fn namespace_checkout_latest_if_stale_inner(
                 format!("namespace describe_table: {err}"),
             )
         })?;
-        let location = response
-            .location
-            .map(|location| normalize_s3_uri(&location));
-        let table_uri = response
+        // Match DescribeObservingNamespace at open. A relative location
+        // can stay unchanged even when the complete table URI has moved.
+        let resolved_uri = response
             .table_uri
-            .map(|table_uri| normalize_s3_uri(&table_uri));
-        if location.is_none() && table_uri.is_none() {
-            return Err(FfiError::new(
-                ErrorCode::NamespaceDescribeTable,
-                "table location not found in namespace response",
-            ));
-        }
-
-        // Treat the cached handle as current when either reported form
-        // matches its URI: `DatasetBuilder::from_namespace` derives
-        // `dataset.uri()` from `location`, so requiring the preferred
-        // `table_uri` form to match would flag a perpetual (false) move on
-        // servers that report both fields in different spellings.
+            .as_deref()
+            .filter(|uri| !uri.is_empty())
+            .or(response.location.as_deref())
+            .filter(|uri| !uri.is_empty())
+            .ok_or_else(|| {
+                FfiError::new(
+                    ErrorCode::NamespaceDescribeTable,
+                    "table location not found in namespace response",
+                )
+            })?;
         let cached_uri = handle.dataset.uri();
-        let location_matches =
-            location.as_deref() == Some(cached_uri) || table_uri.as_deref() == Some(cached_uri);
-
-        if !location_matches
+        if normalize_s3_uri(resolved_uri) != cached_uri
             || response.managed_versioning.unwrap_or(false) != handle.managed_tags.is_some()
         {
             // A new manifest authority can point at a different snapshot at
@@ -2090,11 +2083,31 @@ fn namespace_checkout_latest_if_stale_inner(
             return Ok::<_, FfiError>((Some(reopened), moved_uri));
         }
 
-        // Same location: fall back to the manifest-identity revalidation.
+        // This describe targets the latest commit on the main branch.
+        let described_etag = response.e_tag.as_deref().filter(|etag| {
+            !etag.is_empty()
+                && response.is_only_declared != Some(true)
+                && handle.dataset.manifest().branch.is_none()
+        });
+        // ETags identify a generation at one object path. Version and
+        // naming scheme must also match before skipping Lance's lookup.
+        if let Some(etag) = described_etag {
+            let cached = handle.dataset.manifest_location();
+            let scheme = match cached.naming_scheme {
+                ManifestNamingScheme::V1 => "V1",
+                ManifestNamingScheme::V2 => "V2",
+            };
+            if cached.e_tag.as_deref() == Some(etag)
+                && response.version.and_then(|v| u64::try_from(v).ok()) == Some(cached.version)
+                && response.naming_scheme.as_deref() == Some(scheme)
+            {
+                return Ok((None, None));
+            }
+        }
         // Rotated namespace-vended credentials do not require a reopen — the
         // handle's object store refreshes them through the dynamic
         // storage-options provider installed at open time.
-        let refreshed = super::dataset::refresh_dataset_if_stale(&handle.dataset)
+        let refreshed = super::dataset::refresh_dataset_if_stale(&handle.dataset, described_etag)
             .await
             .map_err(|message| {
                 FfiError::new(
@@ -2711,6 +2724,125 @@ mod tests {
     }
 
     #[test]
+    fn namespace_revalidation_uses_final_manifest_identity() {
+        use object_store::ObjectStoreExt;
+        use serde_json::Value::Null;
+
+        let _counter_guard = crate::ffi::session::debug_counter_test_lock();
+        let base = std::env::temp_dir().join(format!("ffi-ns-etag-{}", rand::random::<u64>()));
+        let uri = base.join("t.lance").to_string_lossy().into_owned();
+        // Serve both DescribeTable and ListTableVersions from the same snapshot.
+        let snapshot = || {
+            runtime::block_on(async {
+                let dataset = Dataset::open(&uri).await.unwrap();
+                let manifest = dataset.manifest_location();
+                // Use the same final-object HEAD as the managed commit handler.
+                let store = dataset.object_store(None).await.unwrap();
+                let meta = store.inner.head(&manifest.path).await.unwrap();
+                let scheme = match manifest.naming_scheme {
+                    ManifestNamingScheme::V1 => "V1",
+                    ManifestNamingScheme::V2 => "V2",
+                };
+                serde_json::json!({
+                    "location": uri, "managed_versioning": true,
+                    "version": manifest.version, "naming_scheme": scheme, "e_tag": meta.e_tag.unwrap(),
+                    "versions": [{"version": manifest.version, "manifest_path": manifest.path.as_ref()}],
+                })
+            })
+            .unwrap()
+        };
+        external_write(&uri, vec![1], WriteMode::Create);
+        let first = snapshot();
+        let body = Arc::new(Mutex::new(first.to_string()));
+        let (endpoint, stop, requests) = spawn_describe_server(body.clone(), None);
+        let endpoint = CString::new(endpoint).unwrap();
+
+        // SAFETY: the endpoint, table ID, handle and writable output live across each call.
+        unsafe {
+            let handle = lance_open_dataset_in_namespace(
+                endpoint.as_ptr(),
+                c"t".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+            );
+            assert!(!handle.is_null(), "{}", last_error_message());
+            let revalidate = |response: &serde_json::Value, lists: usize| {
+                *body.lock().unwrap() = response.to_string();
+                requests.lock().unwrap().clear();
+                let mut refreshed = ptr::null_mut();
+                assert_eq!(
+                    lance_dataset_namespace_checkout_latest_if_stale(
+                        handle,
+                        endpoint.as_ptr(),
+                        c"t".as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null_mut(),
+                        &mut refreshed,
+                        ptr::null_mut(),
+                    ),
+                    0,
+                    "{}",
+                    last_error_message()
+                );
+                let log = requests.lock().unwrap();
+                assert_eq!(log.len(), 1 + lists, "response: {response}");
+                assert!(log[0].contains("/t/describe"));
+                assert!(log[1..].iter().all(|r| r.contains("/t/version/list")));
+                refreshed
+            };
+            // Only a complete match can skip ListTableVersions. A misleading
+            // response must not replace the handle when Lance sees no change.
+            assert!(revalidate(&first, 0).is_null());
+            let other = if first["naming_scheme"] == "V1" {
+                "V2"
+            } else {
+                "V1"
+            };
+            for (field, value) in [
+                ("version", Null),
+                ("version", 2.into()),
+                ("naming_scheme", Null),
+                ("naming_scheme", other.into()),
+                ("naming_scheme", "unknown".into()),
+                ("e_tag", Null),
+                ("e_tag", "".into()),
+                ("e_tag", "different".into()),
+                ("is_only_declared", true.into()),
+            ] {
+                let mut changed = first.clone();
+                changed[field] = value;
+                assert!(revalidate(&changed, 1).is_null());
+            }
+
+            external_write(&uri, vec![2], WriteMode::Append);
+            let mut latest = snapshot();
+            let refreshed = revalidate(&latest, 1);
+            assert_eq!(lance_dataset_count_rows(refreshed), 2);
+            assert_eq!(lance_dataset_count_rows(handle), 1);
+            lance_close_dataset(refreshed);
+
+            // A missing or matching ETag alone cannot prove that the handle is current.
+            let mut missing = latest.clone();
+            missing.as_object_mut().unwrap().remove("e_tag");
+            latest["e_tag"] = first["e_tag"].clone();
+            for response in [&missing, &latest] {
+                let fallback = revalidate(response, 2);
+                assert_eq!(lance_dataset_count_rows(fallback), 2);
+                lance_close_dataset(fallback);
+            }
+            lance_close_dataset(handle);
+        }
+        *stop.lock().unwrap() = true;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn test_namespace_checkout_latest_if_stale_ignores_storage_option_rotation() {
         // Opening datasets mutates the process-global debug counters, which
         // other tests assert on; serialize with them.
@@ -2925,10 +3057,10 @@ mod tests {
             assert_eq!(lance_dataset_count_rows(refreshed), 5);
             let refreshed_same_location = refreshed;
 
-            // The namespace re-points the table to a new location (external
-            // drop/re-create): revalidation must reopen through the namespace
-            // and observe the new table, not checkout the old URI.
-            *body.lock().unwrap() = format!("{{\"location\": \"{uri_b}\"}}");
+            // Revalidation must follow the same table_uri as open, even
+            // when location still matches the old handle.
+            *body.lock().unwrap() =
+                serde_json::json!({"location": uri_a, "table_uri": uri_b}).to_string();
             let mut moved: *mut c_void = ptr::null_mut();
             assert_eq!(
                 lance_dataset_namespace_checkout_latest_if_stale(

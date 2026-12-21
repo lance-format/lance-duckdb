@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::statistics::DatasetStatisticsExt;
+use lance_table::io::commit::ManifestLocation;
 
 use crate::constants::{
     ROW_ADDR_COLUMN, ROW_CREATED_AT_VERSION_COLUMN, ROW_ID_COLUMN,
@@ -761,11 +762,8 @@ pub unsafe extern "C" fn lance_dataset_checkout_latest_if_stale(
 /// `Ok(Some(refreshed))` when a newer (or re-created) manifest was found.
 pub(crate) async fn refresh_dataset_if_stale(
     dataset: &Arc<lance::Dataset>,
+    described_etag: Option<&str>,
 ) -> Result<Option<lance::Dataset>, String> {
-    let (_, latest_location) = dataset
-        .latest_manifest()
-        .await
-        .map_err(|err| format!("latest manifest lookup: {err}"))?;
     let cached_location = dataset.manifest_location();
     // Compare the full manifest identity, not just the version id: a
     // dataset dropped and re-created at the same URI restarts its history
@@ -773,27 +771,36 @@ pub(crate) async fn refresh_dataset_if_stale(
     // cached manifest. Like Lance's own `already_checked_out`, a missing
     // e-tag on either side means the identity cannot be confirmed and the
     // entry is treated as stale.
-    let is_current = latest_location.version == cached_location.version
-        && latest_location.naming_scheme == cached_location.naming_scheme
-        && latest_location.e_tag.as_ref().is_some_and(|latest_e_tag| {
-            cached_location
-                .e_tag
-                .as_ref()
-                .is_some_and(|cached_e_tag| latest_e_tag == cached_e_tag)
-        });
-    if is_current {
-        return Ok(None);
+    let is_current = |location: &ManifestLocation| {
+        location.version == cached_location.version
+            && location.naming_scheme == cached_location.naming_scheme
+            && location.e_tag.is_some()
+            && location.e_tag == cached_location.e_tag
+    };
+    // A changed namespace ETag predicts a miss. checkout_latest resolves the
+    // manifest itself, so skip the preliminary lookup only in that case.
+    let likely_stale = described_etag
+        .zip(cached_location.e_tag.as_deref())
+        .is_some_and(|(new, old)| !new.is_empty() && !old.is_empty() && new != old);
+    if !likely_stale {
+        let (_, latest_location) = dataset
+            .latest_manifest()
+            .await
+            .map_err(|err| format!("latest manifest lookup: {err}"))?;
+        if is_current(&latest_location) {
+            return Ok(None);
+        }
     }
-    // A different manifest was committed, possibly by an external writer.
-    // Check out the latest version on a clone so the original handle
-    // remains usable by existing holders. `checkout_latest` re-reads the
-    // manifest keyed by (version, e-tag), so re-created datasets are
-    // loaded fresh rather than served from the metadata cache.
+    // Check out on a clone so existing readers keep their snapshot.
     let mut refreshed_dataset = (**dataset).clone();
     refreshed_dataset
         .checkout_latest()
         .await
         .map_err(|err| format!("checkout latest: {err}"))?;
+    // The hint may already be out of date. Trust Lance's resolved identity.
+    if likely_stale && is_current(refreshed_dataset.manifest_location()) {
+        return Ok(None);
+    }
     Ok(Some(refreshed_dataset))
 }
 
@@ -801,7 +808,7 @@ fn checkout_latest_if_stale_inner(dataset: *mut c_void) -> FfiResult<Option<Box<
     // SAFETY: the caller keeps the input handle alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
 
-    let refreshed = match runtime::block_on(refresh_dataset_if_stale(&handle.dataset)) {
+    let refreshed = match runtime::block_on(refresh_dataset_if_stale(&handle.dataset, None)) {
         Ok(Ok(v)) => v,
         Ok(Err(message)) => {
             return Err(FfiError::new(
