@@ -599,7 +599,36 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
             expressions.push_back("X'" + LanceHexEncode(bytes) + "'");
           }
         } else {
-          expressions.push_back(default_sql);
+          auto &bound_default = *bound_defaults[0];
+          if (bound_default.IsFoldable() && !bound_default.IsVolatile()) {
+            Value default_value;
+            if (!ExpressionExecutor::TryEvaluateScalar(context, bound_default,
+                                                       default_value)) {
+              throw BinderException(
+                  "ALTER TABLE ADD COLUMN DEFAULT could not be folded to "
+                  "a constant value");
+            }
+            // Evaluate constant defaults with DuckDB's target-type binder so
+            // backfilled rows use the same value as later INSERT defaults.
+            if (types[0].id() == LogicalTypeId::TIMESTAMP_SEC ||
+                types[0].id() == LogicalTypeId::TIMESTAMP_MS ||
+                types[0].id() == LogicalTypeId::TIMESTAMP ||
+                types[0].id() == LogicalTypeId::TIMESTAMP_NS) {
+              auto precision =
+                  types[0].id() == LogicalTypeId::TIMESTAMP_SEC  ? 0
+                  : types[0].id() == LogicalTypeId::TIMESTAMP_MS ? 3
+                  : types[0].id() == LogicalTypeId::TIMESTAMP_NS ? 9
+                                                                 : 6;
+              expressions.push_back(
+                  "CAST(" + Value(default_value.ToString()).ToSQLString() +
+                  " AS TIMESTAMP(" + StringUtil::Format("%d", precision) +
+                  "))");
+            } else {
+              expressions.push_back(default_value.ToSQLString());
+            }
+          } else {
+            expressions.push_back(default_sql);
+          }
         }
       }
       vector<const char *> expr_ptrs;
