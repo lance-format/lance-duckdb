@@ -226,37 +226,6 @@ static bool RegexHasUnicodeSensitiveClass(const string &pattern) {
   return false;
 }
 
-// DuckDB's RE2 syntax treats && literally inside a character class, while
-// Rust's regex syntax interprets it as character class intersection.
-static bool RegexHasCharacterClassIntersection(const string &pattern) {
-  bool in_class = false;
-  bool escaped = false;
-  for (idx_t i = 0; i < pattern.size(); i++) {
-    const char c = pattern[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (c == '\\') {
-      escaped = true;
-      continue;
-    }
-    if (c == '[') {
-      in_class = true;
-      continue;
-    }
-    if (c == ']' && in_class) {
-      in_class = false;
-      continue;
-    }
-    if (in_class && c == '&' && i + 1 < pattern.size() &&
-        pattern[i + 1] == '&') {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Arrow treats an unmatched trailing escape as a literal. DuckDB throws
 // only if matching reaches it, so leave the predicate to DuckDB in that case.
 static bool HasDanglingLikeEscape(const string &pattern, char escape) {
@@ -1120,11 +1089,13 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
         return false;
       }
 
+      // RE2 treats && literally in character classes, while Rust regex uses it
+      // for intersection. Avoid parsing class boundaries (e.g. []a&&b]).
       string pattern_value;
       if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
                                         pattern_value) ||
           RegexHasUnicodeSensitiveClass(pattern_value) ||
-          RegexHasCharacterClassIntersection(pattern_value)) {
+          pattern_value.find("&&") != string::npos) {
         return false;
       }
       string pattern_ir;
