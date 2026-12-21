@@ -45,6 +45,43 @@ static string LanceHexEncode(const string &bytes) {
   return result;
 }
 
+static string LanceDefaultValueToSQL(const Value &value) {
+  if (value.IsNull()) {
+    return "NULL";
+  }
+
+  switch (value.type().id()) {
+  case LogicalTypeId::DECIMAL:
+  case LogicalTypeId::HUGEINT:
+  case LogicalTypeId::UHUGEINT:
+  case LogicalTypeId::UUID:
+  case LogicalTypeId::TIME:
+  case LogicalTypeId::TIME_NS:
+  case LogicalTypeId::TIME_TZ:
+  case LogicalTypeId::TIMESTAMP:
+  case LogicalTypeId::TIMESTAMP_SEC:
+  case LogicalTypeId::TIMESTAMP_MS:
+  case LogicalTypeId::TIMESTAMP_NS:
+  case LogicalTypeId::TIMESTAMP_TZ:
+  case LogicalTypeId::TIMESTAMP_TZ_NS:
+    // These values must reach Lance as text. Numeric literals can be parsed as
+    // FLOAT64 and lose precision, while DuckDB type casts are not accepted by
+    // every Lance expression parser. The output schema cast restores the
+    // evaluated DuckDB type after parsing the exact text.
+    return Value(value.ToString()).ToSQLString();
+  case LogicalTypeId::LIST:
+  case LogicalTypeId::ARRAY:
+  case LogicalTypeId::MAP:
+  case LogicalTypeId::STRUCT:
+  case LogicalTypeId::UNION:
+    return Value::NestedToSQLString(value, [](const Value &child) {
+      return LanceDefaultValueToSQL(child);
+    });
+  default:
+    return value.ToSQLString();
+  }
+}
+
 static void RestoreColumnDefault(ClientContext &context,
                                  const ArrowSchema &field,
                                  ColumnDefinition &column) {
@@ -610,22 +647,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
             }
             // Evaluate constant defaults with DuckDB's target-type binder so
             // backfilled rows use the same value as later INSERT defaults.
-            if (types[0].id() == LogicalTypeId::TIMESTAMP_SEC ||
-                types[0].id() == LogicalTypeId::TIMESTAMP_MS ||
-                types[0].id() == LogicalTypeId::TIMESTAMP ||
-                types[0].id() == LogicalTypeId::TIMESTAMP_NS) {
-              auto precision =
-                  types[0].id() == LogicalTypeId::TIMESTAMP_SEC  ? 0
-                  : types[0].id() == LogicalTypeId::TIMESTAMP_MS ? 3
-                  : types[0].id() == LogicalTypeId::TIMESTAMP_NS ? 9
-                                                                 : 6;
-              expressions.push_back(
-                  "CAST(" + Value(default_value.ToString()).ToSQLString() +
-                  " AS TIMESTAMP(" + StringUtil::Format("%d", precision) +
-                  "))");
-            } else {
-              expressions.push_back(default_value.ToSQLString());
-            }
+            expressions.push_back(LanceDefaultValueToSQL(default_value));
           } else {
             expressions.push_back(default_sql);
           }
