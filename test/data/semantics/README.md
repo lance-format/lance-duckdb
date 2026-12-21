@@ -32,8 +32,9 @@ python3 test/scripts/check_engine_semantics.py --library build/release/src/libdu
 
 SQLLogicTest checks the recorded `duckdb` field against native SQL. It also
 checks round trips, including double bit patterns, and exercises direct
-queries. The positive plan controls use list equality and grouping by a
-widened integer key.
+queries. List equality stays in a DuckDB FILTER with zero Lance filter IR
+bytes. The positive pushdown controls use integer ID equality and grouping
+by a widened integer key.
 
 The [comparison script](../../scripts/check_engine_semantics.py) runs each
 read on a native table, an unfiltered Lance read materialized in DuckDB
