@@ -382,13 +382,6 @@ static bool IsExecIrSafeCast(const LogicalType &from, const LogicalType &to) {
   if (from == to) {
     return true;
   }
-  // Timestamp <-> Date casts are truncation/extension and should not fail.
-  if (from.id() == LogicalTypeId::TIMESTAMP && to.id() == LogicalTypeId::DATE) {
-    return true;
-  }
-  if (from.id() == LogicalTypeId::DATE && to.id() == LogicalTypeId::TIMESTAMP) {
-    return true;
-  }
 
   // Safe widening decimal cast: allow only if target width is at least the
   // source width. Narrowing may overflow.
@@ -484,6 +477,14 @@ static bool TryEncodeExecExpr(
         return false;
       }
       return TryEncodeLiteral(v, out);
+    }
+    // Arrow casts do not preserve DuckDB's infinity sentinels or temporal
+    // text format, even when DuckDB considers the cast non-throwing.
+    const auto &from = cast.GetChildren()[0]->GetReturnType();
+    if ((from.id() == LogicalTypeId::DATE ||
+         from.id() == LogicalTypeId::TIMESTAMP) &&
+        from != cast.GetReturnType()) {
+      return false;
     }
     string type_hint;
     if (!TryEncodeOutputTypeHint(cast.GetReturnType(), type_hint)) {
