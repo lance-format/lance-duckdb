@@ -220,7 +220,7 @@ query TTTITIIIII writer
 SHOW INDEXES ON idx.main.t WITH COVERAGE;
 ----
 other_idx	BTree	value	1	<REGEX>:.*	1	1	2	1	0
-rebased	BTree	id	0	<REGEX>:.*	1	0	2	2	0
+rebased	BTree	id	0	<REGEX>:.*	1	NULL	NULL	NULL	NULL
 
 query TTTIT writer
 SHOW INDEXES ON idx.main.t;

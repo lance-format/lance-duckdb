@@ -1107,8 +1107,10 @@ SHOW INDEXES ON ns.main.docs WITH COVERAGE;
 
 Lance accounts for fragment reuse before reporting coverage. Overlapping
 segments count a fragment once. All four fragment counts are `NULL` for system
-indexes such as `__lance_frag_reuse` and when Lance reports unknown coverage.
-An untrained BTree can have zero covered fragments.
+indexes such as `__lance_frag_reuse` and whenever Lance has no coverage
+summary. This includes staged builds and legacy indexes listed without a
+native description during a pending drop. Their segment counts are still
+available. A committed, untrained BTree has zero covered fragments.
 
 After an append, a positive `missing_fragment_count` can help identify indexes
 to catch up with `ALTER INDEX ... OPTIMIZE`. If all fragments are covered,
