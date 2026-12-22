@@ -87,6 +87,7 @@ pub enum ErrorCode {
     IndexAlreadyExists = 69,
     #[cfg(panic = "unwind")]
     FfiPanic = 70,
+    TagRejected = 71,
 }
 
 pub(crate) fn datafusion_error_code(

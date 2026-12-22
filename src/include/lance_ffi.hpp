@@ -316,8 +316,9 @@ int32_t lance_dataset_list_tags(void *dataset, LanceStringList *out);
 // metadata_count) followed by that many key/value pairs.
 int32_t lance_dataset_list_branches(void *dataset,
                                     LanceStringList *out_branches);
-// A null version deletes the tag. Otherwise create it at the supplied version.
+// A null version deletes the tag. An empty source branch uses the open dataset.
 int32_t lance_dataset_mutate_tag(void *dataset, const char *tag,
+                                 const char *from_branch,
                                  const int64_t *version);
 int32_t lance_dataset_create_scalar_index(void *dataset, const char *column,
                                           const char *index_name,

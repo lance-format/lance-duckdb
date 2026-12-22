@@ -958,8 +958,8 @@ CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
   return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
 }
 
-CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
-                                      const QualifiedName &name) {
+CatalogEntry &LookupLanceRefTarget(ClientContext &context,
+                                   const QualifiedName &name) {
   ScopedLanceLookup metadata(metadata_lookup_context, context);
   return LookupLanceDDLTarget(context, name);
 }
@@ -1035,10 +1035,8 @@ public:
     const auto cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
     const auto &id = table.NamespaceConfig().table_id;
     auto ns = *directory_ns;
-    if (change.branch) {
-      CheckDirectoryRoot();
-      ns.root = ns.snapshot_root;
-    }
+    CheckDirectoryRoot();
+    ns.root = ns.snapshot_root;
     auto physical =
         FindDirectoryNamespaceTable(ns, table.name.GetIdentifierName());
     if (physical != id) {
@@ -1074,10 +1072,13 @@ public:
                         LanceFormatErrorSuffix());
     }
     context.BlockingInterruptCheck();
-    auto rc =
-        lance_dataset_mutate_tag(dataset.get(), change.name.c_str(),
-                                 change.create ? &change.version : nullptr);
-    auto error = LanceFinishPublication(context, cache_key, rc);
+    auto rc = lance_dataset_mutate_tag(
+        dataset.get(), change.name.c_str(), change.from_branch.c_str(),
+        change.create ? &change.version : nullptr);
+    auto error =
+        LanceFinishPublication(context, cache_key, rc,
+                               "Check the tag name, branch and version in "
+                               "lance_tags before retrying.");
     if (!error.empty()) {
       LanceThrowPublicationError(
           context, string("Failed to ") + (change.create ? "create" : "drop") +

@@ -605,10 +605,13 @@ void CheckInterruptedWrite(duckdb::Connection &con, const std::string &name,
   // DuckDB wraps non-fatal transaction manager errors at explicit COMMIT.
   auto type = sql == "COMMIT" ? duckdb::ExceptionType::TRANSACTION
                               : duckdb::ExceptionType::INTERRUPT;
+  const auto hint = name == "lance_dataset_mutate_tag"
+                        ? "Check the tag name, branch and version in "
+                          "lance_tags before retrying"
+                        : "Check the dataset version before retrying";
   Check(result->GetErrorType() == type &&
             message.find("Interrupted!") != std::string::npos &&
-            (message.find("Check the dataset version before retrying") !=
-             std::string::npos) == published &&
+            (message.find(hint) != std::string::npos) == published &&
             (!published ||
              message.find(name + " panicked (code=70)") != std::string::npos),
         sql + ": " + message);

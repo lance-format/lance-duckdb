@@ -20,6 +20,11 @@ SELECT * FROM lance_versions('ns.main."{LANCE_NAMESPACE_TABLE}"', branch := 'dev
 ----
 Named versions require
 
+statement error
+ALTER TABLE ns.main."{LANCE_NAMESPACE_TABLE}" CREATE TAG 'release' FROM BRANCH 'dev' AT VERSION 1;
+----
+Tag changes require a directory-attached Lance table
+
 query I
 SHOW TABLES FROM ns.main
 ----

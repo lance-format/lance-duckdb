@@ -137,62 +137,86 @@ fn opened_tag_name(_object: &GetResult) -> Option<String> {
 /// Create a tag at the supplied version, or delete it when version is null.
 ///
 /// # Safety
-/// The dataset handle, NUL-terminated tag and optional version must be valid
-/// for this call.
+/// The dataset handle, NUL-terminated tag and source branch, and optional
+/// version must be valid for this call. An empty branch uses the open dataset.
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_mutate_tag(
     dataset: *mut c_void,
     tag: *const c_char,
+    from_branch: *const c_char,
     version: *const i64,
 ) -> i32 {
-    mutation_status(mutate_tag_inner(dataset, tag, version))
+    mutation_status(mutate_tag_inner(dataset, tag, from_branch, version))
 }
 
 fn mutate_tag_inner(
     dataset: *mut c_void,
     tag: *const c_char,
+    from_branch: *const c_char,
     version: *const i64,
 ) -> FfiResult<()> {
+    // Only a definite rejection lets the caller rule out publication.
+    fn rejected(message: impl ToString) -> FfiError {
+        FfiError::new(ErrorCode::TagRejected, message.to_string())
+    }
     // SAFETY: The caller keeps all inputs alive until the operation completes.
-    let handle = unsafe { dataset_handle(dataset)? };
-    let tag = unsafe { cstr_to_str(tag, "tag")? };
+    let handle = unsafe { dataset_handle(dataset) }.map_err(|e| rejected(e.message))?;
+    let tag = unsafe { cstr_to_str(tag, "tag") }.map_err(|e| rejected(e.message))?;
+    let branch =
+        unsafe { cstr_to_str(from_branch, "source branch") }.map_err(|e| rejected(e.message))?;
     let version = unsafe { version.as_ref() }.copied();
-    lance::dataset::refs::check_valid_tag(tag).map_err(|err| version_error(err.to_string()))?;
+    lance::dataset::refs::check_valid_tag(tag).map_err(rejected)?;
     match version {
         // Lance 14.0.3 re-encodes non-ASCII tag filenames while listing them.
         Some(_) if !tag.is_ascii() => {
-            return Err(version_error(
-                "CREATE TAG requires an ASCII tag name".into(),
-            ))
+            return Err(rejected("CREATE TAG requires an ASCII tag name"))
         }
-        Some(v) if v <= 0 => return Err(version_error("tag version must be positive".into())),
+        Some(v) if v <= 0 => return Err(rejected("tag version must be positive")),
         _ => {}
     }
-    runtime::block_on(async {
+    let (target, local) = runtime::block_on(async {
         let store = handle.dataset.object_store(None).await?;
-        if version.is_none() && (store.is_local() || store.scheme() == "file-object-store") {
+        let local = store.is_local() || store.scheme() == "file-object-store";
+        if let Some(v) = version {
+            if branch.is_empty() {
+                return Ok((Some(Ref::from(v as u64)), local));
+            }
+            // Tags::create checks the manifest path. Checkout also verifies the
+            // live branch ref and that the manifest belongs to that branch.
+            let reference = Ref::from((branch, v as u64));
+            handle.dataset.checkout_version(reference.clone()).await?;
+            return Ok((Some(reference), local));
+        }
+        if local {
             check_local_tag_name(&store, &handle.dataset.refs.root()?.path, tag).await?;
         }
-        Ok::<_, lance::Error>(())
+        Ok::<_, lance::Error>((None, local))
     })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
-    .map_err(|err| version_error(err.to_string()))?;
-    let rt = runtime::runtime()
-        .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?;
+    .map_err(rejected)?
+    .map_err(rejected)?;
+    let rt = runtime::runtime().map_err(rejected)?;
     // Check again after the read-only work. Once dispatched, a store write can
     // outlive a cancelled future, so retain the catalog lock until Lance returns.
     if runtime::interrupt_hook().is_some_and(|hook| hook.interrupted()) {
-        return Err(FfiError::new(ErrorCode::Runtime, "interrupted"));
+        return Err(rejected("interrupted"));
     }
     let tags = handle.dataset.tags();
     rt.block_on(async {
-        match version {
-            Some(v) => tags.create(tag, v as u64).await,
+        match target {
+            Some(reference) => tags.create(tag, reference).await,
             None => tags.delete(tag).await,
         }
     })
-    .map_err(|err| version_error(err.to_string()))
+    .map_err(|err| match err {
+        // A remote store can retry a successful conditional PUT after a lost
+        // response and report a conflict on the second attempt.
+        lance::Error::RefConflict { .. } if local => rejected(err),
+        lance::Error::RefNotFound { .. }
+        | lance::Error::VersionNotFound { .. }
+        | lance::Error::InvalidRef { .. } => rejected(err),
+        _ => version_error(err.to_string()),
+    })
 }
 
 /// The branch a dataset handle or tag belongs to; `None` is the main branch.

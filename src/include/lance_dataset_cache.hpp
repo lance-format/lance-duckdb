@@ -94,8 +94,9 @@ bool LanceHasDatasetPinnedForWrite(ClientContext &context);
 
 // After a publication attempt, invalidate the latest entry even on error.
 // Returns an empty string on success or a diagnostic suffix on failure.
-string LanceFinishPublication(ClientContext &context, const string &cache_key,
-                              int32_t status);
+string LanceFinishPublication(
+    ClientContext &context, const string &cache_key, int32_t status,
+    const char *retry_hint = "Check the dataset version before retrying.");
 
 // Preserve the publication diagnostic even when cancellation races the error.
 [[noreturn]] void LanceThrowPublicationError(ClientContext &context,
