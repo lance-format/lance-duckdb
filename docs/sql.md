@@ -1147,8 +1147,8 @@ Maintenance statements accept either:
 - An attached Lance table name (for example `ns.main.my_table`)
 
 In a read-only transaction, you can use `SHOW MAINTENANCE` and
-`VACUUM LANCE ... WITH (dry_run = true)` on an attached table. Running cleanup,
-compacting files, optimizing indexes or changing the cleanup policy requires a
+`VACUUM LANCE ... WITH (dry_run = true)` on an attached table. Compacting
+files, optimizing indexes or changing the cleanup policy requires a
 writable transaction.
 
 ### `OPTIMIZE`
@@ -1235,6 +1235,13 @@ Returns:
 - `MetricsJSON` (compaction metrics)
 
 ### `VACUUM LANCE`
+
+Running cleanup requires autocommit for both table names and dataset paths.
+Lance deletes files immediately, so `ROLLBACK` cannot restore removed versions.
+If you previously ran cleanup alongside pending writes, use `dry_run = true`
+to preview it in the transaction, commit the writes, then run cleanup as a
+separate statement. Review the preview again after committing if the writes
+change which versions you want to keep.
 
 When `versions`, `older_than_seconds` and `retain_n_versions` are omitted, cleanup retains
 versions from the last 14 days. This also applies when only the safety flags are
