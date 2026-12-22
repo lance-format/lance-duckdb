@@ -86,6 +86,29 @@ statement ok
 CREATE TABLE s3_copy_ns.main.versioned_vectors AS SELECT 11 AS id, [1,0]::FLOAT[2] AS vec;
 
 statement ok
+ALTER TABLE s3_copy_ns.main.versioned_vectors CREATE BRANCH 'dev';
+
+statement ok
+ALTER TABLE s3_copy_ns.main.versioned_vectors CREATE TAG 'release' FROM BRANCH 'dev' AT VERSION 1;
+
+# A conditional PUT retried after a lost response can also report a conflict.
+statement error
+ALTER TABLE s3_copy_ns.main.versioned_vectors CREATE TAG 'release' AT VERSION 1;
+----
+Check the tag name, branch and version in lance_tags
+
+query TI
+SELECT branch, version FROM lance_tags('s3_copy_ns.main.versioned_vectors') WHERE tag = 'release';
+----
+dev	1
+
+statement ok
+ALTER TABLE s3_copy_ns.main.versioned_vectors DROP TAG 'release';
+
+statement ok
+ALTER TABLE s3_copy_ns.main.versioned_vectors DROP BRANCH 'dev';
+
+statement ok
 INSERT INTO s3_copy_ns.main.versioned_vectors VALUES (91, [0,0]::FLOAT[2]);
 
 query II

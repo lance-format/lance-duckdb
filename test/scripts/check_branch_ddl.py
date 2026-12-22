@@ -96,6 +96,15 @@ def main():
             sql("ALTER TABLE first_ns.t CREATE BRANCH 'child' FROM BRANCH 'victim'")
             sql("ALTER TABLE first_ns.t CREATE TAG 'pin' FROM BRANCH 'victim' AT VERSION 1")
             broken.unlink()
+            try:
+                sql("ALTER TABLE first_ns.t CREATE TAG 'pin' AT VERSION 1")
+            except RuntimeError as err:
+                assert "already exists" in str(err) and "may have completed" not in str(err), err
+            else:
+                raise AssertionError("replaced an existing tag")
+            assert sql("SELECT count(*) FROM lance_tags('first_ns.t') WHERE tag = 'pin' AND branch = 'victim'", 1) == [
+                1
+            ]
             assert sql(
                 "SELECT count(*) FROM lance_branches('first_ns.t') WHERE branch = 'child' AND parent_branch = 'victim'",
                 1,
@@ -106,7 +115,7 @@ def main():
             try:
                 sql("ALTER TABLE first_ns.t CREATE TAG 'orphan' FROM BRANCH 'child' AT VERSION 1")
             except RuntimeError as err:
-                assert "does not exist" in str(err), err
+                assert "does not exist" in str(err) and "may have completed" not in str(err), err
             else:
                 raise AssertionError("created a tag on a missing branch")
             assert sql("SELECT count(*) FROM lance_tags('first_ns.t') WHERE tag = 'orphan'", 1) == [0]

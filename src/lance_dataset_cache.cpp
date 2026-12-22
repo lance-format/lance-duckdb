@@ -888,7 +888,7 @@ void LancePinSnapshot(ClientContext &context, const string &key,
 }
 
 string LanceFinishPublication(ClientContext &context, const string &cache_key,
-                              int32_t status) {
+                              int32_t status, const char *retry_hint) {
   // A failure can follow a successful manifest write. Never replay it.
   auto error = status == 0 ? LanceErrorSnapshot{} : LanceTakeError();
   string cleanup;
@@ -903,10 +903,12 @@ string LanceFinishPublication(ClientContext &context, const string &cache_key,
     cleanup = " (cache invalidation failed: " + error.Message() + ")";
   }
   if (status != 0) {
-    return LanceFormatErrorSuffix(error) +
-           ". Publication may have completed. Check the dataset version before "
-           "retrying." +
-           cleanup;
+    auto message = LanceFormatErrorSuffix(error);
+    if (error.code != LANCE_FFI_TAG_REJECTED) {
+      message += ". Publication may have completed. ";
+      message += retry_hint;
+    }
+    return message + cleanup;
   }
   return cleanup.empty() ? string() : " (publication succeeded)" + cleanup;
 }

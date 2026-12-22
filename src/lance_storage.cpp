@@ -1075,7 +1075,10 @@ public:
     auto rc = lance_dataset_mutate_tag(
         dataset.get(), change.name.c_str(), change.from_branch.c_str(),
         change.create ? &change.version : nullptr);
-    auto error = LanceFinishPublication(context, cache_key, rc);
+    auto error =
+        LanceFinishPublication(context, cache_key, rc,
+                               "Check the tag name, branch and version in "
+                               "lance_tags before retrying.");
     if (!error.empty()) {
       LanceThrowPublicationError(
           context, string("Failed to ") + (change.create ? "create" : "drop") +

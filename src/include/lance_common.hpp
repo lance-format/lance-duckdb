@@ -13,6 +13,7 @@ void LancePushdownVersionHistoryTopN(LogicalTopN &top);
 bool LanceNamespaceQueryTableEnabled(ClientContext &context);
 
 constexpr int32_t LANCE_FFI_PANIC = 70;
+constexpr int32_t LANCE_FFI_TAG_REJECTED = 71;
 struct LanceErrorSnapshot {
   int32_t code;
   string message;
