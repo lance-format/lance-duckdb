@@ -1536,6 +1536,44 @@ mod tests {
     }
 
     #[test]
+    fn branch_history_rejects_a_recreated_branch_at_the_same_version() {
+        let _guard = crate::ffi::session::debug_counter_test_lock();
+        let dir =
+            std::env::temp_dir().join(format!("ffi-branch-history-{}", rand::random::<u64>()));
+        let uri = dir.to_str().unwrap();
+        external_write(uri, vec![1], WriteMode::Create);
+        let stale = runtime::block_on(async {
+            let mut main = Dataset::open(uri).await.unwrap();
+            let old = main.create_branch("dev", 1, None).await.unwrap();
+            main.delete_branch("dev").await.unwrap();
+            main.create_branch("dev", 1, None).await.unwrap();
+            old
+        })
+        .unwrap();
+        let mut handle = DatasetHandle::new(Arc::new(stale));
+        let mut out = crate::ffi::util::empty_string_list();
+        let status = unsafe {
+            crate::ffi::versions::lance_dataset_list_versions(
+                (&mut handle as *mut DatasetHandle).cast(),
+                false,
+                false,
+                false,
+                0,
+                0,
+                &mut out,
+            )
+        };
+        assert_eq!(status, -1);
+        assert_eq!(out.count, 0);
+        let error = crate::error::lance_last_error_message();
+        assert!(!error.is_null());
+        // SAFETY: lance_last_error_message transfers ownership of the CString.
+        let error = unsafe { CString::from_raw(error.cast_mut()) };
+        assert!(error.to_string_lossy().contains("deleted and recreated"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn branch_head_observes_external_commits_without_moving_pinned_snapshots() {
         let _guard = crate::ffi::session::debug_counter_test_lock();
         let dir = std::env::temp_dir().join(format!("ffi-branch-head-{}", rand::random::<u64>()));

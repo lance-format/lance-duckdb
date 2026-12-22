@@ -1370,6 +1370,11 @@ Every committed write creates a new dataset version. `lance_versions`, `lance_ta
 -- List versions and the tags that point at them.
 SELECT version, "timestamp", tags FROM lance_versions('path/to/dataset.lance');
 
+-- Find retained snapshots on dev, including versions without tags.
+SELECT version, timestamp_ns, tags
+FROM lance_versions('ns.main.my_table', branch := 'dev')
+ORDER BY version DESC;
+
 -- List tags.
 SELECT tag, version, branch, created_at, updated_at FROM lance_tags('ns.main.my_table');
 
@@ -1379,6 +1384,8 @@ FROM lance_branches('path/to/dataset.lance');
 ```
 
 - `lance_versions` returns `version` (`BIGINT`), `timestamp` (`TIMESTAMP WITH TIME ZONE`) and `tags` (`VARCHAR[]`).
+- For a path, URI or Directory table, pass the branch name to `lance_versions` (for example, `branch := 'feature/model'`). The default is `main`. Version numbers are local to a branch. Read version 3 on `dev` with `AT (VERSION => 'branch:dev:3')`. REST tables do not support this parameter.
+- History and tags are live metadata reads. Coordinate concurrent writes, branch replacement and cleanup if you need a consistent listing across both.
 - Select the virtual column `timestamp_ns` by name to read the commit time reported by Lance at nanosecond precision (`TIMESTAMPTZ_NS`). You can use it in `AT (TIMESTAMP => ...)`. It is `NULL` when DuckDB cannot represent the instant as a finite nanosecond timestamp. Use `AT (VERSION => ...)` to identify a specific version when commit times coincide or run out of order.
 - `lance_tags` returns `tag`, `version`, `branch` (`NULL` for the main branch), `created_at` and `updated_at`.
 - `lance_branches` returns `branch`, `parent_branch` (`NULL` when the parent is the main branch), `parent_version` (`BIGINT`), `created_at` (`TIMESTAMP WITH TIME ZONE`), `manifest_size` (`BIGINT`) and `metadata` (`MAP(VARCHAR, VARCHAR)`). Branches are ordered by name and metadata keys are ordered within each map; the main branch itself is not listed. `lance_tags.branch` uses the same spelling and joins on this column. A branch is identified by its lineage rather than a head version, so read its current data with `AT (VERSION => 'branch:dev')` on an attached table. `parent_version` is the version on the parent branch from which this branch was created, not the branch's latest version.

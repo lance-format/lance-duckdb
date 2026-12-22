@@ -8,6 +8,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
@@ -139,6 +140,7 @@ struct LanceVersionsBindData final : public FunctionData {
 
   LanceDatasetReference dataset_ref;
   LanceVersionListKind kind;
+  shared_ptr<LanceDatasetCacheEntry> branch_snapshot;
   idx_t recent_count = 0;
   uint64_t requested_version = 0;
   bool has_offset = false;
@@ -147,9 +149,12 @@ struct LanceVersionsBindData final : public FunctionData {
     return make_uniq<LanceVersionsBindData>(*this);
   }
 
+  bool SupportStatementCache() const override { return !branch_snapshot; }
+
   bool Equals(const FunctionData &other_p) const override {
     auto &other = other_p.Cast<LanceVersionsBindData>();
     return dataset_ref == other.dataset_ref && kind == other.kind &&
+           branch_snapshot == other.branch_snapshot &&
            recent_count == other.recent_count &&
            has_offset == other.has_offset &&
            requested_version == other.requested_version;
@@ -203,13 +208,43 @@ unique_ptr<FunctionData>
 LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
                   vector<LogicalType> &return_types, vector<Identifier> &names,
                   LanceVersionListKind kind, const char *fn_name) {
+  unique_ptr<BoundAtClause> at;
+  auto branch = input.named_parameters.find("branch");
+  if (branch != input.named_parameters.end()) {
+    if (branch->second.IsNull()) {
+      throw InvalidInputException(
+          "Invalid branch name: expected a non-null name");
+    }
+    const auto &name = StringValue::Get(branch->second);
+    // A colon would turn a branch name into a version selector.
+    if (name.empty() || name.find(':') != string::npos ||
+        name.find('\0') != string::npos) {
+      throw InvalidInputException("Invalid branch name for lance_versions");
+    }
+    if (!input.inputs[0].IsNull() &&
+        StringValue::Get(input.inputs[0]).find('\0') != string::npos) {
+      throw InvalidInputException("Invalid dataset name for lance_versions");
+    }
+    at = make_uniq<BoundAtClause>(Identifier("VERSION"),
+                                  Value("branch:" + name));
+  }
   auto target =
       kind == LanceVersionListKind::TAGS
           ? ResolveLanceTagTarget(context, input.inputs[0],
                                   LanceResolvePolicy::FALLBACK_TO_PATH)
           : ResolveLanceDataset(context, input.inputs[0],
-                                LanceResolvePolicy::FALLBACK_TO_PATH, fn_name);
-  auto dataset_ref = target.Reference();
+                                LanceResolvePolicy::FALLBACK_TO_PATH, fn_name,
+                                at.get());
+  auto result = make_uniq<LanceVersionsBindData>(target.Reference(), kind);
+  if (at) {
+    string display_uri;
+    result->branch_snapshot =
+        target.GetOrOpenSnapshot(context, at.get(), display_uri, nullptr);
+    if (!result->branch_snapshot) {
+      throw IOException("Failed to open Lance branch" +
+                        LanceFormatErrorSuffix());
+    }
+  }
   switch (kind) {
   case LanceVersionListKind::TAGS:
     return_types = {LogicalType::VARCHAR, LogicalType::BIGINT,
@@ -234,7 +269,7 @@ LanceVersionsBind(ClientContext &context, TableFunctionBindInput &input,
     names = {"version", "timestamp", "tags"};
     break;
   }
-  return make_uniq<LanceVersionsBindData>(std::move(dataset_ref), kind);
+  return std::move(result);
 }
 
 unique_ptr<FunctionData> LanceListVersionsBind(ClientContext &context,
@@ -265,32 +300,37 @@ unique_ptr<GlobalTableFunctionState>
 LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceVersionsBindData>();
   LanceInterruptScope interrupt_scope(context);
-  auto &ref = bind_data.dataset_ref;
-  auto target = bind_data.kind == LanceVersionListKind::TAGS && ref.is_table
-                    ? ResolveLanceTagTarget(context, Value(ref.identifier),
-                                            LanceResolvePolicy::STRICT)
-                    : ref.Resolve(context);
   auto state = make_uniq<LanceVersionsGlobalState>();
   LanceStringList tags = {};
-  if (bind_data.kind == LanceVersionListKind::TAGS && target.table &&
-      target.table->IsNamespaceBacked() &&
-      target.table->NamespaceConfig().IsRest() &&
-      TryLanceListManagedTableTags(context, target.table->NamespaceConfig(),
-                                   tags)) {
-    state->rows = LanceTagRows(tags);
-    return std::move(state);
+  LanceDatasetHandle opened;
+  bool rest = false;
+  if (!bind_data.branch_snapshot) {
+    auto &ref = bind_data.dataset_ref;
+    auto target = bind_data.kind == LanceVersionListKind::TAGS && ref.is_table
+                      ? ResolveLanceTagTarget(context, Value(ref.identifier),
+                                              LanceResolvePolicy::STRICT)
+                      : ref.Resolve(context);
+    rest = target.table && target.table->IsNamespaceBacked() &&
+           target.table->NamespaceConfig().IsRest();
+    if (bind_data.kind == LanceVersionListKind::TAGS && rest &&
+        TryLanceListManagedTableTags(context, target.table->NamespaceConfig(),
+                                     tags)) {
+      state->rows = LanceTagRows(tags);
+      return std::move(state);
+    }
+    string display_uri;
+    opened.reset(target.Open(context, display_uri));
+    if (!opened) {
+      throw IOException("Failed to open Lance dataset: " + display_uri +
+                        LanceFormatErrorSuffix());
+    }
   }
-  string display_uri;
-  std::unique_ptr<void, decltype(&lance_close_dataset)> dataset(
-      target.Open(context, display_uri), lance_close_dataset);
-  if (!dataset) {
-    throw IOException("Failed to open Lance dataset: " + display_uri +
-                      LanceFormatErrorSuffix());
-  }
+  auto dataset = bind_data.branch_snapshot ? bind_data.branch_snapshot->Handle()
+                                           : opened.get();
   if (bind_data.kind == LanceVersionListKind::BRANCHES) {
-    state->rows = LanceBranchRows(dataset.get());
+    state->rows = LanceBranchRows(dataset);
   } else if (bind_data.kind == LanceVersionListKind::TAGS) {
-    if (lance_dataset_list_tags(dataset.get(), &tags) != 0) {
+    if (lance_dataset_list_tags(dataset, &tags) != 0) {
       throw IOException("Failed to read Lance tags" + LanceFormatErrorSuffix());
     }
     state->rows = LanceTagRows(tags);
@@ -299,17 +339,14 @@ LanceVersionsInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     auto requested = [&](VersionColumn column) {
       return std::find(columns.begin(), columns.end(), column) != columns.end();
     };
-    const bool rest = target.table && target.table->IsNamespaceBacked() &&
-                      target.table->NamespaceConfig().IsRest();
     // Keep the existing zero-offset hint on REST tables.
     const auto recent_count =
         rest && bind_data.has_offset ? 0 : bind_data.recent_count;
     LanceStringList versions = {};
     if (lance_dataset_list_versions(
-            dataset.get(), requested(VERSION_TIMESTAMP),
-            requested(VERSION_TAGS), requested(VERSION_TIMESTAMP_NS),
-            recent_count, rest ? 0 : bind_data.requested_version,
-            &versions) != 0) {
+            dataset, requested(VERSION_TIMESTAMP), requested(VERSION_TAGS),
+            requested(VERSION_TIMESTAMP_NS), recent_count,
+            rest ? 0 : bind_data.requested_version, &versions) != 0) {
       throw IOException("Failed to read Lance versions" +
                         LanceFormatErrorSuffix());
     }
@@ -402,6 +439,9 @@ void RegisterLanceVersions(ExtensionLoader &loader) {
   TableFunction versions("lance_versions", {LogicalType::VARCHAR},
                          LanceVersionsFunc, LanceListVersionsBind,
                          LanceVersionsInitGlobal);
+  versions.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+    options.Add("branch", LogicalType::VARCHAR);
+  });
   versions.projection_pushdown = true;
   versions.pushdown_complex_filter = LanceVersionsPushdownFilter;
   versions.get_virtual_columns = LanceVersionsVirtualColumns;

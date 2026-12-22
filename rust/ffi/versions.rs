@@ -300,6 +300,13 @@ fn dataset_list_versions_inner(
     // Tags are global to the dataset root and carry a branch; only the ones on
     // this handle's branch name one of its versions.
     let current = ds.branch_location().branch;
+    if current.is_some() {
+        // History and tags are live reads. Check that the branch name still
+        // identifies the instance opened at bind time before publishing rows.
+        runtime::block_on(ds.branch_identifier())
+            .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?
+            .map_err(|err| version_error(format!("dataset branch: {err}")))?;
+    }
     let mut tags_by_version: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for (name, contents) in tags {
         if branch_of(contents.branch.as_deref()) != branch_of(current.as_deref()) {
