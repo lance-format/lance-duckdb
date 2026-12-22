@@ -137,26 +137,29 @@ fn opened_tag_name(_object: &GetResult) -> Option<String> {
 /// Create a tag at the supplied version, or delete it when version is null.
 ///
 /// # Safety
-/// The dataset handle, NUL-terminated tag and optional version must be valid
-/// for this call.
+/// The dataset handle, NUL-terminated tag and source branch, and optional
+/// version must be valid for this call. An empty branch uses the open dataset.
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_mutate_tag(
     dataset: *mut c_void,
     tag: *const c_char,
+    from_branch: *const c_char,
     version: *const i64,
 ) -> i32 {
-    mutation_status(mutate_tag_inner(dataset, tag, version))
+    mutation_status(mutate_tag_inner(dataset, tag, from_branch, version))
 }
 
 fn mutate_tag_inner(
     dataset: *mut c_void,
     tag: *const c_char,
+    from_branch: *const c_char,
     version: *const i64,
 ) -> FfiResult<()> {
     // SAFETY: The caller keeps all inputs alive until the operation completes.
     let handle = unsafe { dataset_handle(dataset)? };
     let tag = unsafe { cstr_to_str(tag, "tag")? };
+    let branch = unsafe { cstr_to_str(from_branch, "source branch")? };
     let version = unsafe { version.as_ref() }.copied();
     lance::dataset::refs::check_valid_tag(tag).map_err(|err| version_error(err.to_string()))?;
     match version {
@@ -169,12 +172,22 @@ fn mutate_tag_inner(
         Some(v) if v <= 0 => return Err(version_error("tag version must be positive".into())),
         _ => {}
     }
-    runtime::block_on(async {
+    let target = runtime::block_on(async {
+        if let Some(v) = version {
+            if branch.is_empty() {
+                return Ok(Some(Ref::from(v as u64)));
+            }
+            // Tags::create checks the manifest path. Checkout also verifies the
+            // live branch ref and that the manifest belongs to that branch.
+            let reference = Ref::from((branch, v as u64));
+            handle.dataset.checkout_version(reference.clone()).await?;
+            return Ok(Some(reference));
+        }
         let store = handle.dataset.object_store(None).await?;
-        if version.is_none() && (store.is_local() || store.scheme() == "file-object-store") {
+        if store.is_local() || store.scheme() == "file-object-store" {
             check_local_tag_name(&store, &handle.dataset.refs.root()?.path, tag).await?;
         }
-        Ok::<_, lance::Error>(())
+        Ok::<_, lance::Error>(None)
     })
     .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
     .map_err(|err| version_error(err.to_string()))?;
@@ -187,8 +200,8 @@ fn mutate_tag_inner(
     }
     let tags = handle.dataset.tags();
     rt.block_on(async {
-        match version {
-            Some(v) => tags.create(tag, v as u64).await,
+        match target {
+            Some(reference) => tags.create(tag, reference).await,
             None => tags.delete(tag).await,
         }
     })

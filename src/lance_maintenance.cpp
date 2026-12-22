@@ -1181,7 +1181,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
                                           change.Kind() +
                                           " name as a string literal");
       }
-      if (branch && create && ConsumeKeyword(rest, "from") &&
+      if (create && ConsumeKeyword(rest, "from") &&
           (!ConsumeKeyword(rest, "branch") ||
            !parse_name(change.from_branch))) {
         return ParserExtensionParseResult(
@@ -1287,8 +1287,8 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
     }
     Binder::BindSchemaOrCatalog(context, qname);
     auto &entry =
-        parse_data->change.branch
-            ? LookupLanceBranchTarget(context, qname)
+        parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF
+            ? LookupLanceRefTarget(context, qname)
             : Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     if (parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF) {
       auto *table = dynamic_cast<LanceTableEntry *>(&entry);

@@ -1,4 +1,4 @@
-"""Branch and index DDL must use the selected directory table."""
+"""Reference and index DDL must use the selected directory table."""
 
 import argparse
 import os
@@ -19,6 +19,8 @@ def main():
             for statement in (
                 "ALTER TABLE t DROP BRANCH 'victim'",
                 "ALTER TABLE t CREATE BRANCH 'mine'",
+                "ALTER TABLE t CREATE TAG 'pin' FROM BRANCH 'victim' AT VERSION 1",
+                "ALTER TABLE t CREATE TAG 'root_pin' AT VERSION 1",
                 'DROP INDEX by_id ON "t"',
                 'CREATE INDEX other_idx ON "t" (id) USING BTREE',
                 'SHOW INDEXES ON "t"',
@@ -92,11 +94,22 @@ def main():
             broken = root / "first/data/t.lance/_refs/branches/unrelated.json"
             broken.write_bytes(b"unreadable")
             sql("ALTER TABLE first_ns.t CREATE BRANCH 'child' FROM BRANCH 'victim'")
+            sql("ALTER TABLE first_ns.t CREATE TAG 'pin' FROM BRANCH 'victim' AT VERSION 1")
             broken.unlink()
             assert sql(
                 "SELECT count(*) FROM lance_branches('first_ns.t') WHERE branch = 'child' AND parent_branch = 'victim'",
                 1,
             ) == [1]
+
+            # A retained manifest alone cannot authorize a new tag.
+            broken.with_name("child.json").unlink()
+            try:
+                sql("ALTER TABLE first_ns.t CREATE TAG 'orphan' FROM BRANCH 'child' AT VERSION 1")
+            except RuntimeError as err:
+                assert "does not exist" in str(err), err
+            else:
+                raise AssertionError("created a tag on a missing branch")
+            assert sql("SELECT count(*) FROM lance_tags('first_ns.t') WHERE tag = 'orphan'", 1) == [0]
         finally:
             os.chdir(original)
 

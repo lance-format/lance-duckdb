@@ -1441,7 +1441,20 @@ version or drop a tag. Both statements require autocommit.
 ALTER TABLE ns.main.my_table CREATE TAG 'Release-2' AT VERSION 7;
 SELECT * FROM ns.main.my_table AT (VERSION => 'tag:Release-2');
 ALTER TABLE ns.main.my_table DROP TAG 'Release-2';
+
+-- Pin a retained version on dev, even if main has the same version number.
+ALTER TABLE ns.main.my_table CREATE TAG 'candidate' FROM BRANCH 'dev' AT VERSION 3;
+SELECT * FROM ns.main.my_table AT (VERSION => 'tag:candidate');
+ALTER TABLE ns.main.my_table DROP TAG 'candidate';
 ```
+
+Use the exact branch name and a version from
+`lance_versions('ns.main.my_table', branch := 'dev')`. Without `FROM BRANCH`,
+the version refers to the attached table's main branch. A tag stays on that
+version as the branch advances. Drop its tags before dropping a branch.
+If the result of a tag change is uncertain, check the name, branch and
+version in `lance_tags` before retrying.
+Coordinate tag creation with other clients deleting or recreating the branch.
 
 Creating a tag requires a new name and an existing positive version. New tag
 names may contain ASCII letters, digits, underscores, hyphens and dots, subject

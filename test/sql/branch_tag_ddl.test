@@ -1,0 +1,115 @@
+# name: test/sql/branch_tag_ddl.test
+# description: Pin a committed branch version with a dataset-wide tag
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.t AS SELECT 1 AS id;
+
+statement ok
+ALTER TABLE ns.main.t CREATE BRANCH 'dev';
+
+statement ok
+INSERT INTO ns.main.t VALUES (2);
+
+statement ok
+COPY (SELECT 99 AS id) TO '{TEST_DIR}/t.lance/tree/dev' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'release' FROM BRANCH 'dev' AT VERSION 2;
+
+statement ok
+COPY (SELECT 100 AS id) TO '{TEST_DIR}/t.lance/tree/dev' (FORMAT lance, mode 'overwrite');
+
+# The tag stays on dev@2 after both branches advance.
+statement ok
+INSERT INTO ns.main.t VALUES (3);
+
+query III reader
+SELECT (SELECT sum(id) FROM ns.main.t AT (VERSION => 2)),
+       (SELECT id FROM ns.main.t AT (VERSION => 'tag:release')),
+       (SELECT id FROM ns.main.t AT (VERSION => 'branch:dev'));
+----
+3	99	100
+
+query TT
+SELECT m.tags, d.tags
+FROM lance_versions('ns.main.t') m
+JOIN lance_versions('ns.main.t', branch := 'dev') d USING (version)
+WHERE version = 2;
+----
+[]	[release]
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'release' FROM BRANCH 'main' AT VERSION 2;
+----
+already exists
+
+statement error
+ALTER TABLE ns.main.t DROP BRANCH 'dev';
+----
+referenced
+
+statement ok
+ALTER TABLE ns.main.t CREATE BRANCH 'qa/model' AT VERSION 1;
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'candidate' FROM BRANCH 'qa/model' AT VERSION 1;
+
+# Main has version 2 but qa/model does not.
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'bad' FROM BRANCH 'qa/model' AT VERSION 2;
+----
+Failed to create Lance tag
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'bad' FROM BRANCH 'DEV' AT VERSION 2;
+----
+Failed to create Lance tag
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'bad' FROM BRANCH 'dev';
+----
+expected AT VERSION
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'bad' FROM BRANCH '' AT VERSION 2;
+----
+expected FROM BRANCH
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'bad' FROM BRANCH 'dev' AT VERSION 2;
+----
+require autocommit
+
+statement ok
+ROLLBACK;
+
+query TIT
+SELECT tag, version, branch FROM lance_tags('ns.main.t') ORDER BY tag;
+----
+candidate	1	qa/model
+release	2	dev
+
+statement ok
+ALTER TABLE ns.main.t DROP TAG 'release';
+
+statement ok
+ALTER TABLE ns.main.t DROP BRANCH 'dev';
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'gone' FROM BRANCH 'dev' AT VERSION 2;
+----
+Failed to create Lance tag
+
+query I
+SELECT count(*) FROM lance_tags('ns.main.t');
+----
+1

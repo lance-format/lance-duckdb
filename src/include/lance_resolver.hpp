@@ -19,8 +19,8 @@ enum class LanceResolvePolicy : uint8_t {
 CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
                                    const QualifiedName &name);
 
-CatalogEntry &LookupLanceBranchTarget(ClientContext &context,
-                                      const QualifiedName &name);
+CatalogEntry &LookupLanceRefTarget(ClientContext &context,
+                                   const QualifiedName &name);
 
 // Tag discovery needs DuckDB's table identity and attachment, while its result
 // schema is independent of the underlying dataset.

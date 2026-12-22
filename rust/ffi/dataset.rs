@@ -1284,13 +1284,16 @@ mod tests {
         let handle_ptr = (&mut handle as *mut DatasetHandle).cast();
         let tag = c"release";
         let mutate = crate::ffi::versions::lance_dataset_mutate_tag;
-        assert_eq!(unsafe { mutate(handle_ptr, tag.as_ptr(), &1) }, 0);
+        assert_eq!(
+            unsafe { mutate(handle_ptr, tag.as_ptr(), c"".as_ptr(), &1) },
+            0
+        );
         let mut polls = AtomicUsize::new(0);
         runtime::set_interrupt_hook(Some(runtime::InterruptHook::new(
             interrupt_during_lookup,
             (&mut polls as *mut AtomicUsize).cast(),
         )));
-        let status = unsafe { mutate(handle_ptr, tag.as_ptr(), std::ptr::null()) };
+        let status = unsafe { mutate(handle_ptr, tag.as_ptr(), c"".as_ptr(), std::ptr::null()) };
         runtime::set_interrupt_hook(None);
         assert_eq!(status, -1);
         assert_eq!(
