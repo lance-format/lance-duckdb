@@ -45,3 +45,94 @@ SELECT version, tags FROM lance_versions('vtag_ns.main.branch_tag_fixture') ORDE
 1	[main_tag]
 2	[]
 3	[]
+
+# Branch history starts at its fork version. Only tags on that branch apply.
+query ITT
+SELECT version, tags, epoch_us("timestamp") = epoch_ns(timestamp_ns) // 1000
+FROM lance_versions('test/data/branch_tag_fixture.lance', branch := 'dev')
+ORDER BY version;
+----
+2	[]	true
+3	[dev_tag]	true
+
+query ITT
+SELECT version, tags, timestamp_ns IS NOT NULL
+FROM lance_versions('vtag_ns.main.branch_tag_fixture', branch := 'dev')
+ORDER BY version DESC LIMIT 1 OFFSET 1;
+----
+2	[]	true
+
+query TTT
+SELECT m.tags, d.tags, m.timestamp_ns <> d.timestamp_ns
+FROM lance_versions('vtag_ns.main.branch_tag_fixture', branch := 'main') m
+JOIN lance_versions('vtag_ns.main.branch_tag_fixture', branch := 'dev') d USING (version)
+WHERE version = 3;
+----
+[]	[dev_tag]	true
+
+query I
+SELECT count(timestamp_ns) FROM lance_versions('vtag_ns.main.branch_tag_fixture', branch := 'dev')
+WHERE version = 1;
+----
+0
+
+statement error
+SELECT * FROM lance_versions('test/data/branch_tag_fixture.lance', branch := 'dev:2');
+----
+Invalid branch name
+
+statement error
+SELECT * FROM lance_versions('test/data/branch_tag_fixture.lance', branch := '');
+----
+Invalid branch name
+
+statement error
+SELECT * FROM lance_versions('test/data/branch_tag_fixture.lance', branch := NULL);
+----
+Invalid branch name
+
+statement error
+SELECT * FROM lance_versions('test/data/branch_tag_fixture.lance', branch := 'dev' || chr(0));
+----
+Invalid branch name
+
+statement error
+SELECT * FROM lance_versions('test/data/branch_tag_fixture.lance' || chr(0), branch := 'dev');
+----
+Invalid dataset name
+
+statement ok
+ATTACH '{TEST_DIR}' AS releases (TYPE LANCE);
+
+statement ok
+CREATE TABLE releases.main.history AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO releases.main.history VALUES (2);
+
+statement ok
+ALTER TABLE releases.main.history CREATE BRANCH 'qa/stage' AT VERSION 1;
+
+statement ok
+PREPARE history_versions AS SELECT version FROM lance_versions('releases.main.history', branch := 'qa/stage');
+
+query I
+EXECUTE history_versions;
+----
+1
+
+statement ok
+ALTER TABLE releases.main.history DROP BRANCH 'qa/stage';
+
+statement error
+EXECUTE history_versions;
+----
+qa/stage
+
+statement ok
+ALTER TABLE releases.main.history CREATE BRANCH 'qa/stage' AT VERSION 2;
+
+query I
+EXECUTE history_versions;
+----
+2

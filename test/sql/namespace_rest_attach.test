@@ -15,6 +15,11 @@ require lance
 statement ok
 ATTACH '{LANCE_NAMESPACE_ID}' AS ns (TYPE LANCE, ENDPOINT '{LANCE_NAMESPACE_ENDPOINT}');
 
+statement error
+SELECT * FROM lance_versions('ns.main."{LANCE_NAMESPACE_TABLE}"', branch := 'dev');
+----
+Named versions require
+
 query I
 SHOW TABLES FROM ns.main
 ----
