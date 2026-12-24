@@ -76,5 +76,33 @@ SELECT id FROM samp.main.items WHERE _rowid IN (9, 6, 3);
 9
 3
 
+# Shuffle more than one take batch across two fragments with deletion gaps.
+statement ok
+CREATE TABLE samp.main.batches WITH (enable_stable_row_ids=true) AS
+SELECT i AS id FROM range(16384) t(i);
+
+statement ok
+INSERT INTO samp.main.batches SELECT i FROM range(16384, 32768) t(i);
+
+statement ok
+DELETE FROM samp.main.batches WHERE id % 64 = 63;
+
+statement ok
+DELETE FROM samp.main.batches WHERE id < 16384;
+
+# Version 3 still contains both fragments. Match each sampled address and
+# stable ID against a full scan of that version, including the partial batch.
+query III
+WITH sampled AS (
+    SELECT id, _rowid AS rid, _rowaddr AS addr
+    FROM samp.main.batches AT (VERSION => 3) TABLESAMPLE SYSTEM (50 PERCENT) REPEATABLE (42)
+), live AS (
+    SELECT id, _rowid AS rid, _rowaddr AS addr FROM samp.main.batches AT (VERSION => 3)
+)
+SELECT count(*), count(DISTINCT s.rid), count(t.id)
+FROM sampled s LEFT JOIN live t USING (id, rid, addr);
+----
+16128	16128	16128
+
 statement ok
 DETACH samp;

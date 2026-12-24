@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use arrow::array::{new_null_array, Array, AsArray, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow::compute::take as arrow_take;
@@ -8,12 +8,13 @@ use arrow::datatypes::Schema as ArrowSchema;
 use arrow::datatypes::SchemaRef;
 use arrow::datatypes::{Field, UInt64Type};
 use datafusion::physical_plan::{display::DisplayableExecutionPlan, ExecutionPlan};
+use lance::dataset::fragment::FileFragment;
 use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner};
 use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use lance::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::deletion::OffsetMapper;
+use lance_core::utils::deletion::{DeletionVector, OffsetMapper};
 use lance_core::ROW_ID;
 use lance_datafusion::projection::ProjectionPlan;
 use tokio::runtime::Handle;
@@ -155,6 +156,7 @@ pub struct LanceTakeStream {
     projection_names: Vec<String>,
     use_blob_v2_scanner: bool,
     row_indices: Vec<u64>,
+    sample_fragments: Vec<SampleFragment>,
     pos: usize,
     batch_size: usize,
 }
@@ -289,6 +291,7 @@ impl LanceTakeStream {
             projection_names,
             use_blob_v2_scanner,
             row_indices,
+            sample_fragments: Vec::new(),
             pos: 0,
             batch_size: std::cmp::max(1, batch_size),
         })
@@ -303,8 +306,12 @@ impl LanceTakeStream {
         self.pos = end;
 
         self.handle.block_on(async {
-            let row_addrs =
-                row_offsets_to_addresses(&self.dataset, &self.row_indices[start..end]).await?;
+            let row_addrs = row_offsets_to_addresses(
+                &self.dataset,
+                &mut self.sample_fragments,
+                &self.row_indices[start..end],
+            )
+            .await?;
             let batch = if self.use_blob_v2_scanner {
                 // The native take returns logical `_rowid` values, which are
                 // stable row IDs when enabled and row addresses otherwise.
@@ -354,70 +361,106 @@ async fn addresses_to_row_ids(
         .to_vec())
 }
 
-/// Map logical row offsets to physical row addresses in input order.
-///
-/// This mirrors the public behavior of Lance's internal offset mapping:
-/// offsets address live rows (deletions are skipped) and each fragment's
-/// mapping is independent. Sample paths compute offsets up front, so they
-/// must produce addresses at take time instead of re-reading descriptors.
-async fn row_offsets_to_addresses(
-    dataset: &Dataset,
-    row_indices: &[u64],
-) -> lance::Result<Vec<u64>> {
-    let fragments = dataset.get_fragments();
-    let mut sorted: Vec<(u64, usize)> = row_indices
-        .iter()
-        .enumerate()
-        .map(|(orig_idx, &offset)| (offset, orig_idx))
-        .collect();
-    sorted.sort_by_key(|&(offset, _)| offset);
+// Exclusive live-row ends in manifest order, local to one take stream.
+// Let Lance's metadata cache evict deletion vectors between batches.
+#[derive(Default)]
+struct SampleFragment {
+    end: u64,
+    deletions: Weak<DeletionVector>,
+}
 
-    let mut out = vec![RowAddress::TOMBSTONE_ROW; row_indices.len()];
-    let mut fragment_iter = fragments.iter();
-    let mut fragment = fragment_iter.next();
-    let mut fragment_logical_rows: u64 = match fragment {
-        Some(fragment) => fragment.count_rows(None).await? as u64,
-        None => 0,
-    };
-    let mut fragment_offset = 0u64;
-    let mut offset_mapper = match fragment {
-        Some(fragment) => fragment
-            .get_deletion_vector()
-            .await?
-            .as_ref()
-            .map(|dv| OffsetMapper::new(dv.clone())),
-        None => None,
-    };
-
-    for (offset, orig_idx) in sorted {
-        while fragment.is_some() && offset >= fragment_offset + fragment_logical_rows {
-            fragment_offset += fragment_logical_rows;
-            fragment = fragment_iter.next();
-            fragment_logical_rows = match fragment {
-                Some(fragment) => fragment.count_rows(None).await? as u64,
-                None => 0,
-            };
-            offset_mapper = match fragment {
-                Some(fragment) => fragment
-                    .get_deletion_vector()
-                    .await?
-                    .as_ref()
-                    .map(|dv| OffsetMapper::new(dv.clone())),
-                None => None,
-            };
+impl SampleFragment {
+    async fn mapper(
+        &mut self,
+        dataset: &Arc<Dataset>,
+        pos: usize,
+        selected: usize,
+    ) -> lance::Result<Option<OffsetMapper>> {
+        let metadata = &dataset.fragments()[pos];
+        if metadata.deletion_file.is_none() {
+            return Ok(None);
         }
-        let Some(fragment) = fragment else {
-            continue;
+        let dv = match self.deletions.upgrade() {
+            Some(dv) => dv,
+            None => {
+                let fragment = FileFragment::new(dataset.clone(), metadata.clone());
+                let Some(dv) = fragment.get_deletion_vector().await? else {
+                    return Ok(None);
+                };
+                self.deletions = Arc::downgrade(&dv);
+                dv
+            }
         };
-        let logical_offset = (offset - fragment_offset) as u32;
-        let physical_offset = offset_mapper
-            .as_mut()
-            .map(|mapper| mapper.map_offset(logical_offset))
-            .unwrap_or(logical_offset);
-        out[orig_idx] = u64::from(RowAddress::new_from_parts(
-            fragment.id() as u32,
-            physical_offset,
-        ));
+        // OffsetMapper counts a deleted prefix for each selected offset. A set
+        // scans every entry per count. Build a rankable bitmap only when its
+        // input fits in this run and drop it before moving to the next fragment.
+        let dv = if selected >= dv.len() && matches!(&*dv, DeletionVector::Set(_)) {
+            Arc::new(DeletionVector::Bitmap(dv.as_ref().into()))
+        } else {
+            dv
+        };
+        Ok(Some(OffsetMapper::new(dv)))
+    }
+}
+
+async fn row_offsets_to_addresses(
+    dataset: &Arc<Dataset>,
+    fragments: &mut Vec<SampleFragment>,
+    offsets: &[u64],
+) -> lance::Result<Vec<u64>> {
+    let mut order: Vec<_> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&i| offsets[i]);
+    let Some(&last) = order.last() else {
+        return Ok(Vec::new());
+    };
+
+    let mut end = fragments.last().map_or(0, |fragment| fragment.end);
+    for metadata in dataset.fragments().iter().skip(fragments.len()) {
+        if end > offsets[last] {
+            break;
+        }
+        // Match Lance Table::count_rows. Older writers can leave stale
+        // physical counts or omit the deletion count.
+        let cached = if dataset.manifest().writer_version.is_some() && !metadata.files.is_empty() {
+            metadata.num_rows()
+        } else {
+            None
+        };
+        let rows = match cached {
+            Some(rows) => rows,
+            None => {
+                FileFragment::new(dataset.clone(), metadata.clone())
+                    .count_rows(None)
+                    .await?
+            }
+        };
+        end += rows as u64;
+        fragments.push(SampleFragment {
+            end,
+            deletions: Weak::new(),
+        });
+    }
+
+    let mut out = vec![RowAddress::TOMBSTONE_ROW; offsets.len()];
+    let mut remaining = order.as_slice();
+    while let Some(&first) = remaining.first() {
+        let pos = fragments.partition_point(|fragment| fragment.end <= offsets[first]);
+        if pos == fragments.len() {
+            break;
+        }
+        let start = if pos == 0 { 0 } else { fragments[pos - 1].end };
+        let fragment = &mut fragments[pos];
+        let metadata = &dataset.fragments()[pos];
+        // OffsetMapper requires increasing offsets. A later batch may start
+        // earlier in the same fragment, so only reuse the deletion vector.
+        let count = remaining.partition_point(|&i| offsets[i] < fragment.end);
+        let mut mapper = fragment.mapper(dataset, pos, count).await?;
+        for &i in &remaining[..count] {
+            let offset = (offsets[i] - start) as u32;
+            let physical = mapper.as_mut().map_or(offset, |m| m.map_offset(offset));
+            out[i] = RowAddress::new_from_parts(metadata.id as u32, physical).into();
+        }
+        remaining = &remaining[count..];
     }
     Ok(out)
 }
@@ -555,19 +598,28 @@ mod tests {
 
         let projection = ProjectionRequest::from_columns(["id", "payload"], dataset.schema());
         let mut stream =
-            LanceTakeStream::try_new(Arc::new(dataset), projection, vec![0, 1, 2, 3], 4).unwrap();
-        let batch = tokio::task::spawn_blocking(move || stream.next().unwrap().unwrap())
-            .await
-            .unwrap();
-        let ids = batch
-            .column(0)
-            .as_primitive::<arrow::datatypes::Int64Type>();
-        assert_eq!(ids.values(), &[0, 1, 3, 4]);
-        let payloads = batch.column(1).as_binary::<i64>();
-        assert_eq!(payloads.value(0), &[b'x'; 1]);
-        assert_eq!(payloads.value(1), &[b'x'; 2]);
-        assert!(payloads.is_null(2));
-        assert_eq!(payloads.value(3), &[b'x'; 5]);
+            LanceTakeStream::try_new(Arc::new(dataset), projection, vec![3, 2, 1, 1, 0], 2)
+                .unwrap();
+        tokio::task::spawn_blocking(move || {
+            for expected in [&[4_i64, 3][..], &[1, 1], &[0]] {
+                let batch = stream.next().unwrap().unwrap();
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                assert_eq!(ids.values(), expected);
+                let payloads = batch.column(1).as_binary::<i64>();
+                for (i, &id) in expected.iter().enumerate() {
+                    if id == 3 {
+                        assert!(payloads.is_null(i));
+                    } else {
+                        assert_eq!(payloads.value(i), &vec![b'x'; id as usize + 1]);
+                    }
+                }
+            }
+            assert!(stream.next().unwrap().is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -588,10 +640,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offset_mapping_flags_out_of_range_offsets() {
+    async fn sample_offsets_extend_only_through_the_selected_fragment() {
+        let (_dir, dataset) = write_multi_fragment_stable_fixture().await;
+        let mut fragments = Vec::new();
+        let addresses = row_offsets_to_addresses(&dataset, &mut fragments, &[1])
+            .await
+            .unwrap();
+        assert_eq!(addresses, [1]);
+        assert_eq!(fragments.len(), 1);
+        let addresses = row_offsets_to_addresses(&dataset, &mut fragments, &[99, 4, 0, 2, 2])
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses,
+            [RowAddress::TOMBSTONE_ROW, 2 << 32, 0, 1 << 32, 1 << 32]
+        );
+        assert_eq!(fragments.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sample_offsets_skip_empty_fragments() {
+        let (_dir, dataset) = write_multi_fragment_stable_fixture().await;
+        // An empty first fragment and a nonempty second fragment share a start.
+        let mut fragments = vec![SampleFragment::default()];
+        let addresses = row_offsets_to_addresses(&dataset, &mut fragments, &[0, 2, 1])
+            .await
+            .unwrap();
+        assert_eq!(addresses, [1 << 32, 2 << 32, (1 << 32) + 1]);
+    }
+
+    #[tokio::test]
+    async fn sample_offsets_restart_deletion_mapping_across_batches() {
         let (_dir, dataset) = write_fixture(false).await;
-        let addresses = row_offsets_to_addresses(&dataset, &[99]).await.unwrap();
-        assert_eq!(addresses[0], RowAddress::TOMBSTONE_ROW);
+        let mut deleted = (*dataset).clone();
+        deleted.delete("id in (0, 2)").await.unwrap();
+        let deleted = Arc::new(deleted);
+        let mut fragments = Vec::new();
+        for (offset, physical) in [(2, 4), (0, 1), (1, 3)] {
+            let addresses = row_offsets_to_addresses(&deleted, &mut fragments, &[offset])
+                .await
+                .unwrap();
+            assert_eq!(addresses, [physical]);
+        }
+        let addresses = row_offsets_to_addresses(&deleted, &mut fragments, &[2, 0, 1, 1])
+            .await
+            .unwrap();
+        assert_eq!(addresses, [4, 1, 3, 3]);
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(
+            row_offsets_to_addresses(&dataset, &mut Vec::new(), &[0])
+                .await
+                .unwrap(),
+            [0]
+        );
     }
 
     #[tokio::test]
