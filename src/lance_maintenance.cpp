@@ -43,8 +43,9 @@ enum class LanceMaintenanceOp : uint8_t {
   AUTO_CLEANUP = 4,
 };
 
-enum class LanceCleanupMode { STANDARD, DELETE_UNVERIFIED, DRY_RUN };
-static LanceCleanupMode GetCleanupMode(const string &options_json);
+enum class LanceMaintenanceMode { STANDARD, DELETE_UNVERIFIED, DRY_RUN };
+static LanceMaintenanceMode GetMaintenanceMode(LanceMaintenanceOp op,
+                                               const string &options_json);
 
 struct LanceMaintenanceBindData final : public FunctionData {
   LanceMaintenanceBindData(LanceDatasetReference dataset_ref_p,
@@ -59,7 +60,7 @@ struct LanceMaintenanceBindData final : public FunctionData {
   string options_json;
   string index_name;
   Identifier write_catalog;
-  LanceCleanupMode cleanup_mode = LanceCleanupMode::STANDARD;
+  LanceMaintenanceMode mode = LanceMaintenanceMode::STANDARD;
 
   unique_ptr<FunctionData> Copy() const override {
     return make_uniq<LanceMaintenanceBindData>(*this);
@@ -207,12 +208,11 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
   return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,
                   LogicalType::VARCHAR};
   names = {"Operation", "Target", "MetricsJSON"};
-  auto mode = op == LanceMaintenanceOp::CLEANUP ? GetCleanupMode(options_json)
-                                                : LanceCleanupMode::STANDARD;
+  auto mode = GetMaintenanceMode(op, options_json);
   auto data = make_uniq<LanceMaintenanceBindData>(
       target.Reference(), op, std::move(options_json), std::move(index_name));
-  data->cleanup_mode = mode;
-  if (target.table && mode != LanceCleanupMode::DRY_RUN) {
+  data->mode = mode;
+  if (target.table && mode != LanceMaintenanceMode::DRY_RUN) {
     data->write_catalog = target.table->ParentCatalog().GetName();
     // Mutate the transaction before DuckDB dispatches parallel pipelines.
     input.table_function.init_global = LanceMaintenanceWriteInit;
@@ -279,7 +279,15 @@ static TableFunction LanceInternalOptimizeIndexTableFunction() {
 // Only a preview is read-only. Of the writes, only delete_unverified needs
 // the exclusive cleanup fence. Parse JSON keys (including escapes) as Rust
 // does and fence conservatively if parsing fails.
-static LanceCleanupMode GetCleanupMode(const string &options_json) {
+static LanceMaintenanceMode GetMaintenanceMode(LanceMaintenanceOp op,
+                                               const string &options_json) {
+  if (op != LanceMaintenanceOp::CLEANUP && op != LanceMaintenanceOp::COMPACT) {
+    return LanceMaintenanceMode::STANDARD;
+  }
+  if (options_json.find('\0') != string::npos) {
+    throw BinderException(
+        "Lance maintenance options cannot contain a NUL byte");
+  }
   idx_t first = 0;
   while (first < options_json.size() &&
          std::isspace(static_cast<unsigned char>(options_json[first]))) {
@@ -291,13 +299,15 @@ static LanceCleanupMode GetCleanupMode(const string &options_json) {
     last--;
   }
   if (first == last) {
-    return LanceCleanupMode::STANDARD;
+    return LanceMaintenanceMode::STANDARD;
   }
   JSONParseError error;
   auto doc =
       JSONDocument::TryParse(options_json.c_str(), options_json.size(), error);
   if (!doc || !doc->GetRoot().IsObject()) {
-    return LanceCleanupMode::DELETE_UNVERIFIED;
+    return op == LanceMaintenanceOp::CLEANUP
+               ? LanceMaintenanceMode::DELETE_UNVERIFIED
+               : LanceMaintenanceMode::STANDARD;
   }
   bool delete_unverified = false;
   bool dry_run = false;
@@ -305,17 +315,17 @@ static LanceCleanupMode GetCleanupMode(const string &options_json) {
     if (value.GetType() != JSONValueType::BOOLEAN) {
       return;
     }
-    if (key == "delete_unverified") {
+    if (op == LanceMaintenanceOp::CLEANUP && key == "delete_unverified") {
       delete_unverified = value.GetBoolean();
     } else if (key == "dry_run") {
       dry_run = value.GetBoolean();
     }
   });
   if (dry_run) {
-    return LanceCleanupMode::DRY_RUN;
+    return LanceMaintenanceMode::DRY_RUN;
   }
-  return delete_unverified ? LanceCleanupMode::DELETE_UNVERIFIED
-                           : LanceCleanupMode::STANDARD;
+  return delete_unverified ? LanceMaintenanceMode::DELETE_UNVERIFIED
+                           : LanceMaintenanceMode::STANDARD;
 }
 
 static void LanceMaintenanceFunc(ClientContext &context,
@@ -341,13 +351,14 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // OPTIMIZE_INDEX also write data/index files before publishing, so they take
   // the writer side of the same fence.
   const bool destructive_cleanup =
-      bind_data.cleanup_mode == LanceCleanupMode::DELETE_UNVERIFIED;
+      bind_data.mode == LanceMaintenanceMode::DELETE_UNVERIFIED;
+  const bool dry_run = bind_data.mode == LanceMaintenanceMode::DRY_RUN;
   const bool writes_files = bind_data.op == LanceMaintenanceOp::COMPACT ||
                             bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
   LanceWriteTicketPtr cleanup_ticket;
   LanceWriteTicketPtr write_ticket;
   string cache_key;
-  if (bind_data.cleanup_mode != LanceCleanupMode::DRY_RUN) {
+  if (!dry_run) {
     cache_key = target.table
                     ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
                     : LanceBuildPathDatasetCacheKey(context, target.path);
@@ -379,7 +390,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
   case LanceMaintenanceOp::COMPACT:
     op_name = "compact";
     rc = lance_dataset_compact_files_with_options(dataset.get(), options_ptr,
-                                                  &metrics_ptr);
+                                                  dry_run, &metrics_ptr);
     break;
   case LanceMaintenanceOp::CLEANUP:
     op_name = "cleanup";
@@ -403,7 +414,6 @@ static void LanceMaintenanceFunc(ClientContext &context,
   }
   std::unique_ptr<const char, decltype(&lance_free_string)> metrics(
       metrics_ptr, lance_free_string);
-  const bool dry_run = bind_data.cleanup_mode == LanceCleanupMode::DRY_RUN;
   string error;
   if (!dry_run) {
     error = LanceFinishPublication(context, cache_key, rc);
