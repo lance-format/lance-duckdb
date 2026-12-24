@@ -321,6 +321,13 @@ nested blob columns.
 
 ## Search
 
+For native vector and full-text searches, `EXPLAIN` shows the plan at bind
+time. In `EXPLAIN ANALYZE`, `Lance Plan` shows the operators that produced the
+stream, including their reported row counts and timings. A downstream
+`LIMIT` can stop consumption early. Operator counts reflect work done up
+to that point and can exceed the number of rows returned. Searches delegated
+to a namespace service have no local plan.
+
 ### Vector search: `lance_vector_search`
 
 ```sql

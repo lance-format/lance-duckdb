@@ -1,9 +1,32 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr;
 
 use crate::error::{clear_last_error, datafusion_error_code, set_last_error, ErrorCode};
 
 use super::util::{stream_handle_mut, FfiError, FfiResult};
+
+#[no_mangle]
+#[ffi_guard_macros::ffi_guard]
+pub unsafe extern "C" fn lance_search_stream_plan(
+    stream: *mut c_void,
+    verbose: u8,
+) -> *const c_char {
+    // SAFETY: DuckDB finishes the local source before returning its stream.
+    let plan = match unsafe { stream_handle_mut(stream) } {
+        Ok(super::types::StreamHandle::Lance(stream)) => stream.search_plan(verbose != 0),
+        _ => None,
+    };
+    match plan {
+        Some(plan) => {
+            clear_last_error();
+            super::util::to_c_string(plan).into_raw()
+        }
+        None => {
+            set_last_error(ErrorCode::ExplainPlan, "no profiled search plan");
+            ptr::null()
+        }
+    }
+}
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
