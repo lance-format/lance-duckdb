@@ -368,17 +368,24 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         // SAFETY: columns covers columns_len live strings when non-null.
         let requested = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
         let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
-        let mut plans = Vec::new();
-        let vector_rows = collect_hybrid_candidates(
+        let mut plans = [String::new(), String::new()];
+        let [vector_plan, text_plan] = &mut plans;
+        let vector = collect_hybrid_candidates(
             scans.vector,
             DISTANCE_COLUMN,
-            profile.then_some(&mut plans),
-        )?;
-        let fts_rows =
-            collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
+            profile.then_some(vector_plan),
+        );
+        let text =
+            collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(text_plan));
+        // Keep vector errors first even when the text scan finishes earlier.
+        // A vector failure or interrupt drops the other scan in place.
+        let (vector_rows, fts_rows) =
+            runtime::block_on(futures::future::try_join(vector, async { Ok(text.await) }))
+                .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))??;
+        let fts_rows = fts_rows?;
         let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
         let stream = Box::new(hybrid_stream(handle, ranked, requested)?);
-        let plans = profile.then(|| prepare_string_list(plans));
+        let plans = profile.then(|| prepare_string_list(plans.into()));
         Ok::<_, FfiError>((stream, plans))
     })();
     match result {
@@ -759,12 +766,12 @@ fn hybrid_plan_text(plan: String) -> String {
     }
 }
 
-fn collect_hybrid_candidates(
+async fn collect_hybrid_candidates(
     scan: Scanner,
     value_col: &str,
-    plans: Option<&mut Vec<String>>,
+    executed_plan: Option<&mut String>,
 ) -> FfiResult<Vec<(u64, f32)>> {
-    runtime::block_on(async {
+    async {
         // Both candidate scanners use Lance's default execution options. Render
         // the plan that produced the rows after its metrics are complete.
         let plan = scan.create_plan().await?;
@@ -789,12 +796,12 @@ fn collect_hybrid_candidates(
                 }
             }
         }
-        if let Some(plans) = plans {
-            plans.push(hybrid_plan_text(format_plan(plan)));
+        if let Some(executed_plan) = executed_plan {
+            *executed_plan = hybrid_plan_text(format_plan(plan));
         }
         Ok::<_, anyhow::Error>(out)
-    })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+    }
+    .await
     .map_err(|err| {
         FfiError::new(
             ErrorCode::HybridStreamCreate,

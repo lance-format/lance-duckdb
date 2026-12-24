@@ -1568,12 +1568,18 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
             }
             auto *out_plans =
                 QueryProfiler::Get(context).IsEnabled() ? &plans : nullptr;
-            return lance_create_hybrid_stream_ir(
+            LanceInterruptScope interrupt_scope(context);
+            auto *stream = lance_create_hybrid_stream_ir(
                 dataset, bind_data.HybridQuery(),
                 native_column_ptrs.empty() ? nullptr
                                            : native_column_ptrs.data(),
                 native_column_ptrs.size(), ir, ir_len, bind_data.alpha,
                 out_plans);
+            if (!stream) {
+              // Do not retry an interrupted candidate scan without its filter.
+              context.BlockingInterruptCheck();
+            }
+            return stream;
           });
       if (!local_state.stream) {
         throw IOException("Failed to create Lance search stream" +
