@@ -931,6 +931,8 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
   string dataset_uri;
   string target_sql;
   string options_json;
+  // Reparse must preserve dry_run and every limit before the binder sees them.
+  string options_sql;
   string index_name;
 
   unique_ptr<ParserExtensionParseData> Copy() const override {
@@ -940,6 +942,7 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
     out->dataset_uri = dataset_uri;
     out->target_sql = target_sql;
     out->options_json = options_json;
+    out->options_sql = options_sql;
     out->index_name = index_name;
     return std::move(out);
   }
@@ -960,9 +963,10 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
       return sql;
     }
     case LanceMaintenanceStmtKind::COMPACT:
-      return "OPTIMIZE " + target_sql;
     case LanceMaintenanceStmtKind::CLEANUP:
-      return "VACUUM LANCE " + target_sql;
+      return (kind == LanceMaintenanceStmtKind::COMPACT ? "OPTIMIZE "
+                                                        : "VACUUM LANCE ") +
+             target_sql + (options_sql.empty() ? "" : " " + options_sql);
     case LanceMaintenanceStmtKind::OPTIMIZE_INDEX:
       if (index_name.empty()) {
         return "ALTER TABLE " + target_sql + " OPTIMIZE INDEXES";
@@ -1043,6 +1047,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
     out->target_sql = target_sql;
+    out->options_sql = std::move(rest);
     out->options_json = options_json;
     return ParserExtensionParseResult(std::move(out));
   }
@@ -1073,6 +1078,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
     out->target_sql = target_sql;
+    out->options_sql = std::move(rest);
     out->options_json = options_json;
     return ParserExtensionParseResult(std::move(out));
   }
