@@ -150,6 +150,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
     filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
+    profile: u8,
 ) -> *mut c_void {
     match create_knn_stream_ir_inner(
         dataset,
@@ -167,6 +168,7 @@ pub unsafe extern "C" fn lance_create_knn_stream_ir(
         filter_sql,
         prefilter,
         use_index,
+        profile,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -196,6 +198,7 @@ fn create_knn_stream_ir_inner(
     filter_sql: LanceStringView,
     prefilter: u8,
     use_index: u8,
+    profile: u8,
 ) -> FfiResult<StreamHandle> {
     let vector_column = unsafe { cstr_to_str(vector_column, "vector_column")? };
     let query = unsafe { query.into_array()? };
@@ -267,12 +270,13 @@ fn create_knn_stream_ir_inner(
     scan.scan_in_order(false);
 
     let full_schema = projection::build_knn_schema(&handle.read_schema);
-    let stream = LanceStream::from_scanner_with_schema(scan, full_schema).map_err(|err| {
-        FfiError::new(
-            ErrorCode::KnnStreamCreate,
-            format!("knn stream create: {err}"),
-        )
-    })?;
+    let stream =
+        LanceStream::from_scanner_with_schema(scan, full_schema, profile != 0).map_err(|err| {
+            FfiError::new(
+                ErrorCode::KnnStreamCreate,
+                format!("knn stream create: {err}"),
+            )
+        })?;
     Ok(StreamHandle::Lance(stream))
 }
 

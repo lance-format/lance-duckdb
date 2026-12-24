@@ -519,11 +519,6 @@ struct LanceKnnGlobalState : public GlobalTableFunctionState {
   vector<LogicalType> scanned_types;
   vector<string> native_columns;
 
-  std::atomic<bool> explain_computed{false};
-  string explain_plan;
-  string explain_error;
-  std::mutex explain_mutex;
-
   idx_t MaxThreads() const override { return 1; }
   bool CanRemoveFilterColumns() const { return !projection_ids.empty(); }
 };
@@ -535,6 +530,7 @@ struct LanceKnnLocalState : public ArrowScanLocalState {
         filter_sel(STANDARD_VECTOR_SIZE) {}
 
   void *stream = nullptr;
+  bool profile_search = false;
   unique_ptr<LanceNamespaceResult> namespace_result;
   LanceKnnGlobalState *global_state = nullptr;
   bool filter_pushed_down = false;
@@ -1067,6 +1063,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
   for (auto &name : global.native_columns) {
     native_column_ptrs.push_back(name.c_str());
   }
+  result->profile_search = QueryProfiler::Get(context.client).IsEnabled();
   result->stream = CreateLanceSearchStreamWithFallback(
       global, *result, bind_data.prefilter,
       [&](const uint8_t *ir, size_t ir_len) {
@@ -1079,7 +1076,8 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
             native_column_ptrs.empty() ? nullptr : native_column_ptrs.data(),
             native_column_ptrs.size(), ir, ir_len,
             SearchString(bind_data.namespace_filter),
-            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0);
+            bind_data.prefilter ? 1 : 0, bind_data.use_index ? 1 : 0,
+            result->profile_search);
       });
   if (!result->stream) {
     throw IOException("Failed to create Lance KNN stream" +
@@ -1097,8 +1095,10 @@ static bool LanceKnnLoadNextBatch(LanceKnnLocalState &local_state) {
   void *batch = nullptr;
   auto rc = lance_stream_next(local_state.stream, &batch);
   if (rc == 1) {
-    lance_close_stream(local_state.stream);
-    local_state.stream = nullptr;
+    if (!local_state.profile_search) {
+      lance_close_stream(local_state.stream);
+      local_state.stream = nullptr;
+    }
     return false;
   }
   if (rc != 0) {
@@ -1250,6 +1250,28 @@ LanceKnnToString(TableFunctionToStringInput &input) {
   return result;
 }
 
+// DuckDB calls FinishSource on EOF and early termination (e.g. LIMIT).
+// Keep the profiled stream in local state until then without draining it.
+template <class LOCAL>
+static void AddSearchPlan(TableFunctionGetMetricsInput &input, bool verbose,
+                          InsertionOrderPreservingMap<string> &result) {
+  if (!input.local_state) {
+    return;
+  }
+  auto &local = input.local_state->Cast<LOCAL>();
+  if (!local.profile_search || !local.stream) {
+    return;
+  }
+  std::unique_ptr<const char, decltype(&lance_free_string)> plan(
+      lance_search_stream_plan(local.stream, verbose), lance_free_string);
+  if (plan) {
+    result["Lance Plan"] = plan.get();
+  } else {
+    auto error = LanceTakeCheckedError("Failed to format Lance search plan");
+    result["Lance Plan Error"] = LanceConsumeLastError(error);
+  }
+}
+
 static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
   InsertionOrderPreservingMap<string> result;
   auto &bind_data = input.bind_data->Cast<LanceKnnBindData>();
@@ -1293,44 +1315,7 @@ static void LanceKnnGetMetrics(TableFunctionGetMetricsInput &input) {
       to_string(global_state.record_batch_rows.load());
   result["Lance Rows Out"] = to_string(global_state.lines_read.load());
 
-  // A namespace query has no local dataset handle, so there is no plan to
-  // explain, but the pushdown metrics above are still meaningful.
-  if (!dataset) {
-    input.operator_metrics.SetExtraInfo(std::move(result));
-    return;
-  }
-
-  if (!global_state.explain_computed.load()) {
-    std::lock_guard<std::mutex> guard(global_state.explain_mutex);
-    if (!global_state.explain_computed.load()) {
-      string plan;
-      string error;
-      // After a filter pushdown fallback the stream ran without the filter.
-      const bool use_filter =
-          !global_state.lance_filter_ir.empty() &&
-          global_state.filter_pushdown_fallbacks.load() == 0;
-      auto ok = TryLanceExplainKnn(
-          dataset, bind_data.vector_column, bind_data.query,
-          &global_state.native_columns, bind_data.k, bind_data.nprobes,
-          bind_data.refine_factor, bind_data.ef, bind_data.distance_type,
-          use_filter ? &global_state.lance_filter_ir : nullptr,
-          bind_data.namespace_filter, bind_data.prefilter, bind_data.use_index,
-          bind_data.explain_verbose, plan, error);
-      if (ok) {
-        global_state.explain_plan = std::move(plan);
-      } else {
-        global_state.explain_error = std::move(error);
-      }
-      global_state.explain_computed.store(true);
-    }
-  }
-
-  if (!global_state.explain_plan.empty()) {
-    result["Lance Plan"] = global_state.explain_plan;
-  } else if (!global_state.explain_error.empty()) {
-    result["Lance Plan Error"] = global_state.explain_error;
-  }
-
+  AddSearchPlan<LanceKnnLocalState>(input, bind_data.explain_verbose, result);
   input.operator_metrics.SetExtraInfo(std::move(result));
 }
 
@@ -1501,9 +1486,6 @@ struct LanceSearchGlobalState : public GlobalTableFunctionState {
   vector<LogicalType> scanned_types;
   vector<string> native_columns;
 
-  std::atomic<bool> explain_computed{false};
-  string explain_plan;
-  string explain_error;
   std::mutex explain_mutex;
 
   idx_t MaxThreads() const override { return 1; }
@@ -1517,6 +1499,7 @@ struct LanceSearchLocalState : public ArrowScanLocalState {
         filter_sel(STANDARD_VECTOR_SIZE) {}
 
   void *stream = nullptr;
+  bool profile_search = false;
   unique_ptr<LanceNamespaceResult> namespace_result;
   LanceSearchGlobalState *global_state = nullptr;
   bool filter_pushed_down = false;
@@ -1568,6 +1551,8 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
         native_column_ptrs.push_back(name.c_str());
       }
       LanceStringList plans{};
+      local_state.profile_search = bind_data.mode == LanceSearchMode::Fts &&
+                                   QueryProfiler::Get(context).IsEnabled();
       local_state.stream = CreateLanceSearchStreamWithFallback(
           global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) -> void * {
@@ -1579,7 +1564,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
                                              : native_column_ptrs.data(),
                   native_column_ptrs.size(), ir, ir_len,
                   SearchString(bind_data.namespace_filter),
-                  bind_data.prefilter ? 1 : 0);
+                  bind_data.prefilter ? 1 : 0, local_state.profile_search);
             }
             auto *out_plans =
                 QueryProfiler::Get(context).IsEnabled() ? &plans : nullptr;
@@ -1605,8 +1590,10 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
   void *batch = nullptr;
   auto rc = lance_stream_next(local_state.stream, &batch);
   if (rc == 1) {
-    lance_close_stream(local_state.stream);
-    local_state.stream = nullptr;
+    if (!local_state.profile_search) {
+      lance_close_stream(local_state.stream);
+      local_state.stream = nullptr;
+    }
     return false;
   }
   if (rc != 0) {
@@ -2263,28 +2250,8 @@ static void LanceSearchGetMetrics(TableFunctionGetMetricsInput &input) {
       to_string(global_state.record_batch_rows.load());
   result["Lance Rows Out"] = to_string(global_state.lines_read.load());
 
-  auto *dataset = global_state.pinned_dataset
-                      ? global_state.pinned_dataset->Handle()
-                      : bind_data.dataset;
-  if (bind_data.mode == LanceSearchMode::Fts && dataset) {
-    if (!global_state.explain_computed.load()) {
-      std::lock_guard<std::mutex> guard(global_state.explain_mutex);
-      if (!global_state.explain_computed.load()) {
-        // After a filter pushdown fallback the stream ran without the filter.
-        const bool use_filter =
-            global_state.filter_pushdown_fallbacks.load() == 0;
-        TryLanceExplainFts(dataset, bind_data, global_state.native_columns,
-                           use_filter ? global_state.lance_filter_ir : string(),
-                           global_state.explain_plan,
-                           global_state.explain_error);
-        global_state.explain_computed.store(true);
-      }
-    }
-    if (!global_state.explain_plan.empty()) {
-      result["Lance Plan"] = global_state.explain_plan;
-    } else if (!global_state.explain_error.empty()) {
-      result["Lance Plan Error"] = global_state.explain_error;
-    }
+  if (bind_data.mode == LanceSearchMode::Fts) {
+    AddSearchPlan<LanceSearchLocalState>(input, false, result);
   } else if (bind_data.mode == LanceSearchMode::Hybrid) {
     std::lock_guard<std::mutex> guard(global_state.explain_mutex);
     if (!global_state.hybrid_plans.empty()) {

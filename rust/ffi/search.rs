@@ -95,6 +95,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
     filter_ir_len: usize,
     filter_sql: LanceStringView,
     prefilter: u8,
+    profile: u8,
 ) -> *mut c_void {
     match create_fts_stream_ir_inner(
         dataset,
@@ -107,6 +108,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
         filter_ir_len,
         filter_sql,
         prefilter,
+        profile,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -181,6 +183,7 @@ fn create_fts_stream_ir_inner(
     filter_ir_len: usize,
     filter_sql: LanceStringView,
     prefilter: u8,
+    profile: u8,
 ) -> FfiResult<StreamHandle> {
     let scan = fts_scanner(
         dataset,
@@ -197,12 +200,13 @@ fn create_fts_stream_ir_inner(
     )?;
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let full_schema = projection::build_fts_schema(&handle.read_schema);
-    let stream = LanceStream::from_scanner_with_schema(scan, full_schema).map_err(|err| {
-        FfiError::new(
-            ErrorCode::FtsStreamCreate,
-            format!("fts stream create: {err}"),
-        )
-    })?;
+    let stream =
+        LanceStream::from_scanner_with_schema(scan, full_schema, profile != 0).map_err(|err| {
+            FfiError::new(
+                ErrorCode::FtsStreamCreate,
+                format!("fts stream create: {err}"),
+            )
+        })?;
     Ok(StreamHandle::Lance(stream))
 }
 

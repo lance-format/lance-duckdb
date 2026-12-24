@@ -7,6 +7,7 @@ use arrow::compute::take as arrow_take;
 use arrow::datatypes::Schema as ArrowSchema;
 use arrow::datatypes::SchemaRef;
 use arrow::datatypes::{Field, UInt64Type};
+use datafusion::physical_plan::{display::DisplayableExecutionPlan, ExecutionPlan};
 use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner};
 use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use lance::dataset::{Dataset, ProjectionRequest, TakeBuilder};
@@ -73,6 +74,7 @@ pub struct LanceStream {
     handle: Handle,
     stream: Pin<Box<DatasetRecordBatchStream>>,
     pad_schema: Option<SchemaRef>,
+    search_plan: Option<Arc<dyn ExecutionPlan>>,
 }
 
 impl LanceStream {
@@ -85,21 +87,42 @@ impl LanceStream {
             handle,
             stream: Box::pin(stream),
             pad_schema: None,
+            search_plan: None,
         })
     }
 
     pub fn from_scanner_with_schema(
         scanner: Scanner,
         fill_schema: SchemaRef,
+        profile: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let handle = crate::runtime::handle()?;
-        let stream = handle.block_on(async { scanner.try_into_stream().await })?;
-        let schema = nullable_output_schema(fill_schema);
-        Ok(Self {
-            handle,
-            stream: Box::pin(stream),
-            pad_schema: Some(schema),
-        })
+        let mut stream = if profile {
+            let handle = crate::runtime::handle()?;
+            // These searches set neither a batch override nor a stats callback.
+            // Match Scanner::try_into_stream and retain the plan that runs.
+            let (plan, batches) = handle.block_on(async {
+                let plan = scanner.create_plan().await?;
+                let batches =
+                    lance_datafusion::exec::execute_plan(plan.clone(), Default::default())?;
+                Ok::<_, lance::Error>((plan, batches))
+            })?;
+            Self {
+                handle,
+                stream: Box::pin(DatasetRecordBatchStream::new(batches)),
+                pad_schema: None,
+                search_plan: Some(plan),
+            }
+        } else {
+            Self::from_scanner(scanner)?
+        };
+        stream.pad_schema = Some(nullable_output_schema(fill_schema));
+        Ok(stream)
+    }
+
+    pub fn search_plan(&self, verbose: bool) -> Option<String> {
+        let plan = self.search_plan.as_ref()?;
+        let display = DisplayableExecutionPlan::with_metrics(plan.as_ref());
+        Some(display.indent(verbose).to_string())
     }
 
     /// Get the next batch from the stream
