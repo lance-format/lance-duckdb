@@ -96,6 +96,37 @@ USING IVF_FLAT WITH (params='["cosine", "v3", 1]');
 ----
 IVF_FLAT options must be a JSON object
 
+# Invalid PQ sub-vector counts/4-bit parity and HNSW bounds are rejected before training.
+statement error
+CREATE INDEX bad_pq_zero_idx ON '{TEST_DIR}/index_ddl_options.lance' (vec)
+USING IVF_PQ WITH (num_partitions=1, num_sub_vectors=0);
+----
+IVF_PQ num_sub_vectors must be greater than 0
+
+statement error
+CREATE INDEX bad_pq4_parity_idx ON '{TEST_DIR}/index_ddl_options.lance' (vec)
+USING IVF_PQ WITH (num_partitions=1, num_bits=4, num_sub_vectors=1);
+----
+IVF_PQ num_sub_vectors must be divisible by 2 when num_bits is 4, got 1
+
+statement error
+CREATE INDEX bad_hnsw_m_idx ON '{TEST_DIR}/index_ddl_options.lance' (vec)
+USING IVF_HNSW_FLAT WITH (num_partitions=1, hnsw_m=3);
+----
+IVF_HNSW_FLAT hnsw_m must be at least 4, got 3
+
+statement error
+CREATE INDEX bad_hnsw_ef_idx ON '{TEST_DIR}/index_ddl_options.lance' (vec)
+USING IVF_HNSW_FLAT WITH (num_partitions=1, hnsw_m=16, hnsw_ef_construction=8);
+----
+IVF_HNSW_FLAT hnsw_ef_construction must be at least hnsw_m (16), got 8
+
+statement error
+CREATE INDEX bad_hnsw_level_idx ON '{TEST_DIR}/index_ddl_options.lance' (vec)
+USING IVF_HNSW_FLAT WITH (num_partitions=1, hnsw_max_level=0);
+----
+IVF_HNSW_FLAT hnsw_max_level must be greater than 0
+
 query TTTIT
 SHOW INDEXES ON '{TEST_DIR}/index_ddl_options.lance';
 ----

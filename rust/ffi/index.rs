@@ -1105,6 +1105,9 @@ fn is_vector_index_type(index_type: &str) -> bool {
     )
 }
 
+/// Matches Lance's `MIN_HNSW_M` (`lance_index::vector::hnsw::builder::MIN_HNSW_M`).
+const MIN_HNSW_M: usize = 4;
+
 /// Options a vector index reads from `params_json`. An unknown name or a value
 /// of the wrong type is an error instead of a silent default, as for the
 /// index optimize options above.
@@ -1242,6 +1245,61 @@ fn build_vector_params(
             ErrorCode::DatasetCreateIndex,
             format!("{index_type} does not accept version 'legacy'"),
         ));
+    }
+    if matches!(index_type, "IVF_PQ" | "IVF_HNSW_PQ") {
+        if options.num_sub_vectors == Some(0) {
+            return Err(FfiError::new(
+                ErrorCode::DatasetCreateIndex,
+                format!("{index_type} num_sub_vectors must be greater than 0"),
+            ));
+        }
+        if options.num_bits == Some(4) {
+            if let Some(num_sub_vectors) = options.num_sub_vectors.filter(|v| v % 2 != 0) {
+                return Err(FfiError::new(
+                    ErrorCode::DatasetCreateIndex,
+                    format!(
+                        "{index_type} num_sub_vectors must be divisible by 2 when num_bits is 4, got {num_sub_vectors}"
+                    ),
+                ));
+            }
+        }
+    }
+    if index_type.starts_with("IVF_HNSW_") {
+        let hnsw = options.hnsw();
+        if hnsw.max_level == 0 {
+            return Err(FfiError::new(
+                ErrorCode::DatasetCreateIndex,
+                format!("{index_type} hnsw_max_level must be greater than 0"),
+            ));
+        }
+        if hnsw.m < MIN_HNSW_M {
+            return Err(FfiError::new(
+                ErrorCode::DatasetCreateIndex,
+                format!(
+                    "{index_type} hnsw_m must be at least {MIN_HNSW_M}, got {}",
+                    hnsw.m
+                ),
+            ));
+        }
+        if hnsw.m > usize::MAX / 2 {
+            return Err(FfiError::new(
+                ErrorCode::DatasetCreateIndex,
+                format!(
+                    "{index_type} hnsw_m must be at most {}, got {}",
+                    usize::MAX / 2,
+                    hnsw.m
+                ),
+            ));
+        }
+        if hnsw.ef_construction < hnsw.m {
+            return Err(FfiError::new(
+                ErrorCode::DatasetCreateIndex,
+                format!(
+                    "{index_type} hnsw_ef_construction must be at least hnsw_m ({}), got {}",
+                    hnsw.m, hnsw.ef_construction
+                ),
+            ));
+        }
     }
     let num_partitions = options.num_partitions.unwrap_or(256);
     let ivf = || lance_index::vector::ivf::IvfBuildParams::new(num_partitions);
@@ -1577,6 +1635,11 @@ mod tests {
             ),
             (
                 "IVF_HNSW_PQ",
+                r#"{"num_bits":4}"#,
+                &["ivf Some(256)", hnsw_default.as_str(), "pq 4 16 50"][..],
+            ),
+            (
+                "IVF_HNSW_PQ",
                 r#"{"hnsw_m":8,"num_bits":4,"num_sub_vectors":4,"max_iterations":10}"#,
                 &["ivf Some(256)", hnsw_m8.as_str(), "pq 4 4 10"],
             ),
@@ -1652,6 +1715,51 @@ mod tests {
                 r#"{"metric_type":"cosine","metric_type":"l2"}"#,
                 "duplicate field `metric_type`",
             ),
+            (
+                "IVF_PQ",
+                r#"{"num_sub_vectors":0}"#,
+                "IVF_PQ num_sub_vectors must be greater than 0",
+            ),
+            (
+                "IVF_PQ",
+                r#"{"num_bits":4,"num_sub_vectors":0}"#,
+                "IVF_PQ num_sub_vectors must be greater than 0",
+            ),
+            (
+                "IVF_PQ",
+                r#"{"num_bits":4,"num_sub_vectors":3}"#,
+                "IVF_PQ num_sub_vectors must be divisible by 2 when num_bits is 4, got 3",
+            ),
+            (
+                "IVF_HNSW_PQ",
+                r#"{"num_bits":4,"num_sub_vectors":5}"#,
+                "IVF_HNSW_PQ num_sub_vectors must be divisible by 2 when num_bits is 4, got 5",
+            ),
+            (
+                "IVF_HNSW_FLAT",
+                r#"{"hnsw_max_level":0}"#,
+                "IVF_HNSW_FLAT hnsw_max_level must be greater than 0",
+            ),
+            (
+                "IVF_HNSW_SQ",
+                r#"{"hnsw_m":3}"#,
+                "IVF_HNSW_SQ hnsw_m must be at least 4, got 3",
+            ),
+            (
+                "IVF_HNSW_FLAT",
+                r#"{"hnsw_m":2,"hnsw_ef_construction":1}"#,
+                "IVF_HNSW_FLAT hnsw_m must be at least 4, got 2",
+            ),
+            (
+                "IVF_HNSW_FLAT",
+                r#"{"hnsw_m":200}"#,
+                "IVF_HNSW_FLAT hnsw_ef_construction must be at least hnsw_m (200)",
+            ),
+            (
+                "IVF_HNSW_FLAT",
+                r#"{"hnsw_m":16,"hnsw_ef_construction":8}"#,
+                "IVF_HNSW_FLAT hnsw_ef_construction must be at least hnsw_m (16), got 8",
+            ),
         ] {
             let err = build_vector_params(index_type, Some(json)).unwrap_err();
             assert!(
@@ -1660,6 +1768,13 @@ mod tests {
                 err.message
             );
         }
+        let max_m_json = format!(r#"{{"hnsw_m":{}}}"#, usize::MAX);
+        let err = build_vector_params("IVF_HNSW_FLAT", Some(&max_m_json)).unwrap_err();
+        assert!(
+            err.message.contains("hnsw_m must be at most"),
+            "{max_m_json}: {}",
+            err.message
+        );
     }
 
     fn parse_optimize(json: &str) -> FfiResult<(OptimizeOptions, String, bool, Option<usize>)> {
