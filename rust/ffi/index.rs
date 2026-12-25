@@ -923,6 +923,12 @@ fn parse_optimize_index_options_json(
 
     let (options, retrain, num_indices_to_merge) = match mode.as_str() {
         "append" => {
+            if input.retrain == Some(true) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "retrain=true conflicts with mode='append'",
+                ));
+            }
             if input.num_indices_to_merge.is_some() {
                 return Err(FfiError::new(
                     ErrorCode::InvalidArgument,
@@ -932,6 +938,12 @@ fn parse_optimize_index_options_json(
             (OptimizeOptions::append(), false, Some(0))
         }
         "auto" => {
+            if input.retrain == Some(true) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "retrain=true conflicts with mode='auto'",
+                ));
+            }
             if input.num_indices_to_merge.is_some() {
                 return Err(FfiError::new(
                     ErrorCode::InvalidArgument,
@@ -941,6 +953,12 @@ fn parse_optimize_index_options_json(
             (OptimizeOptions::new(), false, None)
         }
         "merge" => {
+            if input.retrain == Some(true) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "retrain=true conflicts with mode='merge'",
+                ));
+            }
             let num = input.num_indices_to_merge.unwrap_or(1);
             if num == 0 {
                 return Err(FfiError::new(
@@ -955,6 +973,12 @@ fn parse_optimize_index_options_json(
             (options, false, Some(num))
         }
         "retrain" => {
+            if input.retrain == Some(false) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "retrain=false conflicts with mode='retrain'",
+                ));
+            }
             if input.num_indices_to_merge.is_some() {
                 return Err(FfiError::new(
                     ErrorCode::InvalidArgument,
@@ -1700,6 +1724,12 @@ mod tests {
         .unwrap();
         assert_eq!(merge, Some(3));
         assert!(opts.enable_partition_rebalancing);
+
+        // Non-conflicting explicit retrain flags are still accepted.
+        let (_, mode, retrain, _) = parse_optimize(r#"{"mode":"append","retrain":false}"#).unwrap();
+        assert_eq!((mode.as_str(), retrain), ("append", false));
+        let (_, mode, retrain, _) = parse_optimize(r#"{"mode":"retrain","retrain":true}"#).unwrap();
+        assert_eq!((mode.as_str(), retrain), ("retrain", true));
     }
 
     #[test]
@@ -1717,6 +1747,22 @@ mod tests {
             (
                 r#"{"mode":"auto","num_indices_to_merge":2}"#,
                 "only valid for mode='merge'",
+            ),
+            (
+                r#"{"mode":"append","retrain":true}"#,
+                "retrain=true conflicts with mode='append'",
+            ),
+            (
+                r#"{"mode":"auto","retrain":true}"#,
+                "retrain=true conflicts with mode='auto'",
+            ),
+            (
+                r#"{"mode":"merge","retrain":true}"#,
+                "retrain=true conflicts with mode='merge'",
+            ),
+            (
+                r#"{"mode":"retrain","retrain":false}"#,
+                "retrain=false conflicts with mode='retrain'",
             ),
         ] {
             let err = parse_optimize(json).unwrap_err();
