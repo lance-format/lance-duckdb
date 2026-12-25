@@ -27,6 +27,8 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/planner/operator/logical_copy_database.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
@@ -999,6 +1001,42 @@ PinLanceCatalogEntry(ClientContext &context,
   return entry.get();
 }
 
+[[noreturn]] static void
+ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType type) {
+  switch (type) {
+  case CatalogType::SEQUENCE_ENTRY:
+    throw BinderException("CREATE SEQUENCE is not supported in Lance schemas");
+  case CatalogType::TYPE_ENTRY:
+    throw BinderException("CREATE TYPE is not supported in Lance schemas");
+  case CatalogType::MACRO_ENTRY:
+  case CatalogType::TABLE_MACRO_ENTRY:
+  case CatalogType::SCALAR_FUNCTION_ENTRY:
+  case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+  case CatalogType::WINDOW_FUNCTION_ENTRY:
+    throw BinderException("CREATE FUNCTION is not supported in Lance schemas");
+  case CatalogType::INDEX_ENTRY:
+    throw BinderException("CREATE INDEX is not supported in Lance schemas");
+  case CatalogType::TABLE_FUNCTION_ENTRY:
+    throw BinderException(
+        "CREATE TABLE FUNCTION is not supported in Lance schemas");
+  case CatalogType::COPY_FUNCTION_ENTRY:
+    throw BinderException(
+        "CREATE COPY FUNCTION is not supported in Lance schemas");
+  case CatalogType::PRAGMA_FUNCTION_ENTRY:
+    throw BinderException(
+        "CREATE PRAGMA FUNCTION is not supported in Lance schemas");
+  case CatalogType::COLLATION_ENTRY:
+    throw BinderException("CREATE COLLATION is not supported in Lance schemas");
+  case CatalogType::COORDINATE_SYSTEM_ENTRY:
+    throw BinderException(
+        "CREATE COORDINATE SYSTEM is not supported in Lance schemas");
+  default:
+    throw NotImplementedException(
+        "Entry type %s is not supported in Lance schemas",
+        CatalogTypeToString(type));
+  }
+}
+
 class LanceSchemaEntry final : public DuckSchemaEntry {
 public:
   LanceSchemaEntry(Catalog &catalog, CreateSchemaInfo &info,
@@ -1212,6 +1250,58 @@ public:
         callback(*entry);
       }
     }
+  }
+
+  // A Lance schema only holds tables and views; every other catalog object
+  // type must be rejected here. Without these overrides, inherited
+  // DuckSchemaEntry::Create* methods silently register volatile in-memory
+  // entries that disappear on DETACH.
+  optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction,
+                                            CreateFunctionInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::MACRO_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction, CreateIndexInfo &,
+                                         TableCatalogEntry &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::INDEX_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry> CreateSequence(CatalogTransaction,
+                                            CreateSequenceInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::SEQUENCE_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateTableFunction(CatalogTransaction, CreateTableFunctionInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::TABLE_FUNCTION_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateCopyFunction(CatalogTransaction, CreateCopyFunctionInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::COPY_FUNCTION_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry>
+  CreatePragmaFunction(CatalogTransaction,
+                       CreatePragmaFunctionInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::PRAGMA_FUNCTION_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry> CreateCollation(CatalogTransaction,
+                                             CreateCollationInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::COLLATION_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateCoordinateSystem(CatalogTransaction,
+                         CreateCoordinateSystemInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(
+        CatalogType::COORDINATE_SYSTEM_ENTRY);
+  }
+
+  optional_ptr<CatalogEntry> CreateType(CatalogTransaction,
+                                        CreateTypeInfo &) override {
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::TYPE_ENTRY);
   }
 
   optional_ptr<CatalogEntry> CreateView(CatalogTransaction transaction,
@@ -2951,6 +3041,70 @@ static unique_ptr<TransactionManager>
 LanceStorageTransactionManager(optional_ptr<StorageExtensionInfo>,
                                AttachedDatabase &db, Catalog &) {
   return make_uniq<LanceTransactionManager>(db);
+}
+
+void ValidateLanceCatalogDDL(ClientContext &context, LogicalOperator &plan) {
+  switch (plan.type) {
+  case LogicalOperatorType::LOGICAL_COPY_DATABASE: {
+    auto &copy_db = plan.Cast<LogicalCopyDatabase>();
+    if (copy_db.info) {
+      auto catalog =
+          Catalog::GetCatalogEntry(context, copy_db.info->target_database);
+      if (catalog && IsLanceCatalog(*catalog)) {
+        // PhysicalCopyDatabase creates schemas and tables before later entry
+        // types (macros, indexes, etc.), and Lance DDL cannot roll back.
+        // Preflight unsupported catalog object types, schemas, and static table
+        // definitions before any write runs.
+        for (auto &entry : copy_db.info->entries) {
+          if (!entry) {
+            continue;
+          }
+          switch (entry->type) {
+          case CatalogType::SCHEMA_ENTRY: {
+            auto supported =
+                catalog->SupportsCreateSchema(entry->Cast<CreateSchemaInfo>());
+            if (supported.HasError()) {
+              supported.Throw();
+            }
+            break;
+          }
+          case CatalogType::TABLE_ENTRY: {
+            auto &table_info = entry->Cast<CreateTableInfo>();
+            if (!table_info.constraints.empty()) {
+              throw NotImplementedException(
+                  "Lance CREATE TABLE does not support constraints");
+            }
+            CheckLanceTableColumns(context, table_info.columns);
+            break;
+          }
+          case CatalogType::VIEW_ENTRY:
+            break;
+          default:
+            ThrowUnsupportedLanceSchemaCatalogEntry(entry->type);
+          }
+        }
+      }
+    }
+    break;
+  }
+  case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+  case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+  case LogicalOperatorType::LOGICAL_CREATE_MACRO: {
+    auto &create = plan.Cast<LogicalCreate>();
+    if (create.schema && IsLanceCatalog(create.schema->ParentCatalog()) &&
+        create.info) {
+      ThrowUnsupportedLanceSchemaCatalogEntry(create.info->type);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  for (auto &child : plan.children) {
+    if (child) {
+      ValidateLanceCatalogDDL(context, *child);
+    }
+  }
 }
 
 void RegisterLanceStorage(DBConfig &config) {

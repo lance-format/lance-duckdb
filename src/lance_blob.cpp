@@ -23,6 +23,7 @@
 
 #include "lance_returning.hpp"
 #include "lance_session_state.hpp"
+#include "lance_storage.hpp"
 #include "lance_table_entry.hpp"
 
 #include <algorithm>
@@ -576,11 +577,12 @@ static void NormalizeLanceInsertBlobCasts(LogicalOperator &op) {
   }
 }
 
-static void LanceBlobPostBind(PlannerExtensionInput &,
+static void LanceBlobPostBind(PlannerExtensionInput &input,
                               BoundStatement &statement) {
   if (statement.plan) {
     NormalizeLanceInsertBlobCasts(*statement.plan);
     LanceWrapReturningOperator(*statement.plan);
+    ValidateLanceCatalogDDL(input.context, *statement.plan);
   }
 }
 
