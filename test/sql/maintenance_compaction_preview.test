@@ -1,0 +1,102 @@
+# name: test/sql/maintenance_compaction_preview.test
+# description: Preview compaction budgets without writing or reserving a version
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/preview' AS p (TYPE LANCE);
+
+statement ok
+CREATE TABLE p.main.docs AS SELECT 1 AS id;
+
+query TTT
+OPTIMIZE p.main.docs WITH (dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"read_version":1,.*"candidate_tasks":0,.*"tasks":\[\].*
+
+statement ok
+INSERT INTO p.main.docs VALUES (2);
+
+statement ok
+CREATE INDEX by_id ON p.main.docs (id) USING BTREE;
+
+statement ok
+CREATE TEMP TABLE files_before AS SELECT file FROM glob('{TEST_DIR}/preview/docs.lance/**/*');
+
+# DuckDB can replace a statement by reparsing its SQL before binding.
+statement ok
+SET debug_verify_statement='reparse_statement';
+
+query TTT
+OPTIMIZE p.main.docs WITH (max_source_fragments=1, dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"selected_tasks":0.*
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+query TTT
+OPTIMIZE p.main.docs WITH (max_source_fragments=1, source_budget_mode='hard', dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"read_version":3,.*"candidate_tasks":1,.*"limiting_budgets":\["fragments"\].*"next_task_source_fragments":2,.*"selected_tasks":0.*"tasks":\[\].*
+
+query TTT
+OPTIMIZE p.main.docs WITH (max_source_fragments=1, source_budget_mode='soft', dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"selected_source_fragments":2,.*"selected_source_rows":2,.*"selected_tasks":1.*"fragment_ids":\[0,1\].*
+
+query TTT
+VACUUM LANCE p.main.docs WITH (versions=[1], dry_run=true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"old_versions":1[,}].*
+
+statement ok
+RESET debug_verify_statement;
+
+statement error
+OPTIMIZE p.main.docs WITH (dry_run=false);
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement error
+OPTIMIZE p.main.docs WITH (dry_run='true');
+----
+expected a boolean
+
+statement error
+SELECT * FROM __lance_compact_files('p.main.docs', '{}' || chr(0) || '{"dry_run":true}');
+----
+NUL byte
+
+query II
+SELECT (SELECT max(version) FROM lance_versions('p.main.docs')),
+       (SELECT list(file ORDER BY file) FROM files_before) =
+       (SELECT list(file ORDER BY file) FROM glob('{TEST_DIR}/preview/docs.lance/**/*'));
+----
+3	1
+
+# Two new fragments outside the index form a second task on the new snapshot.
+statement ok
+INSERT INTO p.main.docs VALUES (3);
+
+statement ok
+INSERT INTO p.main.docs VALUES (4);
+
+query TTT
+OPTIMIZE p.main.docs WITH (dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"selected_tasks":2.*"fragment_ids":\[0,1\].*"fragment_ids":\[2,3\].*
+
+query TTT
+OPTIMIZE p.main.docs WITH (dry_run=false);
+----
+compact	<REGEX>:.*	<REGEX>:.*"fragments_removed":4,"fragments_added":2,.*
+
+query II
+SELECT count(*), sum(id) FROM p.main.docs;
+----
+4	10

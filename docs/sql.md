@@ -1153,8 +1153,8 @@ Maintenance statements accept either:
 - A dataset path string literal (for example `'path/to/dataset.lance'`)
 - An attached Lance table name (for example `ns.main.my_table`)
 
-In a read-only transaction, you can use `SHOW MAINTENANCE` and
-`VACUUM LANCE ... WITH (dry_run = true)` on an attached table. Running cleanup,
+In a read-only transaction, you can use `SHOW MAINTENANCE` and preview
+`OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on an attached table. Running cleanup,
 compacting files, optimizing indexes or changing the cleanup policy requires a
 writable transaction.
 
@@ -1239,7 +1239,27 @@ that snapshot. See the [Lance 15 commit order and retry contract](https://github
 Returns:
 - `Operation` (`compact`)
 - `Target`
-- `MetricsJSON` (compaction metrics)
+- `MetricsJSON` (compaction metrics or a preview)
+
+To see whether the first task fits a maintenance window, preview the plan:
+
+```sql
+OPTIMIZE ns.main.docs WITH (max_source_fragments = 8, dry_run = true);
+```
+
+The preview writes no files and reserves no version. A subsequent `OPTIMIZE`
+plans again against the table it opens. The preview's `MetricsJSON` includes
+`dry_run`, `read_version`, `source_budget`, `tasks` and `tasks_truncated`.
+
+- Compare `source_budget.candidate_tasks` with `selected_tasks`. A nonzero
+  candidate count with zero selected tasks means the first task did not fit.
+  Check `limiting_budgets` and `next_task_source_*` for the first deferred task.
+  Soft mode can admit an oversized first task.
+- `selected_source_rows`, `selected_source_fragments` and `selected_source_bytes`
+  cover all admitted tasks. Bytes are null without a byte limit or when unknown.
+- Each selected task shows its `kind` (`rewrite_fragments` or `repack_columns`),
+  `fragment_count` and input `fragment_ids`. The preview lists at most 1,000
+  tasks and 1,000 IDs in total. `tasks_truncated` indicates omitted tasks or IDs.
 
 ### `VACUUM LANCE`
 
