@@ -1284,8 +1284,7 @@ public:
   optional_ptr<CatalogEntry>
   CreatePragmaFunction(CatalogTransaction,
                        CreatePragmaFunctionInfo &) override {
-    ThrowUnsupportedLanceSchemaCatalogEntry(
-        CatalogType::PRAGMA_FUNCTION_ENTRY);
+    ThrowUnsupportedLanceSchemaCatalogEntry(CatalogType::PRAGMA_FUNCTION_ENTRY);
   }
 
   optional_ptr<CatalogEntry> CreateCollation(CatalogTransaction,
