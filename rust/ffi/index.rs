@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::index::scalar::IndexDetails;
@@ -49,9 +49,9 @@ struct OptimizeIndexMetricsOutput {
 
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
-pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
+pub extern "C" fn lance_get_index_list_schema(with_coverage: u8) -> *mut c_void {
     clear_last_error();
-    Box::into_raw(Box::new(index_list_schema())) as *mut c_void
+    Box::into_raw(Box::new(index_list_schema(with_coverage != 0))) as *mut c_void
 }
 
 #[no_mangle]
@@ -59,10 +59,11 @@ pub extern "C" fn lance_get_index_list_schema() -> *mut c_void {
 pub unsafe extern "C" fn lance_create_index_list_stream(
     dataset: *mut c_void,
     pending: *const c_void,
+    with_coverage: u8,
 ) -> *mut c_void {
     // The SQL statement borrows its own transaction until the stream owns its batches.
     let pending = unsafe { pending.cast::<UncommittedTransaction>().as_ref() };
-    match create_index_list_stream_inner(dataset, pending) {
+    match create_index_list_stream_inner(dataset, pending, with_coverage != 0) {
         Ok(stream) => {
             clear_last_error();
             Box::into_raw(Box::new(stream)) as *mut c_void
@@ -159,11 +160,14 @@ struct IndexListRow {
     fields: String,
     rows_indexed: u64,
     details: Option<String>,
+    segment_count: u64,
+    coverage: Option<lance_index::IndexFragmentCoverage>,
 }
 
 fn create_index_list_stream_inner(
     dataset: *mut c_void,
     pending: Option<&UncommittedTransaction>,
+    with_coverage: bool,
 ) -> FfiResult<StreamHandle> {
     let dataset = &unsafe { dataset_handle(dataset)? }.dataset;
     let (added, removed) = match pending.map(|p| &p.transaction.operation) {
@@ -230,6 +234,8 @@ fn create_index_list_stream_inner(
                     .collect::<Vec<_>>()
                     .join(","),
                 rows_indexed: rows_covered(d.metadata(), d.rows_indexed()),
+                segment_count: d.segments().len() as u64,
+                coverage: d.fragment_coverage().copied(),
                 details: d.details().ok(),
             },
             ListedIndex::Legacy(group) => {
@@ -257,6 +263,8 @@ fn create_index_list_stream_inner(
                         .collect::<Vec<_>>()
                         .join(","),
                     rows_indexed: rows_covered(&group, 0),
+                    segment_count: group.len() as u64,
+                    coverage: None,
                     details: Some("{}".to_owned()),
                 }
             }
@@ -290,6 +298,9 @@ fn create_index_list_stream_inner(
                     .collect::<Vec<_>>()
                     .join(","),
                 rows_indexed: rows_covered(std::slice::from_ref(meta), 0),
+                segment_count: 1,
+                // A staged replacement cannot use the committed index's coverage.
+                coverage: None,
                 details: plugin
                     .details_as_json(&detail.0)
                     .ok()
@@ -298,26 +309,38 @@ fn create_index_list_stream_inner(
         );
     }
 
-    let schema = index_list_schema();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.name))),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|r| &r.index_type),
-            )),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|r| &r.fields),
-            )),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|r| r.rows_indexed),
-            )),
-            Arc::new(StringArray::from_iter(
-                rows.iter().map(|r| r.details.as_deref()),
-            )),
-        ],
-    )
-    .map_err(|err| {
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.name))),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| &r.index_type),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| &r.fields),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.rows_indexed),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.details.as_deref()),
+        )),
+    ];
+    if with_coverage {
+        columns.push(Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.segment_count),
+        )));
+        let counts = |get: fn(&lance_index::IndexFragmentCoverage) -> u64| -> ArrayRef {
+            Arc::new(UInt64Array::from_iter(
+                rows.iter().map(|r| r.coverage.as_ref().map(get)),
+            ))
+        };
+        columns.extend([
+            counts(|f| f.covered_fragment_count),
+            counts(|f| f.current_fragment_count),
+            counts(|f| f.missing_fragment_count),
+            counts(|f| f.stale_fragment_count),
+        ]);
+    }
+    let batch = RecordBatch::try_new(index_list_schema(with_coverage), columns).map_err(|err| {
         FfiError::new(
             ErrorCode::IndexStreamCreate,
             format!("index list batch: {err}"),
@@ -1309,15 +1332,24 @@ where
         .map_err(|_| FfiError::new(ErrorCode::Runtime, "thread panicked"))
 }
 
-fn index_list_schema() -> SchemaHandle {
-    let schema = Schema::new(vec![
+fn index_list_schema(with_coverage: bool) -> SchemaHandle {
+    let mut fields = vec![
         Field::new("index_name", DataType::Utf8, false),
         Field::new("index_type", DataType::Utf8, false),
         Field::new("fields", DataType::Utf8, false),
         Field::new("rows_indexed", DataType::UInt64, false),
         Field::new("details", DataType::Utf8, true),
-    ]);
-    Arc::new(schema)
+    ];
+    if with_coverage {
+        fields.extend([
+            Field::new("segment_count", DataType::UInt64, false),
+            Field::new("covered_fragment_count", DataType::UInt64, true),
+            Field::new("current_fragment_count", DataType::UInt64, true),
+            Field::new("missing_fragment_count", DataType::UInt64, true),
+            Field::new("stale_fragment_count", DataType::UInt64, true),
+        ]);
+    }
+    Arc::new(Schema::new(fields))
 }
 
 #[cfg(test)]
