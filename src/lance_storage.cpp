@@ -1214,6 +1214,61 @@ public:
     }
   }
 
+  // A Lance schema only holds tables and views; every other catalog object
+  // type must be rejected here. Without these overrides, inherited
+  // DuckSchemaEntry::Create* methods silently register volatile in-memory
+  // entries that disappear on DETACH.
+  optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction,
+                                            CreateFunctionInfo &) override {
+    throw BinderException("CREATE FUNCTION is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction, CreateIndexInfo &,
+                                         TableCatalogEntry &) override {
+    throw BinderException("CREATE INDEX is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry> CreateSequence(CatalogTransaction,
+                                            CreateSequenceInfo &) override {
+    throw BinderException("CREATE SEQUENCE is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateTableFunction(CatalogTransaction, CreateTableFunctionInfo &) override {
+    throw BinderException(
+        "CREATE TABLE FUNCTION is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateCopyFunction(CatalogTransaction, CreateCopyFunctionInfo &) override {
+    throw BinderException(
+        "CREATE COPY FUNCTION is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry>
+  CreatePragmaFunction(CatalogTransaction,
+                       CreatePragmaFunctionInfo &) override {
+    throw BinderException(
+        "CREATE PRAGMA FUNCTION is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry> CreateCollation(CatalogTransaction,
+                                             CreateCollationInfo &) override {
+    throw BinderException("CREATE COLLATION is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry>
+  CreateCoordinateSystem(CatalogTransaction,
+                         CreateCoordinateSystemInfo &) override {
+    throw BinderException(
+        "CREATE COORDINATE SYSTEM is not supported in Lance schemas");
+  }
+
+  optional_ptr<CatalogEntry> CreateType(CatalogTransaction,
+                                        CreateTypeInfo &) override {
+    throw BinderException("CREATE TYPE is not supported in Lance schemas");
+  }
+
   optional_ptr<CatalogEntry> CreateView(CatalogTransaction transaction,
                                         CreateViewInfo &info) override {
     auto entry =

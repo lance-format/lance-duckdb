@@ -1,0 +1,67 @@
+# name: test/sql/namespace_unsupported_ddl.test
+# description: Lance schemas reject unsupported catalog object DDL instead of creating in-memory entries
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_unsupported_ddl' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.items AS SELECT 1::BIGINT AS id, 'a'::VARCHAR AS label;
+
+statement error
+CREATE TYPE ns.main.mood AS ENUM ('happy', 'sad');
+----
+Binder Error: CREATE TYPE is not supported in Lance schemas
+
+statement error
+CREATE SEQUENCE ns.main.seq;
+----
+Binder Error: CREATE SEQUENCE is not supported in Lance schemas
+
+statement error
+CREATE MACRO ns.main.add_one(x) AS x + 1;
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+statement error
+CREATE MACRO ns.main.one_row() AS TABLE SELECT 1 AS v;
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+# No in-memory types, sequences, or macros were silently registered.
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'ns' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'ns';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE database_name = 'ns' AND NOT internal;
+----
+0
+
+# Tables, views, and Lance-managed indexes remain supported.
+statement ok
+CREATE VIEW ns.main.items_view AS SELECT id FROM ns.main.items;
+
+query I
+SELECT id FROM ns.main.items_view;
+----
+1
+
+statement ok
+CREATE INDEX btree_idx ON ns.main.items (id) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON ns.main.items;
+----
+btree_idx	<REGEX>:.*	id	1	<REGEX>:.*
+
+statement ok
+DETACH ns;
