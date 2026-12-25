@@ -596,3 +596,53 @@ if_vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
 
 statement ok
 DETACH ifns;
+
+# SQL double-quoted column identifiers and nested paths in CREATE INDEX.
+statement ok
+COPY (
+  SELECT
+    i AS "select",
+    [i::FLOAT, (i + 1)::FLOAT, (i + 2)::FLOAT, (i + 3)::FLOAT]::FLOAT[4] AS "vector",
+    {'literal.dot': i + 10, 'a,b': i + 20, 'a)b': i + 30, 'a"b': i + 40} AS escaped
+  FROM range(8) tbl(i)
+) TO '{TEST_DIR}/index_ddl_double_quoted.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+CREATE INDEX dq_keyword_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' ("select")
+USING BTREE;
+
+statement ok
+CREATE INDEX dq_dot_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' ("escaped"."literal.dot")
+USING BTREE;
+
+statement ok
+CREATE INDEX dq_comma_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' (escaped."a,b")
+USING BTREE;
+
+statement ok
+CREATE INDEX dq_paren_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' (escaped."a)b")
+USING BTREE;
+
+statement ok
+CREATE INDEX dq_quote_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' (escaped."a""b")
+USING BTREE;
+
+statement ok
+ATTACH '{TEST_DIR}' AS dq_ns (TYPE LANCE);
+
+statement ok
+CREATE INDEX dq_vec_idx ON dq_ns.main.index_ddl_double_quoted ("index_ddl_double_quoted"."vector")
+USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+query TTTIT
+SHOW INDEXES ON dq_ns.main.index_ddl_double_quoted;
+----
+dq_comma_idx	<REGEX>:.*	escaped.`a,b`	8	<REGEX>:.*|NULL
+dq_dot_idx	<REGEX>:.*	escaped.`literal.dot`	8	<REGEX>:.*|NULL
+dq_keyword_idx	<REGEX>:.*	select	8	<REGEX>:.*|NULL
+dq_paren_idx	<REGEX>:.*	escaped.`a)b`	8	<REGEX>:.*|NULL
+dq_quote_idx	<REGEX>:.*	escaped.`a"b`	8	<REGEX>:.*|NULL
+dq_vec_idx	<REGEX>:.*	vector	8	<REGEX>:.*|NULL
+
+statement ok
+DETACH dq_ns;

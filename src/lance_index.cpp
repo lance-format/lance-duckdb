@@ -162,14 +162,17 @@ static bool TryParseLanceFieldPathSegments(const string &path,
   idx_t i = 0;
   while (i < s.size()) {
     string segment;
-    if (s[i] == '`') {
+    // Support both Lance backtick-quoted segments and SQL double-quoted
+    // identifiers (each doubled to escape).
+    if (s[i] == '`' || s[i] == '"') {
+      const auto quote = s[i];
       i++;
       bool closed = false;
       while (i < s.size()) {
         auto c = s[i];
-        if (c == '`') {
-          if (i + 1 < s.size() && s[i + 1] == '`') {
-            segment.push_back('`');
+        if (c == quote) {
+          if (i + 1 < s.size() && s[i + 1] == quote) {
+            segment.push_back(quote);
             i += 2;
             continue;
           }
@@ -186,7 +189,7 @@ static bool TryParseLanceFieldPathSegments(const string &path,
     } else {
       auto start = i;
       while (i < s.size() && s[i] != '.') {
-        if (s[i] == '`') {
+        if (s[i] == '`' || s[i] == '"') {
           return false;
         }
         i++;
@@ -212,6 +215,14 @@ static bool TryParseLanceFieldPathSegments(const string &path,
   }
 
   return !out_segments.empty();
+}
+
+static string NormalizeLanceFieldPath(const string &column) {
+  vector<string> segments;
+  if (!TryParseLanceFieldPathSegments(column, segments)) {
+    return column;
+  }
+  return FormatLanceFieldPath(segments);
 }
 
 static string NormalizeTableIndexColumnPath(const string &column,
@@ -298,6 +309,7 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
   idx_t start = i;
   bool in_str = false;
   bool in_backtick = false;
+  bool in_double_quote = false;
   for (; i < s.size(); i++) {
     auto c = s[i];
     if (in_str) {
@@ -320,12 +332,26 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
       }
       continue;
     }
+    if (in_double_quote) {
+      if (c == '"') {
+        if (i + 1 < s.size() && s[i + 1] == '"') {
+          i++;
+          continue;
+        }
+        in_double_quote = false;
+      }
+      continue;
+    }
     if (c == '\'') {
       in_str = true;
       continue;
     }
     if (c == '`') {
       in_backtick = true;
+      continue;
+    }
+    if (c == '"') {
+      in_double_quote = true;
       continue;
     }
     if (c == ',') {
@@ -1850,11 +1876,12 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       if (parse_data->dataset_uri.empty()) {
         throw BinderException("dataset uri cannot be empty");
       }
+      auto column = NormalizeLanceFieldPath(parse_data->columns[0]);
       result.function = LanceCreateIndexTableFunction();
       result.parameters = {
           Value(parse_data->dataset_uri),
           Value(parse_data->index_name),
-          Value(parse_data->columns[0]),
+          Value(std::move(column)),
           Value(parse_data->index_type),
           Value(parse_data->params_json),
           Value::BOOLEAN(parse_data->replace),
