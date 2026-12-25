@@ -793,12 +793,8 @@ static bool TryBuildOptionsJsonFromWithClause(
       out_error = "WITH (...) entries must be key=value";
       return false;
     }
-    auto key = TrimCopy(kv.substr(0, eq_pos));
+    auto key = StringUtil::Lower(TrimCopy(kv.substr(0, eq_pos)));
     auto val = TrimCopy(kv.substr(eq_pos + 1));
-    if (kind == MaintenanceOptions::VACUUM ||
-        kind == MaintenanceOptions::AUTO_CLEANUP) {
-      key = StringUtil::Lower(key);
-    }
     if (key.empty()) {
       out_error = "WITH (...) entry key cannot be empty";
       return false;

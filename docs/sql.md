@@ -1337,7 +1337,7 @@ Supported `mode` values:
 - `merge` (`num_indices_to_merge` defaults to 1; `enable_partition_rebalancing = true` also splits or joins partitions inside the merged segments)
 - `retrain`: retrain vector indices over all rows (Lance supports it for v3 vector indices only; scalar indices only merge their newest segment, as under `auto`); rejects `num_indices_to_merge`
 
-`enable_partition_rebalancing` is only valid with `mode = 'merge'`. Under `auto` a vector index gains one segment per run unless a partition splits or joins. A scheduled job that must keep the segment count flat should use `mode = 'merge', num_indices_to_merge = 1, enable_partition_rebalancing = true`; a larger `num_indices_to_merge` consolidates segments that have already accumulated.
+`enable_partition_rebalancing` is only valid with `mode = 'merge'`, and `retrain` must not conflict with an explicit `mode`. Option names in `WITH (...)` are case-insensitive across all maintenance statements. Under `auto` a vector index gains one segment per run unless a partition splits or joins. A scheduled job that must keep the segment count flat should use `mode = 'merge', num_indices_to_merge = 1, enable_partition_rebalancing = true`; a larger `num_indices_to_merge` consolidates segments that have already accumulated.
 
 Returns:
 - `Operation` (`optimize_index`)
