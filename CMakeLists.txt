@@ -135,7 +135,26 @@ else()
   set(RUST_STATICLIB_NAME "liblance_duckdb_ffi.a")
 endif()
 
-set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+  set(_lance_default_rust_target_dir "$ENV{CARGO_TARGET_DIR}")
+else()
+  set(_lance_default_rust_target_dir "${CMAKE_BINARY_DIR}/cargo")
+endif()
+set(LANCE_RUST_TARGET_DIR
+    "${_lance_default_rust_target_dir}"
+    CACHE STRING
+          "Cargo target directory used for lance_duckdb_ffi; defaults to CARGO_TARGET_DIR or <build>/cargo")
+if("${LANCE_RUST_TARGET_DIR}" STREQUAL "")
+  message(FATAL_ERROR "LANCE_RUST_TARGET_DIR must name a directory")
+endif()
+if(NOT IS_ABSOLUTE "${LANCE_RUST_TARGET_DIR}")
+  get_filename_component(LANCE_RUST_TARGET_DIR "${LANCE_RUST_TARGET_DIR}"
+                         ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+endif()
+if(CMAKE_HOST_WIN32)
+  string(REPLACE "\\" "/" LANCE_RUST_TARGET_DIR "${LANCE_RUST_TARGET_DIR}")
+endif()
+set(RUST_TARGET_DIR "${LANCE_RUST_TARGET_DIR}")
 set(RUST_DEBUG_LIB
     "${RUST_TARGET_DIR}/${RUST_PLATFORM_TARGET}/debug/${RUST_STATICLIB_NAME}")
 set(RUST_RELEASE_LIB
