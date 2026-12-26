@@ -14,6 +14,11 @@ namespace duckdb {
 
 namespace {
 
+constexpr idx_t MAX_QUALIFIED_TARGET_SEGMENTS = 3;
+constexpr uint64_t INT64_MAX_MAGNITUDE =
+    static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+constexpr uint64_t INT64_MIN_MAGNITUDE = INT64_MAX_MAGNITUDE + 1ULL;
+
 bool IsAsciiAlpha(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
@@ -24,7 +29,473 @@ bool IsAsciiAlnumOrUnderscore(char c) {
   return IsAsciiAlpha(c) || IsAsciiDigit(c) || c == '_';
 }
 
+bool IsTerminatorOrEnd(const SimpleToken &tok) {
+  return tok.type == TokenType::TERMINATOR ||
+         tok.type == TokenType::END_OF_INPUT ||
+         tok.type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
+}
+
+bool IsDoubleQuoted(const SimpleToken &tok) {
+  return !tok.text.empty() && tok.text.front() == '"';
+}
+
+bool IsBacktickQuoted(const SimpleToken &tok) {
+  return !tok.text.empty() && tok.text.front() == '`';
+}
+
+bool IsSingleQuoted(const SimpleToken &tok) {
+  return !tok.text.empty() && tok.text.front() == '\'';
+}
+
+bool IsIdentifierLikeToken(const SimpleToken &tok) {
+  switch (tok.type) {
+  case TokenType::IDENTIFIER:
+  case TokenType::CATALOG_NAME:
+  case TokenType::SCHEMA_NAME:
+  case TokenType::TABLE_NAME:
+  case TokenType::TYPE_NAME:
+  case TokenType::COLUMN_NAME:
+  case TokenType::SCALAR_FUNCTION:
+  case TokenType::TABLE_FUNCTION:
+  case TokenType::PRAGMA_FUNCTION:
+  case TokenType::SETTING_NAME:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool IsStringLiteralToken(const SimpleToken &tok) {
+  // A failed native TableName match can annotate a quoted path as
+  // TABLE_NAME before DuckDB copies the tokens into the extension view.
+  return tok.type == TokenType::STRING_LITERAL ||
+         (IsIdentifierLikeToken(tok) && IsSingleQuoted(tok));
+}
+
+bool IsUnquotedWord(const SimpleToken &tok) {
+  return (IsIdentifierLikeToken(tok) || tok.type == TokenType::KEYWORD) &&
+         !tok.text.empty() && !IsDoubleQuoted(tok) && !IsBacktickQuoted(tok) &&
+         !IsSingleQuoted(tok) && !IsAsciiDigit(tok.text.front()) &&
+         tok.text.front() != '.';
+}
+
+bool ContainsNul(const string &text) { return text.find('\0') != string::npos; }
+
+bool DecodeDoubledDelimited(const string &raw, char delimiter,
+                            string &out_value) {
+  out_value.clear();
+  if (raw.size() < 2 || raw.front() != delimiter || raw.back() != delimiter) {
+    return false;
+  }
+  out_value.reserve(raw.size() - 2);
+  for (idx_t i = 1; i + 1 < raw.size(); i++) {
+    char c = raw[i];
+    if (c == delimiter) {
+      if (i + 2 < raw.size() && raw[i + 1] == delimiter) {
+        out_value.push_back(delimiter);
+        i++;
+        continue;
+      }
+      return false;
+    }
+    out_value.push_back(c);
+  }
+  return true;
+}
+
+bool TryParseStrictInt64Text(const string &text, int64_t &out_value) {
+  out_value = 0;
+  if (text.empty()) {
+    return false;
+  }
+  idx_t idx = 0;
+  bool negative = false;
+  if (text[0] == '+' || text[0] == '-') {
+    negative = (text[0] == '-');
+    idx = 1;
+  }
+  if (idx >= text.size()) {
+    return false;
+  }
+  uint64_t limit = negative ? INT64_MIN_MAGNITUDE : INT64_MAX_MAGNITUDE;
+  uint64_t acc = 0;
+  for (; idx < text.size(); idx++) {
+    char c = text[idx];
+    if (!IsAsciiDigit(c)) {
+      return false;
+    }
+    uint64_t digit = static_cast<uint64_t>(c - '0');
+    if (acc > (limit - digit) / 10ULL) {
+      return false;
+    }
+    acc = acc * 10ULL + digit;
+  }
+  if (negative) {
+    if (acc == INT64_MIN_MAGNITUDE) {
+      out_value = std::numeric_limits<int64_t>::min();
+    } else {
+      out_value = -static_cast<int64_t>(acc);
+    }
+  } else {
+    out_value = static_cast<int64_t>(acc);
+  }
+  return true;
+}
+
+bool ParseTableSegment(LanceTokenStream &ts, bool is_first_segment,
+                       string &out_raw_token, string &out_error) {
+  out_raw_token.clear();
+  out_error.clear();
+  if (ts.AtEnd()) {
+    return false;
+  }
+  const auto &tok = ts.Peek();
+  if (ContainsNul(tok.text)) {
+    out_error = "Lance identifiers cannot contain NUL bytes";
+    return false;
+  }
+  if (IsIdentifierLikeToken(tok) && IsDoubleQuoted(tok)) {
+    string decoded;
+    if (!DecodeDoubledDelimited(tok.text, '"', decoded) || decoded.empty()) {
+      out_error = "expected dataset path or table identifier";
+      return false;
+    }
+    out_raw_token = tok.text;
+    ts.Advance();
+    return true;
+  }
+  if (IsIdentifierLikeToken(tok) && IsBacktickQuoted(tok)) {
+    return false;
+  }
+  if (!IsUnquotedWord(tok)) {
+    return false;
+  }
+  if (tok.text.front() == '$') {
+    return false;
+  }
+  if (is_first_segment) {
+    // Reject reserved keywords on segment 0 (matching DuckDB's
+    // UnqualifiedBaseTableName) so e.g. `OPTIMIZE WITH (...)` fails cleanly.
+    if (KeywordHelper::KeywordCategoryType(tok.text) ==
+        KeywordCategory::KEYWORD_RESERVED) {
+      return false;
+    }
+  } else {
+    // Match DuckDB's ReservedTableName: post-dot segments allow reserved
+    // keywords (e.g. ns.default.t, ns.main.order), except unquoted `WITH (`
+    // which begins a trailing WITH clause after a malformed trailing dot.
+    if (StringUtil::CIEquals(tok.text, "with") && ts.PeekOperator("(", 1)) {
+      return false;
+    }
+  }
+  out_raw_token = tok.text;
+  ts.Advance();
+  return true;
+}
+
 } // namespace
+
+// --- LanceTokenStream Implementation ---
+
+LanceTokenStream::LanceTokenStream(const vector<SimpleToken> &tokens_p)
+    : tokens(tokens_p) {}
+
+bool LanceTokenStream::AtEnd() const {
+  return pos >= tokens.size() || IsTerminatorOrEnd(tokens[pos]);
+}
+
+void LanceTokenStream::Reset(idx_t new_pos) {
+  D_ASSERT(new_pos <= tokens.size());
+  pos = new_pos;
+}
+
+bool LanceTokenStream::HasNext(idx_t offset) const {
+  if (pos >= tokens.size() || offset >= tokens.size() - pos) {
+    return false;
+  }
+  idx_t idx = pos + offset;
+  // Never cross a statement terminator or end sentinel in lookahead.
+  for (idx_t check_idx = pos; check_idx <= idx; check_idx++) {
+    if (IsTerminatorOrEnd(tokens[check_idx])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const SimpleToken &LanceTokenStream::Peek(idx_t offset) const {
+  D_ASSERT(pos + offset < tokens.size());
+  return tokens[pos + offset];
+}
+
+const SimpleToken &LanceTokenStream::Advance() {
+  D_ASSERT(!AtEnd());
+  return tokens[pos++];
+}
+
+bool LanceTokenStream::PeekKeyword(const char *keyword, idx_t offset) const {
+  if (!HasNext(offset)) {
+    return false;
+  }
+  const auto &tok = Peek(offset);
+  return IsUnquotedWord(tok) && StringUtil::CIEquals(tok.text, keyword);
+}
+
+bool LanceTokenStream::MatchKeyword(const char *keyword) {
+  if (!PeekKeyword(keyword)) {
+    return false;
+  }
+  pos++;
+  return true;
+}
+
+bool LanceTokenStream::PeekOperator(const char *op, idx_t offset) const {
+  if (!HasNext(offset)) {
+    return false;
+  }
+  const auto &tok = Peek(offset);
+  return tok.type == TokenType::OPERATOR && tok.text == op;
+}
+
+bool LanceTokenStream::MatchOperator(const char *op) {
+  if (!PeekOperator(op)) {
+    return false;
+  }
+  pos++;
+  return true;
+}
+
+bool LanceTokenStream::ParseIdentifier(string &out_value, string &out_error,
+                                       bool allow_backtick) {
+  out_value.clear();
+  out_error.clear();
+  if (AtEnd()) {
+    return false;
+  }
+  const auto &tok = Peek();
+  if (ContainsNul(tok.text)) {
+    out_error = "Lance identifiers cannot contain NUL bytes";
+    return false;
+  }
+  if (IsIdentifierLikeToken(tok) && IsDoubleQuoted(tok)) {
+    if (!DecodeDoubledDelimited(tok.text, '"', out_value) ||
+        out_value.empty()) {
+      return false;
+    }
+    pos++;
+    return true;
+  }
+  if (IsIdentifierLikeToken(tok) && IsBacktickQuoted(tok)) {
+    if (!allow_backtick) {
+      return false;
+    }
+    if (!DecodeDoubledDelimited(tok.text, '`', out_value) ||
+        out_value.empty()) {
+      return false;
+    }
+    pos++;
+    return true;
+  }
+  if (!IsUnquotedWord(tok) || tok.text.front() == '$') {
+    return false;
+  }
+  out_value = tok.text;
+  pos++;
+  return true;
+}
+
+bool LanceTokenStream::PeekStringLiteral() const {
+  return !AtEnd() && IsStringLiteralToken(Peek());
+}
+
+bool LanceTokenStream::ParseStringLiteral(string &out_value,
+                                          string &out_error) {
+  out_value.clear();
+  out_error.clear();
+  if (!PeekStringLiteral()) {
+    return false;
+  }
+  const auto &tok = Peek();
+  if (ContainsNul(tok.text)) {
+    out_error = "string literals cannot contain NUL bytes";
+    return false;
+  }
+  if (!DecodeDoubledDelimited(tok.text, '\'', out_value)) {
+    return false;
+  }
+  pos++;
+  return true;
+}
+
+bool LanceTokenStream::ParseSignedInt64(int64_t &out_value, string &out_error) {
+  out_value = 0;
+  out_error.clear();
+  if (AtEnd()) {
+    return false;
+  }
+  ScopedRollback guard(*this);
+  string combined;
+  if (PeekOperator("+") || PeekOperator("-")) {
+    combined.push_back(Advance().text[0]);
+  }
+  if (AtEnd() || Peek().type != TokenType::NUMBER_LITERAL) {
+    return false;
+  }
+  combined += Advance().text;
+  if (!TryParseStrictInt64Text(combined, out_value)) {
+    return false;
+  }
+  guard.Commit();
+  return true;
+}
+
+bool LanceTokenStream::ParseTarget(LanceParsedTarget &out_target,
+                                   string &out_error) {
+  // A committed rule reports the first error immediately. A probe uses
+  // the same scanner but can defer that error until it sees a Lance action.
+  if (PeekOperator(".") ||
+      !ScanTargetWithDeferredError(out_target, out_error)) {
+    out_target = LanceParsedTarget{};
+    out_error = "expected dataset path or table identifier";
+    return false;
+  }
+  return out_error.empty();
+}
+
+bool LanceTokenStream::ScanTargetWithDeferredError(
+    LanceParsedTarget &out_target, string &out_target_error,
+    bool (*stop_after_dot)(const LanceTokenStream &)) {
+  out_target = LanceParsedTarget{};
+  out_target_error.clear();
+  if (AtEnd()) {
+    return false;
+  }
+  auto record_err = [&](string err) {
+    if (out_target_error.empty()) {
+      out_target_error = std::move(err);
+    }
+  };
+
+  if (PeekStringLiteral()) {
+    if (ParseStringLiteral(out_target.dataset_uri, out_target_error)) {
+      out_target.is_path = true;
+      out_target.target_sql = Value(out_target.dataset_uri).ToSQLString();
+    } else {
+      Advance();
+      record_err("invalid dataset path string literal");
+    }
+    return true;
+  }
+
+  vector<string> raw_segments;
+  string seg_raw;
+  string seg_err;
+  if (ParseTableSegment(*this, true, seg_raw, seg_err)) {
+    raw_segments.push_back(std::move(seg_raw));
+  } else if (PeekOperator(".")) {
+    record_err("Zero-length identifier");
+  } else if (!seg_err.empty()) {
+    // Consume NUL-containing or malformed quoted identifier token so scanning
+    // can still reach the action keyword.
+    record_err(std::move(seg_err));
+    Advance();
+  } else if (IsIdentifierLikeToken(Peek()) && IsBacktickQuoted(Peek())) {
+    record_err("expected dataset path or table identifier");
+    Advance();
+  } else {
+    return false;
+  }
+
+  while (MatchOperator(".")) {
+    if (AtEnd()) {
+      record_err("expected dataset path or table identifier");
+      break;
+    }
+    if (stop_after_dot && stop_after_dot(*this)) {
+      record_err("expected dataset path or table identifier");
+      break;
+    }
+    if (PeekOperator(".")) {
+      record_err("Zero-length identifier");
+      continue;
+    }
+    if (Peek().type == TokenType::NUMBER_LITERAL && !Peek().text.empty() &&
+        Peek().text[0] == '.') {
+      record_err("Zero-length identifier");
+      Advance();
+      continue;
+    }
+    if (ParseTableSegment(*this, false, seg_raw, seg_err)) {
+      raw_segments.push_back(std::move(seg_raw));
+    } else if (!seg_err.empty()) {
+      record_err(std::move(seg_err));
+      Advance();
+    } else if (IsIdentifierLikeToken(Peek()) && IsBacktickQuoted(Peek())) {
+      record_err("expected dataset path or table identifier");
+      Advance();
+    } else {
+      record_err("expected dataset path or table identifier");
+      break;
+    }
+  }
+
+  if (raw_segments.size() > MAX_QUALIFIED_TARGET_SEGMENTS) {
+    record_err("expected dataset path or table identifier");
+  }
+  if (out_target_error.empty()) {
+    out_target.target_sql = StringUtil::Join(raw_segments, ".");
+  }
+  return true;
+}
+
+ParserExtensionParseResult LanceTokenStream::MakeNoMatch() {
+  ParserExtensionParseResult res;
+  res.consumed_tokens = 0;
+  return res;
+}
+
+ParserExtensionParseResult LanceTokenStream::MakeError(string error) {
+  D_ASSERT(!error.empty());
+  ParserExtensionParseResult res(std::move(error));
+  res.consumed_tokens = -1;
+  return res;
+}
+
+ParserExtensionParseResult
+LanceTokenStream::MakeSuccess(unique_ptr<ParserExtensionParseData> data) const {
+  if (!AtEnd()) {
+    return MakeError("unexpected trailing tokens");
+  }
+  D_ASSERT(pos > 0 && pos <= tokens.size());
+  if (pos == 0 || pos > tokens.size()) {
+    return MakeError("internal parser error: invalid consumed token count");
+  }
+  ParserExtensionParseResult res(std::move(data));
+  res.consumed_tokens = NumericCast<int64_t>(pos);
+  return res;
+}
+
+// --- Dispatcher ---
+
+ParserExtensionParseResult
+DispatchLanceStatementRules(const vector<SimpleToken> &tokens,
+                            const LanceStatementRule *rules, idx_t rule_count) {
+  LanceTokenStream ts(tokens);
+  if (ts.AtEnd()) {
+    return LanceTokenStream::MakeNoMatch();
+  }
+  for (idx_t rule_idx = 0; rule_idx < rule_count; rule_idx++) {
+    ts.Reset(0);
+    if (!ts.PeekKeyword(rules[rule_idx].leading_keyword)) {
+      continue;
+    }
+    auto result = rules[rule_idx].parse(ts);
+    if (result.consumed_tokens != 0) {
+      return result;
+    }
+  }
+  return LanceTokenStream::MakeNoMatch();
+}
 
 // --- Shared Field-Path, Identifier & JSON Helpers ---
 

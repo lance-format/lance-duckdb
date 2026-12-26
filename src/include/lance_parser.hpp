@@ -4,6 +4,7 @@
 #include "duckdb/parser/parser_extension.hpp"
 
 #include <cctype>
+#include <cstdint>
 
 namespace duckdb {
 
@@ -76,6 +77,86 @@ ParseLanceStatement(ParserExtensionInfo *info,
   }
   return result;
 }
+
+struct LanceParsedTarget {
+  bool is_path = false;
+  string dataset_uri;
+  string target_sql;
+
+  bool operator==(const LanceParsedTarget &other) const {
+    return is_path == other.is_path && dataset_uri == other.dataset_uri &&
+           target_sql == other.target_sql;
+  }
+};
+
+// Reusable token-stream cursor over DuckDB 2.0's PEG SimpleToken view.
+class LanceTokenStream {
+public:
+  class ScopedRollback {
+  public:
+    explicit ScopedRollback(LanceTokenStream &stream_p)
+        : stream(stream_p), saved_pos(stream_p.Position()) {}
+    ~ScopedRollback() {
+      if (active) {
+        stream.Reset(saved_pos);
+      }
+    }
+    ScopedRollback(const ScopedRollback &) = delete;
+    ScopedRollback &operator=(const ScopedRollback &) = delete;
+
+    void Commit() { active = false; }
+
+  private:
+    LanceTokenStream &stream;
+    idx_t saved_pos;
+    bool active = true;
+  };
+
+public:
+  explicit LanceTokenStream(const vector<SimpleToken> &tokens_p);
+
+  bool AtEnd() const;
+  idx_t Position() const { return pos; }
+  void Reset(idx_t new_pos);
+  bool HasNext(idx_t offset = 0) const;
+  const SimpleToken &Peek(idx_t offset = 0) const;
+  const SimpleToken &Advance();
+
+  bool PeekKeyword(const char *keyword, idx_t offset = 0) const;
+  bool MatchKeyword(const char *keyword);
+  bool PeekOperator(const char *op, idx_t offset = 0) const;
+  bool MatchOperator(const char *op);
+
+  bool ParseIdentifier(string &out_value, string &out_error,
+                       bool allow_backtick = false);
+  bool PeekStringLiteral() const;
+  bool ParseStringLiteral(string &out_value, string &out_error);
+  bool ParseSignedInt64(int64_t &out_value, string &out_error);
+  bool ParseTarget(LanceParsedTarget &out_target, string &out_error);
+  bool ScanTargetWithDeferredError(
+      LanceParsedTarget &out_target, string &out_target_error,
+      bool (*stop_after_dot)(const LanceTokenStream &) = nullptr);
+
+  static ParserExtensionParseResult MakeNoMatch();
+  static ParserExtensionParseResult MakeError(string error);
+  ParserExtensionParseResult
+  MakeSuccess(unique_ptr<ParserExtensionParseData> data) const;
+
+private:
+  const vector<SimpleToken> &tokens;
+  idx_t pos = 0;
+};
+
+using LanceRuleFn = ParserExtensionParseResult (*)(LanceTokenStream &ts);
+
+struct LanceStatementRule {
+  const char *leading_keyword;
+  LanceRuleFn parse;
+};
+
+ParserExtensionParseResult
+DispatchLanceStatementRules(const vector<SimpleToken> &tokens,
+                            const LanceStatementRule *rules, idx_t rule_count);
 
 // Field-path, identifier, and JSON encoding helpers shared across Lance DDL.
 string FormatLanceFieldPath(const vector<string> &segments);
