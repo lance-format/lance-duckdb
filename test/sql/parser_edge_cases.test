@@ -49,6 +49,41 @@ mixed-idx	BTree	meta.`a``b`	8	<REGEX>:.*|NULL
 my-idx	BTree	select	8	<REGEX>:.*|NULL
 select	BTree	meta.`a,b`	8	<REGEX>:.*|NULL
 
+# Quoted index name in ALTER INDEX ... OPTIMIZE with case-insensitive & quoted WITH keys.
+# Use a non-default mode so dropping the option fails the assertion.
+query TTT
+ALTER INDEX "my-idx" ON '{TEST_DIR}/parser_edge.lance'
+OPTIMIZE WITH ("MODE" = 'auto');
+----
+optimize_index	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"index_name":"my-idx".*"mode":"auto".*\}
+
+# Case-insensitive WITH keys in OPTIMIZE and duplicate key rejection across maintenance DDL.
+query TTT
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  TARGET_ROWS_PER_FRAGMENT = 1024,
+  MAX_OVERLAYS_PER_FRAGMENT = NULL
+);
+----
+compact	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"fragments_removed".*\}
+
+statement error
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  num_threads = 1,
+  NUM_THREADS = 2
+);
+----
+Duplicate option "NUM_THREADS" in WITH clause
+
+statement error
+OPTIMIZE WITH (num_threads = 1);
+----
+expected dataset path or table identifier
+
+statement error
+OPTIMIZE a. WITH (num_threads = 1);
+----
+expected dataset path or table identifier
+
 # Quoted index name in DROP INDEX, plus multi-statement batch.
 statement ok
 DROP INDEX "my-idx" ON '{TEST_DIR}/parser_edge.lance';
@@ -78,8 +113,26 @@ SHOW INDEXES ON pns.main.order;
 ----
 order-idx	BTree	`a,b`	1	<REGEX>:.*|NULL
 
+query TTT
+ALTER INDEX "order-idx" ON pns.main.order OPTIMIZE WITH (mode = 'append');
+----
+optimize_index	{TEST_DIR}/parser_ns/order.lance	<REGEX>:\{.*"index_name":"order-idx".*\}
+
 statement ok
 DROP INDEX "order-idx" ON pns.main.order;
+
+# Post-dot reserved table name (`order`) on ref DDL (BRANCH & TAG).
+statement ok
+ALTER TABLE pns.main.order CREATE BRANCH 'order-branch';
+
+statement ok
+ALTER TABLE pns.main.order CREATE TAG 'order-tag' AT VERSION 1;
+
+statement ok
+ALTER TABLE pns.main.order DROP TAG 'order-tag';
+
+statement ok
+ALTER TABLE pns.main.order DROP BRANCH 'order-branch';
 
 # Quoted dotted table + table-qualified quoted special-char column + quoted hyphenated index type.
 statement ok

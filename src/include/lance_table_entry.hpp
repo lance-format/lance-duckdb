@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
+#include "lance_parser.hpp"
 
 struct ArrowSchema;
 
@@ -74,21 +75,6 @@ struct LanceNamespaceTableConfig {
 
   bool IsDirectory() const { return kind == LanceNamespaceKind::Directory; }
   bool IsRest() const { return kind == LanceNamespaceKind::Rest; }
-};
-
-struct LanceRefChange {
-  bool branch = false;
-  bool create = false;
-  string name;
-  string from_branch;
-  int64_t version = 0;
-
-  const char *Kind() const { return branch ? "branch" : "tag"; }
-  bool operator==(const LanceRefChange &other) const {
-    return branch == other.branch && create == other.create &&
-           name == other.name && from_branch == other.from_branch &&
-           version == other.version;
-  }
 };
 
 // LanceTableEntry represents a Lance dataset as a DuckDB base table entry.

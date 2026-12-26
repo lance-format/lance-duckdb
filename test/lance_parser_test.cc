@@ -44,6 +44,11 @@ ParserExtensionParseResult ParseIndexSql(const string &sql) {
   return LanceParseIndexTokens(nullptr, tokens);
 }
 
+ParserExtensionParseResult ParseMaintSql(const string &sql) {
+  auto tokens = TokenizeSql(sql);
+  return LanceParseMaintenanceTokens(nullptr, tokens);
+}
+
 void ExpectErrorContains(const ParserExtensionParseResult &res,
                          const string &substr, const char *what) {
   bool ok = res.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR &&
@@ -329,6 +334,333 @@ void TestIndexStatements() {
 }
 
 void TestMaintenanceStatements() {
+  // OPTIMIZE: reserved keyword guard, trailing-dot WITH, max_overlays NULL,
+  // compaction_mode NULL, RFC 8259 numbers, excluded_fragment_ids.
+  {
+    auto res = ParseMaintSql(
+        "OPTIMIZE ns.default.t WITH (TARGET_ROWS_PER_FRAGMENT = 1_024, "
+        "materialize_deletions_threshold = .5, max_overlays_per_fragment = "
+        "NULL, compaction_mode = NULL, excluded_fragment_ids = [0, 1], "
+        "ratio = 1.e2)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL,
+          "OPTIMIZE complex WITH parses");
+    if (res.parse_data) {
+      auto &data = res.parse_data->Cast<LanceMaintenanceParseData>();
+      Check(data.options_json == "{\"target_rows_per_fragment\":1024,"
+                                 "\"materialize_deletions_threshold\":0.5,"
+                                 "\"max_overlays_per_fragment\":null,"
+                                 "\"compaction_mode\":\"NULL\","
+                                 "\"excluded_fragment_ids\":[0,1],"
+                                 "\"ratio\":1.0e2}",
+            "OPTIMIZE options_json RFC 8259 & NULL parity");
+    }
+  }
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE;"),
+                      "expected dataset path or table identifier",
+                      "OPTIMIZE; empty target");
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE WITH (num_threads = 1)"),
+                      "expected dataset path or table identifier",
+                      "OPTIMIZE WITH (...) missing target rejected");
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE a. WITH (num_threads = 1)"),
+                      "expected dataset path or table identifier",
+                      "OPTIMIZE a. WITH (...) trailing dot rejected");
+  {
+    auto res = ParseMaintSql("OPTIMIZE a.with WITH (num_threads = 1)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>()
+                      .target.target_sql == "a.with",
+          "OPTIMIZE post-dot table literally named 'with' succeeds");
+  }
+  {
+    auto res = ParseMaintSql("OPTIMIZE '/p' (num_threads = 1, scope = all)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"num_threads\":1,\"scope\":\"all\"}",
+          "OPTIMIZE omitted WITH and bare-word keyword value succeed");
+  }
+  {
+    auto res = ParseMaintSql("OPTIMIZE '/p' WITH ()");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>()
+                  .options_json.empty(),
+          "OPTIMIZE empty WITH () yields empty options_json");
+  }
+  {
+    auto res =
+        ParseMaintSql("OPTIMIZE t WITH (max_overlays_per_fragment = 'NULL')");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"max_overlays_per_fragment\":\"NULL\"}",
+          "OPTIMIZE single-quoted 'NULL' stays JSON string on nullable key");
+  }
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE $"),
+                      "expected dataset path or table identifier",
+                      "OPTIMIZE $ EOF lone dollar rejected");
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE `a.b`"),
+                      "expected dataset path or table identifier",
+                      "OPTIMIZE backtick table rejected");
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE t WITH (num_threads = 01)"),
+                      "invalid numeric literal",
+                      "leading zero JSON number rejected");
+  ExpectErrorContains(ParseMaintSql("OPTIMIZE t WITH (num_threads = 1..2)"),
+                      "invalid numeric literal", "double-dot number rejected");
+  ExpectErrorContains(
+      ParseMaintSql("OPTIMIZE t WITH (excluded_fragment_ids = [1_000])"),
+      "OPTIMIZE excluded_fragment_ids must be a list of unsigned integers",
+      "excluded_fragment_ids rejects underscore via raw_text");
+  ExpectErrorContains(
+      ParseMaintSql("OPTIMIZE t WITH (excluded_fragment_ids = [0, 'x'])"),
+      "OPTIMIZE excluded_fragment_ids must be a list of unsigned integers",
+      "excluded_fragment_ids rejects string element");
+
+  // VACUUM LANCE: versions list errors (parse vs unsigned integers)
+  {
+    auto res = ParseMaintSql(
+        "VACUUM LANCE vac.t WITH (versions = [1, 1, 4], older_than_seconds = "
+        "-1, dry_run = true)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"versions\":[1,1,4],\"older_than_seconds\":-1,"
+                  "\"dry_run\":true}",
+          "VACUUM LANCE preserves duplicates and negative int");
+  }
+  {
+    auto res = ParseMaintSql("VACUUM LANCE vac.t WITH (versions = [])");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"versions\":[]}",
+          "VACUUM LANCE allows empty versions [] for Rust validation");
+  }
+  ExpectErrorContains(
+      ParseMaintSql("VACUUM LANCE vac.t WITH (versions = [1,])"), "parse",
+      "VACUUM versions [1,] error contains 'parse'");
+  ExpectErrorContains(
+      ParseMaintSql("VACUUM LANCE vac.t WITH (versions = [1, NULL])"),
+      "VACUUM versions must be a list of unsigned integers",
+      "VACUUM versions [1, NULL]");
+  ExpectErrorContains(
+      ParseMaintSql("VACUUM LANCE vac.t WITH (versions = NULL)"),
+      "VACUUM versions must be a list of unsigned integers",
+      "VACUUM versions = NULL");
+  ExpectErrorContains(
+      ParseMaintSql("VACUUM LANCE vac.t WITH (versions = [[1]])"), "parse",
+      "nested list rejected iteratively");
+  ExpectErrorContains(
+      ParseMaintSql(
+          "VACUUM LANCE vac.t WITH (versions = [99999999999999999999999])"),
+      "VACUUM versions must be a list of unsigned integers",
+      "VACUUM versions uint64 overflow rejected");
+  ExpectNoMatch(ParseMaintSql("VACUUM my_table"),
+                "plain VACUUM returns NoMatch");
+
+  // ALTER INDEX quoted name & ToString()
+  {
+    auto res = ParseMaintSql(
+        "ALTER INDEX \"my-idx\" ON '/p' OPTIMIZE WITH (MODE = NULL)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL,
+          "ALTER INDEX quoted name parses");
+    auto &data = res.parse_data->Cast<LanceMaintenanceParseData>();
+    Check(data.index_name == "my-idx" &&
+              data.options_json == "{\"mode\":\"NULL\"}" &&
+              data.ToString() == "ALTER INDEX \"my-idx\" ON '/p' OPTIMIZE",
+          "ALTER INDEX unquoted name, mode=NULL string, quoted ToString");
+  }
+  ExpectErrorContains(ParseMaintSql("ALTER INDEX ON '/p' OPTIMIZE"),
+                      "ALTER INDEX requires an index name",
+                      "ALTER INDEX missing name before ON");
+
+  // ALTER TABLE commit points, deferred target errors, BRANCH/TAG, AUTO_CLEANUP
+  ExpectNoMatch(ParseMaintSql("ALTER TABLE t ADD COLUM x INT"),
+                "invalid native ALTER TABLE ADD COLUM is NOT hijacked");
+  ExpectNoMatch(ParseMaintSql("ALTER TABLE t DROP COLUMN x"),
+                "native ALTER TABLE DROP COLUMN is NOT hijacked");
+  ExpectNoMatch(ParseMaintSql("ALTER TABLE a..b ADD COLUM x INT"),
+                "invalid native ALTER TABLE with .. target is NOT hijacked");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE tag_ns..\"tag.case\" DROP TAG 'release-2'"),
+      "Zero-length identifier",
+      "ALTER TABLE deferred .. target error fires on DROP TAG");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main. DROP BRANCH 'old'"),
+      "expected dataset path or table identifier",
+      "ALTER TABLE trailing dot before DROP BRANCH does not swallow DROP");
+  {
+    auto res = ParseMaintSql(
+        "ALTER TABLE ns.main.set SET AUTO_CLEANUP WITH (INTERVAL = 1, "
+        "older_than = '1d', delete_concurrency = 9223372036854775807)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>()
+                      .target.target_sql == "ns.main.set",
+          "table literally named 'set' before SET AUTO_CLEANUP succeeds");
+  }
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE '/p' OPTIMIZE INDEXES extra"),
+                      "WITH clause must be a parenthesized key=value list",
+                      "OPTIMIZE INDEXES extra preserves exact error contract");
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE '/p' SET AUTO_CLEANUP"),
+                      "AUTO_CLEANUP requires interval and older_than",
+                      "SET AUTO_CLEANUP without WITH fails");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE '/p' SET AUTO_CLEANUP WITH ()"),
+      "AUTO_CLEANUP requires interval and older_than",
+      "SET AUTO_CLEANUP WITH () fails");
+  {
+    auto res = ParseMaintSql(
+        "ALTER TABLE ns.main.\"sales.q1\" CREATE BRANCH 'exp/test' FROM BRANCH "
+        "'old' AT VERSION 1");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL,
+          "CREATE BRANCH FROM BRANCH AT VERSION parses");
+    if (res.parse_data) {
+      auto &data = res.parse_data->Cast<LanceMaintenanceParseData>();
+      Check(data.kind == LanceMaintenanceStmtKind::CHANGE_REF &&
+                data.change.create && data.change.branch &&
+                data.change.name == "exp/test" &&
+                data.change.from_branch == "old" && data.change.version == 1,
+            "CREATE BRANCH fields match");
+      auto copy = data.Copy();
+      Check(copy->Cast<LanceMaintenanceParseData>().change == data.change &&
+                data.ToString().find("FROM BRANCH 'old' AT VERSION 1") !=
+                    string::npos,
+            "CREATE BRANCH Copy() and ToString()");
+    }
+  }
+  {
+    auto res = ParseMaintSql("ALTER TABLE ns.main.t CREATE BRANCH 'latest'");
+    Check(
+        res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+            res.parse_data->Cast<LanceMaintenanceParseData>().change.version ==
+                0,
+        "CREATE BRANCH without AT VERSION succeeds");
+  }
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t CREATE BRANCH 'bad' AT VERSION 0"),
+      "expected AT VERSION followed by a positive integer",
+      "CREATE BRANCH AT VERSION 0 fails");
+  {
+    auto res = ParseMaintSql("ALTER TABLE ns.main.t CREATE TAG 'release' "
+                             "FROM BRANCH 'qa/it''s' AT VERSION 2");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL,
+          "CREATE TAG FROM BRANCH AT VERSION parses");
+    if (res.type == ParserExtensionResultType::PARSE_SUCCESSFUL) {
+      auto &data = res.parse_data->Cast<LanceMaintenanceParseData>();
+      Check(data.kind == LanceMaintenanceStmtKind::CHANGE_REF &&
+                data.change.create && !data.change.branch &&
+                data.change.name == "release" &&
+                data.change.from_branch == "qa/it's" &&
+                data.change.version == 2,
+            "CREATE TAG preserves the source branch and version");
+      auto copy = data.Copy();
+      Check(copy->Cast<LanceMaintenanceParseData>().change == data.change &&
+                copy->ToString() ==
+                    "ALTER TABLE ns.main.t CREATE TAG "
+                    "'release' FROM BRANCH 'qa/it''s' AT VERSION 2",
+            "CREATE TAG Copy() and ToString() preserve escaped branch names");
+    }
+  }
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t CREATE TAG 't' FROM BRANCH 'dev'"),
+      "expected AT VERSION followed by a positive integer",
+      "CREATE TAG FROM BRANCH requires a version");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t CREATE TAG 't' FROM BRANCH 'dev' "
+                    "AT VERSION 0"),
+      "expected AT VERSION followed by a positive integer",
+      "CREATE TAG FROM BRANCH rejects version zero");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t DROP TAG 't' FROM BRANCH 'dev'"),
+      "unexpected trailing tokens after DROP TAG or DROP BRANCH",
+      "DROP TAG rejects FROM BRANCH");
+  // Additional maintenance/ref edge cases (Angle 2 S1 & Angle 1 S3)
+  {
+    auto res = ParseMaintSql("VACUUM LANCE '/p' (older_than_seconds = 0)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"older_than_seconds\":0}",
+          "VACUUM LANCE omitted WITH succeeds");
+  }
+  {
+    auto res = ParseMaintSql("VACUUM LANCE '/p' WITH ()");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>()
+                  .options_json.empty(),
+          "VACUUM LANCE empty WITH () yields empty options_json");
+  }
+  ExpectErrorContains(ParseMaintSql("VACUUM LANCE t WITH (versions = [+1])"),
+                      "VACUUM versions must be a list of unsigned integers",
+                      "VACUUM versions rejects leading '+' via raw_text");
+  {
+    auto res = ParseMaintSql("ALTER INDEX idx ON '/p' OPTIMIZE (mode = merge)");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"mode\":\"merge\"}",
+          "ALTER INDEX omitted WITH and bare-word mode succeed");
+  }
+  {
+    auto res = ParseMaintSql("ALTER INDEX idx ON '/p' OPTIMIZE WITH ()");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>()
+                  .options_json.empty(),
+          "ALTER INDEX empty WITH () yields empty options_json");
+  }
+  {
+    auto res = ParseMaintSql(
+        "ALTER TABLE '/p' SET AUTO_CLEANUP (interval = +1, older_than = '1d')");
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              res.parse_data->Cast<LanceMaintenanceParseData>().options_json ==
+                  "{\"interval\":1,\"older_than\":\"1d\"}",
+          "SET AUTO_CLEANUP omitted WITH and +1 interval succeed");
+  }
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE '/p' SET AUTO_CLEANUP WITH (older_than = 1)"),
+      "AUTO_CLEANUP older_than must be a single-quoted string literal",
+      "SET AUTO_CLEANUP non-string older_than fails");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE '/p' SET AUTO_CLEANUP WITH (interval = -1, "
+                    "older_than = '1d')"),
+      "AUTO_CLEANUP interval must be > 0",
+      "SET AUTO_CLEANUP negative interval fails");
+  {
+    auto res = ParseMaintSql(
+        "ALTER TABLE ns.main.t CREATE BRANCH 'b' FROM BRANCH 'old'");
+    auto &data = res.parse_data->Cast<LanceMaintenanceParseData>();
+    Check(res.type == ParserExtensionResultType::PARSE_SUCCESSFUL &&
+              data.change.from_branch == "old" && data.change.version == 0,
+          "CREATE BRANCH FROM BRANCH without AT VERSION succeeds");
+  }
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE '/p' CREATE BRANCH 'b'"),
+                      "reference changes require an attached Lance table",
+                      "CREATE BRANCH on path target rejected");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t CREATE BRANCH 'b' FROM 'old'"),
+      "expected FROM BRANCH followed by a branch name",
+      "CREATE BRANCH missing BRANCH after FROM rejected");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t CREATE TAG 't' AT VERSION 1 extra"),
+      "expected AT VERSION followed by a positive integer",
+      "CREATE TAG trailing tokens rejected");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.t DROP BRANCH 'b' extra"),
+      "unexpected trailing tokens after DROP TAG or DROP BRANCH",
+      "DROP BRANCH trailing tokens rejected");
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE DROP TAG 'x'"),
+                      "expected dataset path or table identifier",
+                      "ALTER TABLE missing target before DROP TAG errors");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE SET AUTO_CLEANUP WITH (interval = 1, "
+                    "older_than = '1d')"),
+      "expected dataset path or table identifier",
+      "ALTER TABLE missing target before SET AUTO_CLEANUP errors");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE tag_ns..5 DROP TAG 'x'"),
+      "Zero-length identifier",
+      "ALTER TABLE ..5 target deferred error fires on DROP TAG");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE a.b.c.d DROP TAG 'x'"),
+      "expected dataset path or table identifier",
+      "ALTER TABLE 4-segment target deferred error fires on DROP TAG");
+  ExpectErrorContains(
+      ParseMaintSql("ALTER TABLE ns.main.`t` DROP TAG 'x'"),
+      "expected dataset path or table identifier",
+      "ALTER TABLE post-dot backtick table deferred error fires (S3)");
   // ParseSignedInt64 boundary tests (INT64_MIN, INT64_MAX, overflow)
   {
     auto test_signed = [](const string &sql_num, bool expect_ok,
