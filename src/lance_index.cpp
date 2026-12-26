@@ -81,48 +81,6 @@ static bool ConsumeKeyword(string &sql, const string &keyword) {
   return true;
 }
 
-static bool LanceFieldPathSegmentNeedsQuoting(const string &segment) {
-  if (segment.empty()) {
-    return true;
-  }
-  for (auto c : segment) {
-    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_') {
-      return true;
-    }
-  }
-  return false;
-}
-
-static string FormatLanceFieldPath(const vector<string> &segments) {
-  if (segments.empty()) {
-    throw InternalException("field path has no segments");
-  }
-
-  string out;
-  for (idx_t i = 0; i < segments.size(); i++) {
-    if (i > 0) {
-      out.push_back('.');
-    }
-
-    auto &segment = segments[i];
-    if (!LanceFieldPathSegmentNeedsQuoting(segment)) {
-      out += segment;
-      continue;
-    }
-
-    out.push_back('`');
-    for (auto c : segment) {
-      if (c == '`') {
-        out += "``";
-      } else {
-        out.push_back(c);
-      }
-    }
-    out.push_back('`');
-  }
-  return out;
-}
-
 static vector<string>
 StripMatchingColumnQualifier(const vector<string> &column_names,
                              const vector<string> &table_qualifier) {
@@ -407,34 +365,6 @@ static bool IsNumberLiteral(const string &s) {
   return saw_digit;
 }
 
-static string EscapeJsonString(const string &s) {
-  string out;
-  out.reserve(s.size() + 8);
-  for (auto c : s) {
-    switch (c) {
-    case '\\':
-      out += "\\\\";
-      break;
-    case '"':
-      out += "\\\"";
-      break;
-    case '\n':
-      out += "\\n";
-      break;
-    case '\r':
-      out += "\\r";
-      break;
-    case '\t':
-      out += "\\t";
-      break;
-    default:
-      out.push_back(c);
-      break;
-    }
-  }
-  return out;
-}
-
 static bool TryParseWithBool(const string &raw_val, const char *key, bool &out,
                              string &out_error) {
   string val = raw_val;
@@ -581,7 +511,7 @@ static bool TryBuildParamsJsonFromWithClause(const string &with_clause_sql,
     }
     first = false;
     json += "\"";
-    json += EscapeJsonString(kv.first);
+    json += EscapeLanceJsonString(kv.first);
     json += "\":";
 
     auto v = kv.second;
@@ -594,7 +524,7 @@ static bool TryBuildParamsJsonFromWithClause(const string &with_clause_sql,
         return false;
       }
       json += "\"";
-      json += EscapeJsonString(lit);
+      json += EscapeLanceJsonString(lit);
       json += "\"";
     } else {
       auto v_lower = StringUtil::Lower(v);
@@ -604,7 +534,7 @@ static bool TryBuildParamsJsonFromWithClause(const string &with_clause_sql,
         json += v;
       } else {
         json += "\"";
-        json += EscapeJsonString(v);
+        json += EscapeLanceJsonString(v);
         json += "\"";
       }
     }
@@ -690,13 +620,13 @@ static void AppendJsonValue(string &json, const Value &value) {
     return;
   case LogicalTypeId::VARCHAR: {
     json += "\"";
-    json += EscapeJsonString(value.GetValue<string>());
+    json += EscapeLanceJsonString(value.GetValue<string>());
     json += "\"";
     return;
   }
   default:
     json += "\"";
-    json += EscapeJsonString(value.ToString());
+    json += EscapeLanceJsonString(value.ToString());
     json += "\"";
     return;
   }
@@ -759,7 +689,7 @@ static void BuildLanceParamsJsonFromDuckdbWithOptions(
     }
     first = false;
     json += "\"";
-    json += EscapeJsonString(kv.first);
+    json += EscapeLanceJsonString(kv.first);
     json += "\":";
     AppendJsonValue(json, kv.second);
   }

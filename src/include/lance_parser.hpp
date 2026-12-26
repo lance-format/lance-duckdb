@@ -77,4 +77,9 @@ ParseLanceStatement(ParserExtensionInfo *info,
   return result;
 }
 
+// Field-path, identifier, and JSON encoding helpers shared across Lance DDL.
+string FormatLanceFieldPath(const vector<string> &segments);
+string EscapeLanceJsonString(const string &value);
+string QuoteSqlIdentifier(const string &identifier);
+
 } // namespace duckdb

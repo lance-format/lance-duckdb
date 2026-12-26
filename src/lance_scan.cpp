@@ -49,6 +49,7 @@
 #include "lance_ffi.hpp"
 #include "lance_filter_ir.hpp"
 #include "lance_logical_exec.hpp"
+#include "lance_parser.hpp"
 #include "lance_scan_bind_data.hpp"
 #include "lance_table_entry.hpp"
 
@@ -82,48 +83,6 @@
 namespace duckdb {
 
 static TableFunction LanceExecFunction();
-
-static bool LanceFieldPathSegmentNeedsQuoting(const string &segment) {
-  if (segment.empty()) {
-    return true;
-  }
-  for (auto c : segment) {
-    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_') {
-      return true;
-    }
-  }
-  return false;
-}
-
-static string FormatLanceFieldPath(const vector<string> &segments) {
-  if (segments.empty()) {
-    return "";
-  }
-
-  string out;
-  for (idx_t i = 0; i < segments.size(); i++) {
-    if (i > 0) {
-      out.push_back('.');
-    }
-
-    auto &segment = segments[i];
-    if (!LanceFieldPathSegmentNeedsQuoting(segment)) {
-      out += segment;
-      continue;
-    }
-
-    out.push_back('`');
-    for (auto c : segment) {
-      if (c == '`') {
-        out += "``";
-      } else {
-        out.push_back(c);
-      }
-    }
-    out.push_back('`');
-  }
-  return out;
-}
 
 static bool TryBuildLanceColumnIndexPath(const vector<string> &names,
                                          const vector<LogicalType> &types,

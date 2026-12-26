@@ -34,8 +34,6 @@
 
 namespace duckdb {
 
-static string EscapeJsonString(const string &s);
-
 enum class LanceMaintenanceOp : uint8_t {
   COMPACT = 1,
   CLEANUP = 2,
@@ -468,7 +466,7 @@ LanceSetAutoCleanupBind(ClientContext &context, TableFunctionBindInput &input,
         throw BinderException("AUTO_CLEANUP requires interval and older_than");
       }
       json = "{\"interval\":" + args[1].ToString() + ",\"older_than\":\"" +
-             EscapeJsonString(args[2].GetValue<string>()) + "\"";
+             EscapeLanceJsonString(args[2].GetValue<string>()) + "\"";
       if (!args[3].IsNull()) {
         json += ",\"retain_versions\":" + args[3].ToString();
       }
@@ -724,34 +722,6 @@ static bool IsNumberLiteral(const string &s) {
   return saw_digit;
 }
 
-static string EscapeJsonString(const string &s) {
-  string out;
-  out.reserve(s.size() + 8);
-  for (auto c : s) {
-    switch (c) {
-    case '\\':
-      out += "\\\\";
-      break;
-    case '"':
-      out += "\\\"";
-      break;
-    case '\n':
-      out += "\\n";
-      break;
-    case '\r':
-      out += "\\r";
-      break;
-    case '\t':
-      out += "\\t";
-      break;
-    default:
-      out.push_back(c);
-      break;
-    }
-  }
-  return out;
-}
-
 enum class MaintenanceOptions { GENERAL, COMPACT, VACUUM, AUTO_CLEANUP };
 static bool TryParseIntegerLiteral(const string &value, int64_t &out);
 
@@ -809,7 +779,7 @@ static bool TryBuildOptionsJsonFromWithClause(
     }
     first = false;
     json += "\"";
-    json += EscapeJsonString(key);
+    json += EscapeLanceJsonString(key);
     json += "\":";
 
     const bool vacuum_versions =
@@ -854,7 +824,7 @@ static bool TryBuildOptionsJsonFromWithClause(
         return false;
       }
       json += "\"";
-      json += EscapeJsonString(lit);
+      json += EscapeLanceJsonString(lit);
       json += "\"";
       continue;
     }
@@ -869,7 +839,7 @@ static bool TryBuildOptionsJsonFromWithClause(
       json += val;
     } else {
       json += "\"";
-      json += EscapeJsonString(val);
+      json += EscapeLanceJsonString(val);
       json += "\"";
     }
   }
