@@ -700,12 +700,156 @@ void TestJsonAndHelpers() {
         "QuoteSqlIdentifier reserved keyword");
 }
 
+void TestEndToEndMultiStatementPeeling() {
+  DuckDB db(nullptr);
+  auto &config = DBConfig::GetConfig(*db.instance);
+
+  ParserExtension idx_ext;
+  idx_ext.parse_function = LanceParseIndexTokens;
+  idx_ext.parser_info = make_shared_ptr<ParserExtensionInfo>();
+  ParserExtension::Register(config, std::move(idx_ext));
+
+  ParserExtension maint_ext;
+  maint_ext.parse_function = LanceParseMaintenanceTokens;
+  maint_ext.parser_info = make_shared_ptr<ParserExtensionInfo>();
+  ParserExtension::Register(config, std::move(maint_ext));
+
+  Connection con(db);
+  auto stmts = con.ExtractStatements(
+      "CREATE INDEX \"my-idx\" ON \"qa\"\"; 数据\".main.\"t\" (\"a,b\") "
+      "USING BTREE; SELECT 42; OPTIMIZE ns.default.t WITH (num_threads = 2);");
+  Check(stmts.size() == 3, "ExtractStatements peels 3 mixed statements");
+  if (stmts.size() == 3) {
+    Check(stmts[0]->type == StatementType::EXTENSION_STATEMENT &&
+              stmts[1]->type == StatementType::SELECT_STATEMENT &&
+              stmts[2]->type == StatementType::EXTENSION_STATEMENT,
+          "ExtractStatements statement types match");
+  }
+
+  // Verify DuckDB 2.0 PEG backtrack mutations across all distinct mutation
+  // paths (TABLE_NAME, SETTING_NAME, COLUMN_NAME) via
+  // Connection::ExtractStatements.
+  {
+    auto path_stmts = con.ExtractStatements(
+        "CREATE INDEX \"my-idx\" ON '/tmp/ds.lance' (\"a,b\") USING BTREE; "
+        "DROP INDEX \"my-idx\" ON '/tmp/ds.lance'; "
+        "SHOW INDEXES ON '/tmp/ds.lance'; "
+        "SHOW MAINTENANCE ON '/tmp/ds.lance'; "
+        "VACUUM LANCE '/tmp/ds.lance' WITH (older_than_seconds = 0); "
+        "ALTER TABLE '/tmp/ds.lance' UNSET AUTO_CLEANUP; "
+        "ALTER TABLE ns.main.t DROP TAG 'v1'; "
+        "ALTER TABLE ns.main.t DROP BRANCH 'b1';");
+    Check(path_stmts.size() == 8,
+          "ExtractStatements peels all 8 PEG backtrack mutation paths");
+    if (path_stmts.size() == 8) {
+      auto get_idx = [&](idx_t i) -> LanceIndexParseData * {
+        auto *ext = dynamic_cast<ExtensionStatement *>(path_stmts[i].get());
+        return ext ? dynamic_cast<LanceIndexParseData *>(ext->parse_data.get())
+                   : nullptr;
+      };
+      auto get_maint = [&](idx_t i) -> LanceMaintenanceParseData * {
+        auto *ext = dynamic_cast<ExtensionStatement *>(path_stmts[i].get());
+        return ext ? dynamic_cast<LanceMaintenanceParseData *>(
+                         ext->parse_data.get())
+                   : nullptr;
+      };
+      auto *d0 = get_idx(0);
+      auto *d1 = get_idx(1);
+      auto *d2 = get_idx(2);
+      auto *d3 = get_maint(3);
+      auto *d4 = get_maint(4);
+      auto *d5 = get_maint(5);
+      auto *d6 = get_maint(6);
+      auto *d7 = get_maint(7);
+      Check(d0 && d0->target.is_path &&
+                d0->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements CREATE INDEX preserves path target");
+      Check(d1 && d1->target.is_path &&
+                d1->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements DROP INDEX preserves path target");
+      Check(d2 && d2->target.is_path &&
+                d2->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements SHOW INDEXES handles SETTING_NAME + path");
+      Check(d3 && d3->target.is_path &&
+                d3->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements SHOW MAINTENANCE handles SETTING_NAME + path");
+      Check(d4 && d4->target.is_path &&
+                d4->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements VACUUM LANCE handles TABLE_NAME + path");
+      Check(d5 && d5->target.is_path &&
+                d5->target.dataset_uri == "/tmp/ds.lance",
+            "ExtractStatements ALTER TABLE UNSET AUTO_CLEANUP preserves path");
+      Check(d6 && d6->kind == LanceMaintenanceStmtKind::CHANGE_REF &&
+                !d6->change.branch && !d6->change.create &&
+                d6->change.name == "v1",
+            "ExtractStatements ALTER TABLE DROP TAG handles COLUMN_NAME");
+      Check(d7 && d7->kind == LanceMaintenanceStmtKind::CHANGE_REF &&
+                d7->change.branch && !d7->change.create &&
+                d7->change.name == "b1",
+            "ExtractStatements ALTER TABLE DROP BRANCH handles COLUMN_NAME");
+    }
+  }
+
+  // Compare with an unmodified DuckDB instance. A blacklist of extension
+  // error messages misses new diagnostics and does not check the error
+  // location.
+  DuckDB native_db(nullptr);
+  Connection native(native_db);
+  auto parse_error = [](Connection &connection, const string &sql) -> string {
+    try {
+      connection.ExtractStatements(sql);
+    } catch (const std::exception &ex) {
+      ErrorData error(ex);
+      if (error.Type() != ExceptionType::PARSER) {
+        throw;
+      }
+      return error.RawMessage();
+    }
+    return "";
+  };
+  auto expect_native_error = [&](const string &sql, const char *label) {
+    const auto expected = parse_error(native, sql);
+    Check(!expected.empty() && expected == parse_error(con, sql), label);
+  };
+  expect_native_error("ALTER TABLE t DROP tag CASCAD;",
+                      "DROP tag keeps native error for misspelled CASCADE");
+  expect_native_error("ALTER TABLE t DROP branch, ADD COLUM x INT;",
+                      "DROP branch keeps native error in a later action");
+  expect_native_error("ALTER TABLE t DROP tag, ADD COLUM x INT;",
+                      "DROP tag keeps native error in a later action");
+  for (const auto &name : {"tag", "branch"}) {
+    auto sql = string("ALTER TABLE t DROP ") + name + ";";
+    const auto original = native.ExtractStatements(sql);
+    const auto actual = con.ExtractStatements(sql);
+    Check(original.size() == 1 && actual.size() == 1 &&
+              original[0]->type == StatementType::ALTER_STATEMENT &&
+              actual[0]->type == original[0]->type,
+          sql.c_str());
+  }
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE t DROP TAG ''"),
+                      "expected a non-empty tag name",
+                      "DROP TAG with empty literal keeps Lance diagnostic");
+  ExpectErrorContains(ParseMaintSql("ALTER TABLE t DROP BRANCH ''"),
+                      "expected a non-empty branch name",
+                      "DROP BRANCH with empty literal keeps Lance diagnostic");
+  expect_native_error(
+      "ALTER TABLE foo ADD COLUM bar INT;",
+      "ExtractStatements does not hijack native ALTER TABLE syntax error");
+  expect_native_error(
+      "DROP INDEX on;",
+      "ExtractStatements does not hijack bare native DROP INDEX on");
+  expect_native_error(
+      string("DROP INDEX \"a") + '\0' + "b\" BAD;",
+      "ExtractStatements does not hijack native DROP INDEX NUL without ON");
+}
+
 } // namespace
 
 int main() {
   TestIndexStatements();
   TestMaintenanceStatements();
   TestJsonAndHelpers();
+  TestEndToEndMultiStatementPeeling();
   if (g_failures > 0) {
     std::printf("FAILED: %d check(s)\n", g_failures);
     return 1;

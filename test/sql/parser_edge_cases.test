@@ -155,3 +155,35 @@ sales-vec-idx	IVF_HNSW_SQ	vec	8	<REGEX>:.*"lance\.hnsw\.prefetch_distance":"none
 
 statement ok
 DETACH pns;
+
+# Unrelated native DuckDB ALTER TABLE syntax errors must NOT be hijacked by Lance maintenance parser.
+statement ok
+CREATE TEMP TABLE native_tbl (x INT, tag INT, branch INT);
+
+statement error
+ALTER TABLE native_tbl ADD COLUM y INT;
+----
+Parser Error: syntax error
+
+# DROP COLUMN can omit COLUMN. Keep native diagnostics even when a column
+# name looks like a Lance reference action.
+statement error
+ALTER TABLE native_tbl DROP tag CASCAD;
+----
+syntax error at or near "CASCAD"
+
+statement error
+ALTER TABLE native_tbl DROP branch, ADD COLUM y INT;
+----
+syntax error at or near "INT"
+
+statement ok
+ALTER TABLE native_tbl DROP tag;
+
+statement ok
+ALTER TABLE native_tbl DROP branch;
+
+query I
+SELECT count(*) FROM native_tbl;
+----
+0
