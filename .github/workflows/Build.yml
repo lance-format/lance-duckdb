@@ -69,6 +69,9 @@ jobs:
         run: |
           GEN=ninja make release -j 4
 
+      - name: Check Lance parser rules and DuckDB fallback
+        run: cmake --build build/release --target lance_parser_tests --parallel 4
+
       - name: Check direct search on managed REST tables
         run: python3 test/scripts/check_direct_search_rest.py --library build/release/src/libduckdb.so
 

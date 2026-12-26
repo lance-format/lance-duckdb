@@ -1,0 +1,189 @@
+# name: test/sql/parser_edge_cases.test
+# description: Unified SimpleToken parser edge cases for index and maintenance DDL
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (
+  SELECT
+    i::BIGINT AS id,
+    i * 10 AS "select",
+    {'literal.dot': i + 1, 'a,b': i + 2, 'a)b': i + 3, 'a"b': i + 4, 'a`b': i + 5} AS meta
+  FROM range(8) r(i)
+) TO '{TEST_DIR}/parser_edge.lance' (FORMAT lance, mode 'overwrite');
+
+# Double-quoted index names (special chars, reserved keyword, escaped quote)
+# and double-quoted column names (reserved keyword, comma, paren, quote, dot, mixed backtick).
+statement ok
+CREATE INDEX /* inline comment */ "my-idx" ON '{TEST_DIR}/parser_edge.lance' ("select")
+USING BTREE;
+
+statement ok
+CREATE INDEX "select" ON '{TEST_DIR}/parser_edge.lance' (meta."a,b")
+USING BTREE;
+
+statement ok
+CREATE INDEX "idx""quote" ON '{TEST_DIR}/parser_edge.lance' (meta."a)b")
+USING BTREE;
+
+statement ok
+CREATE INDEX "mixed-idx" ON '{TEST_DIR}/parser_edge.lance' (meta.`a``b`)
+USING BTREE;
+
+statement ok
+CREATE INDEX "dq-quote-col" ON '{TEST_DIR}/parser_edge.lance' (meta."a""b")
+USING BTREE;
+
+statement ok
+CREATE INDEX "dot-col" ON '{TEST_DIR}/parser_edge.lance' (meta."literal.dot")
+USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/parser_edge.lance';
+----
+dot-col	BTree	meta.`literal.dot`	8	<REGEX>:.*|NULL
+dq-quote-col	BTree	meta.`a"b`	8	<REGEX>:.*|NULL
+idx"quote	BTree	meta.`a)b`	8	<REGEX>:.*|NULL
+mixed-idx	BTree	meta.`a``b`	8	<REGEX>:.*|NULL
+my-idx	BTree	select	8	<REGEX>:.*|NULL
+select	BTree	meta.`a,b`	8	<REGEX>:.*|NULL
+
+# Quoted index name in ALTER INDEX ... OPTIMIZE with case-insensitive & quoted WITH keys.
+# Use a non-default mode so dropping the option fails the assertion.
+query TTT
+ALTER INDEX "my-idx" ON '{TEST_DIR}/parser_edge.lance'
+OPTIMIZE WITH ("MODE" = 'auto');
+----
+optimize_index	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"index_name":"my-idx".*"mode":"auto".*\}
+
+# Case-insensitive WITH keys in OPTIMIZE and duplicate key rejection across maintenance DDL.
+query TTT
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  TARGET_ROWS_PER_FRAGMENT = 1024,
+  MAX_OVERLAYS_PER_FRAGMENT = NULL
+);
+----
+compact	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"fragments_removed".*\}
+
+statement error
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  num_threads = 1,
+  NUM_THREADS = 2
+);
+----
+Duplicate option "NUM_THREADS" in WITH clause
+
+statement error
+OPTIMIZE WITH (num_threads = 1);
+----
+expected dataset path or table identifier
+
+statement error
+OPTIMIZE a. WITH (num_threads = 1);
+----
+expected dataset path or table identifier
+
+# Quoted index name in DROP INDEX, plus multi-statement batch.
+statement ok
+DROP INDEX "my-idx" ON '{TEST_DIR}/parser_edge.lance';
+DROP INDEX IF EXISTS "idx""quote" ON '{TEST_DIR}/parser_edge.lance';
+SELECT 1;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/parser_edge.lance';
+----
+dot-col	BTree	meta.`literal.dot`	8	<REGEX>:.*|NULL
+dq-quote-col	BTree	meta.`a"b`	8	<REGEX>:.*|NULL
+mixed-idx	BTree	meta.`a``b`	8	<REGEX>:.*|NULL
+select	BTree	meta.`a,b`	8	<REGEX>:.*|NULL
+
+# Attached table with reserved post-dot schema/table name (`order`) and comments.
+statement ok
+ATTACH '{TEST_DIR}/parser_ns' AS pns (TYPE LANCE);
+
+statement ok
+CREATE TABLE pns.main."order" AS SELECT 1::BIGINT AS id, 'hello' AS "a,b";
+
+statement ok
+CREATE INDEX "order-idx" ON pns.main.order ("a,b") USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON pns.main.order;
+----
+order-idx	BTree	`a,b`	1	<REGEX>:.*|NULL
+
+query TTT
+ALTER INDEX "order-idx" ON pns.main.order OPTIMIZE WITH (mode = 'append');
+----
+optimize_index	{TEST_DIR}/parser_ns/order.lance	<REGEX>:\{.*"index_name":"order-idx".*\}
+
+statement ok
+DROP INDEX "order-idx" ON pns.main.order;
+
+# Post-dot reserved table name (`order`) on ref DDL (BRANCH & TAG).
+statement ok
+ALTER TABLE pns.main.order CREATE BRANCH 'order-branch';
+
+statement ok
+ALTER TABLE pns.main.order CREATE TAG 'order-tag' AT VERSION 1;
+
+statement ok
+ALTER TABLE pns.main.order DROP TAG 'order-tag';
+
+statement ok
+ALTER TABLE pns.main.order DROP BRANCH 'order-branch';
+
+# Quoted dotted table + table-qualified quoted special-char column + quoted hyphenated index type.
+statement ok
+CREATE TABLE pns.main."sales.q1" AS
+SELECT i::BIGINT AS id, ('v' || i::VARCHAR) AS "a,b", [i::FLOAT, (i + 1)::FLOAT]::FLOAT[2] AS vec
+FROM range(8) r(i);
+
+statement ok
+CREATE INDEX "sales-col-idx" ON pns.main."sales.q1" ("sales.q1"."a,b") USING "BTREE";
+
+statement ok
+CREATE INDEX "sales-vec-idx" ON pns.main."sales.q1" (vec)
+USING "IVF-HNSW-SQ" WITH (num_partitions = 1, hnsw_prefetch_distance = NULL);
+
+query TTTIT
+SHOW INDEXES ON pns.main."sales.q1";
+----
+sales-col-idx	BTree	`a,b`	8	<REGEX>:.*|NULL
+sales-vec-idx	IVF_HNSW_SQ	vec	8	<REGEX>:.*"lance\.hnsw\.prefetch_distance":"none".*
+
+statement ok
+DETACH pns;
+
+# Unrelated native DuckDB ALTER TABLE syntax errors must NOT be hijacked by Lance maintenance parser.
+statement ok
+CREATE TEMP TABLE native_tbl (x INT, tag INT, branch INT);
+
+statement error
+ALTER TABLE native_tbl ADD COLUM y INT;
+----
+Parser Error: syntax error
+
+# DROP COLUMN can omit COLUMN. Keep native diagnostics even when a column
+# name looks like a Lance reference action.
+statement error
+ALTER TABLE native_tbl DROP tag CASCAD;
+----
+syntax error at or near "CASCAD"
+
+statement error
+ALTER TABLE native_tbl DROP branch, ADD COLUM y INT;
+----
+syntax error at or near "INT"
+
+statement ok
+ALTER TABLE native_tbl DROP tag;
+
+statement ok
+ALTER TABLE native_tbl DROP branch;
+
+query I
+SELECT count(*) FROM native_tbl;
+----
+0
