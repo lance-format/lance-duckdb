@@ -89,6 +89,31 @@ struct LanceParsedTarget {
   }
 };
 
+enum class LanceWithValueKind : uint8_t {
+  STRING_LITERAL,
+  NUMBER,
+  BOOLEAN,
+  NULL_LITERAL,
+  BARE_WORD,
+  LIST,
+};
+
+struct LanceWithValue {
+  LanceWithValueKind kind = LanceWithValueKind::BARE_WORD;
+  // Decoded string literal, RFC 8259 normalized number, "true"/"false",
+  // or unquoted bare word.
+  string text;
+  // Original spelling (e.g. "NULL", "+1", "1_000") for strict validators.
+  string raw_text;
+  // Flat 1-level items populated when kind == LIST.
+  vector<LanceWithValue> list_items;
+};
+
+struct LanceWithOption {
+  string key_lower;
+  LanceWithValue value;
+};
+
 // Reusable token-stream cursor over DuckDB 2.0's PEG SimpleToken view.
 class LanceTokenStream {
 public:
@@ -136,6 +161,7 @@ public:
   bool ScanTargetWithDeferredError(
       LanceParsedTarget &out_target, string &out_target_error,
       bool (*stop_after_dot)(const LanceTokenStream &) = nullptr);
+  bool ParseWithClause(vector<LanceWithOption> &out_options, string &out_error);
 
   static ParserExtensionParseResult MakeNoMatch();
   static ParserExtensionParseResult MakeError(string error);
@@ -162,5 +188,14 @@ DispatchLanceStatementRules(const vector<SimpleToken> &tokens,
 string FormatLanceFieldPath(const vector<string> &segments);
 string EscapeLanceJsonString(const string &value);
 string QuoteSqlIdentifier(const string &identifier);
+
+// Shared WITH option encoder helpers.
+bool AppendLanceJsonOption(string &json, bool &first, const string &key,
+                           const LanceWithValue &val, bool null_as_json_null,
+                           string &out_error);
+bool TryFormatUint64ListOption(const LanceWithValue &val,
+                               const char *type_error, string &out_json,
+                               string &out_error);
+bool TryParsePositiveInt64Option(const LanceWithValue &val, int64_t &out_value);
 
 } // namespace duckdb

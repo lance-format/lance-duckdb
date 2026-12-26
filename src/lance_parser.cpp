@@ -103,6 +103,30 @@ bool DecodeDoubledDelimited(const string &raw, char delimiter,
   return true;
 }
 
+bool TryParseStrictUInt64Text(const string &text, uint64_t &out_value) {
+  out_value = 0;
+  if (text.empty()) {
+    return false;
+  }
+  if (text.size() > 1 && text[0] == '0') {
+    return false;
+  }
+  constexpr uint64_t MAX_U64 = std::numeric_limits<uint64_t>::max();
+  uint64_t acc = 0;
+  for (char c : text) {
+    if (!IsAsciiDigit(c)) {
+      return false;
+    }
+    uint64_t digit = static_cast<uint64_t>(c - '0');
+    if (acc > (MAX_U64 - digit) / 10ULL) {
+      return false;
+    }
+    acc = acc * 10ULL + digit;
+  }
+  out_value = acc;
+  return true;
+}
+
 bool TryParseStrictInt64Text(const string &text, int64_t &out_value) {
   out_value = 0;
   if (text.empty()) {
@@ -140,6 +164,96 @@ bool TryParseStrictInt64Text(const string &text, int64_t &out_value) {
     out_value = static_cast<int64_t>(acc);
   }
   return true;
+}
+
+bool ValidateRfc8259JsonNumber(const string &num) {
+  if (num.empty()) {
+    return false;
+  }
+  idx_t i = 0;
+  if (num[i] == '-') {
+    i++;
+    if (i >= num.size()) {
+      return false;
+    }
+  }
+  if (num[i] == '0') {
+    i++;
+  } else if (num[i] >= '1' && num[i] <= '9') {
+    i++;
+    while (i < num.size() && IsAsciiDigit(num[i])) {
+      i++;
+    }
+  } else {
+    return false;
+  }
+  if (i < num.size() && num[i] == '.') {
+    i++;
+    if (i >= num.size() || !IsAsciiDigit(num[i])) {
+      return false;
+    }
+    while (i < num.size() && IsAsciiDigit(num[i])) {
+      i++;
+    }
+  }
+  if (i < num.size() && (num[i] == 'e' || num[i] == 'E')) {
+    i++;
+    if (i < num.size() && (num[i] == '+' || num[i] == '-')) {
+      i++;
+    }
+    if (i >= num.size() || !IsAsciiDigit(num[i])) {
+      return false;
+    }
+    while (i < num.size() && IsAsciiDigit(num[i])) {
+      i++;
+    }
+  }
+  return i == num.size();
+}
+
+bool NormalizeJsonNumber(char sign, const string &raw_token, string &out_json) {
+  out_json.clear();
+  if (raw_token.empty() || ContainsNul(raw_token)) {
+    return false;
+  }
+  // Strip digit separators only when strictly between two ASCII digits.
+  string cleaned;
+  cleaned.reserve(raw_token.size() + 3);
+  for (idx_t i = 0; i < raw_token.size(); i++) {
+    char c = raw_token[i];
+    if (c == '_') {
+      if (i == 0 || i + 1 >= raw_token.size() ||
+          !IsAsciiDigit(raw_token[i - 1]) || !IsAsciiDigit(raw_token[i + 1])) {
+        return false;
+      }
+      continue;
+    }
+    cleaned.push_back(c);
+  }
+  if (cleaned.empty()) {
+    return false;
+  }
+  // Normalize leading decimal (.5 -> 0.5), guarding against "." or ".e5".
+  if (cleaned.size() >= 2 && cleaned[0] == '.' && IsAsciiDigit(cleaned[1])) {
+    cleaned.insert(cleaned.begin(), '0');
+  }
+  // Normalize trailing decimal before end or exponent (1. -> 1.0, 1.e5 ->
+  // 1.0e5).
+  string with_frac;
+  with_frac.reserve(cleaned.size() + 2);
+  for (idx_t i = 0; i < cleaned.size(); i++) {
+    char c = cleaned[i];
+    with_frac.push_back(c);
+    if (c == '.' && (i + 1 == cleaned.size() || cleaned[i + 1] == 'e' ||
+                     cleaned[i + 1] == 'E')) {
+      with_frac.push_back('0');
+    }
+  }
+  if (sign == '-') {
+    out_json.push_back('-');
+  }
+  out_json += with_frac;
+  return ValidateRfc8259JsonNumber(out_json);
 }
 
 bool ParseTableSegment(LanceTokenStream &ts, bool is_first_segment,
@@ -191,6 +305,108 @@ bool ParseTableSegment(LanceTokenStream &ts, bool is_first_segment,
   out_raw_token = tok.text;
   ts.Advance();
   return true;
+}
+
+bool ParseSingleWithScalar(LanceTokenStream &ts, LanceWithValue &out_val,
+                           string &out_error) {
+  out_val = LanceWithValue{};
+  if (ts.AtEnd()) {
+    out_error = "WITH (...) entry value cannot be empty";
+    return false;
+  }
+  const auto &tok = ts.Peek();
+  if (ContainsNul(tok.text)) {
+    out_error = "WITH (...) values cannot contain NUL bytes";
+    return false;
+  }
+  if (IsStringLiteralToken(tok)) {
+    string decoded;
+    if (!ts.ParseStringLiteral(decoded, out_error)) {
+      out_error = "WITH string values must be single-quoted string literals";
+      return false;
+    }
+    out_val.kind = LanceWithValueKind::STRING_LITERAL;
+    out_val.text = std::move(decoded);
+    out_val.raw_text = tok.text;
+    return true;
+  }
+  const bool has_sign = ts.PeekOperator("+") || ts.PeekOperator("-");
+  if (has_sign || tok.type == TokenType::NUMBER_LITERAL) {
+    const char sign = has_sign ? ts.Advance().text[0] : '\0';
+    if (ts.AtEnd() || ts.Peek().type != TokenType::NUMBER_LITERAL ||
+        !NormalizeJsonNumber(sign, ts.Peek().text, out_val.text)) {
+      out_error = "invalid numeric literal in WITH clause";
+      return false;
+    }
+    out_val.kind = LanceWithValueKind::NUMBER;
+    const auto &number = ts.Advance().text;
+    out_val.raw_text = has_sign ? string(1, sign) + number : number;
+    return true;
+  }
+  if (IsUnquotedWord(tok) && tok.text.front() != '$') {
+    auto lowered = StringUtil::Lower(tok.text);
+    if (lowered == "true" || lowered == "false") {
+      out_val.kind = LanceWithValueKind::BOOLEAN;
+      out_val.text = std::move(lowered);
+    } else if (lowered == "null") {
+      out_val.kind = LanceWithValueKind::NULL_LITERAL;
+      out_val.text = "null";
+    } else {
+      out_val.kind = LanceWithValueKind::BARE_WORD;
+      out_val.text = tok.text;
+    }
+    out_val.raw_text = ts.Advance().text;
+    return true;
+  }
+  out_error = "invalid value in WITH clause";
+  return false;
+}
+
+bool ParseWithValue(LanceTokenStream &ts, LanceWithValue &out_val,
+                    string &out_error) {
+  if (ts.PeekOperator("[")) {
+    ts.Advance();
+    out_val = LanceWithValue{};
+    out_val.kind = LanceWithValueKind::LIST;
+    if (ts.MatchOperator("]")) {
+      return true;
+    }
+    while (true) {
+      if (ts.AtEnd()) {
+        out_error = "failed to parse list in WITH clause: missing closing ']'";
+        return false;
+      }
+      if (ts.PeekOperator("]")) {
+        out_error =
+            "failed to parse list in WITH clause: unexpected trailing comma";
+        return false;
+      }
+      if (ts.PeekOperator(",")) {
+        out_error = "failed to parse list in WITH clause: unexpected comma";
+        return false;
+      }
+      if (ts.PeekOperator("[")) {
+        out_error = "failed to parse list in WITH clause: nested lists are not "
+                    "supported";
+        return false;
+      }
+      LanceWithValue item;
+      if (!ParseSingleWithScalar(ts, item, out_error)) {
+        out_error = "failed to parse list in WITH clause: " + out_error;
+        return false;
+      }
+      out_val.list_items.push_back(std::move(item));
+      if (ts.MatchOperator(",")) {
+        continue;
+      }
+      if (ts.MatchOperator("]")) {
+        return true;
+      }
+      out_error = "failed to parse list in WITH clause: expected ',' or ']'";
+      return false;
+    }
+  }
+  return ParseSingleWithScalar(ts, out_val, out_error);
 }
 
 } // namespace
@@ -448,6 +664,77 @@ bool LanceTokenStream::ScanTargetWithDeferredError(
   return true;
 }
 
+bool LanceTokenStream::ParseWithClause(vector<LanceWithOption> &out_options,
+                                       string &out_error) {
+  out_options.clear();
+  out_error.clear();
+  if (AtEnd()) {
+    return true;
+  }
+
+  MatchKeyword("with");
+  if (!MatchOperator("(")) {
+    out_error = "WITH clause must be a parenthesized key=value list";
+    return false;
+  }
+
+  if (!MatchOperator(")")) {
+    case_insensitive_set_t seen_keys;
+    while (true) {
+      if (AtEnd()) {
+        out_error = "WITH clause must be a parenthesized key=value list";
+        return false;
+      }
+      if (PeekOperator(")") || PeekOperator(",")) {
+        out_error = "WITH (...) entries must be key=value";
+        return false;
+      }
+      string raw_key;
+      if (!ParseIdentifier(raw_key, out_error, /*allow_backtick=*/false)) {
+        if (out_error.empty()) {
+          out_error = "WITH (...) entry key cannot be empty";
+        }
+        return false;
+      }
+      if (!MatchOperator("=")) {
+        out_error = "WITH (...) entries must be key=value";
+        return false;
+      }
+      if (!seen_keys.insert(raw_key).second) {
+        out_error = "Duplicate option \"" + raw_key + "\" in WITH clause";
+        return false;
+      }
+      LanceWithValue val;
+      if (!ParseWithValue(*this, val, out_error)) {
+        return false;
+      }
+      LanceWithOption option;
+      option.key_lower = StringUtil::Lower(raw_key);
+      option.value = std::move(val);
+      out_options.push_back(std::move(option));
+
+      if (MatchOperator(",")) {
+        if (AtEnd() || PeekOperator(")")) {
+          out_error = "WITH (...) entries must be key=value";
+          return false;
+        }
+        continue;
+      }
+      if (MatchOperator(")")) {
+        break;
+      }
+      out_error = "WITH clause must be a parenthesized key=value list";
+      return false;
+    }
+  }
+
+  if (!AtEnd()) {
+    out_error = "unexpected trailing tokens after WITH (...)";
+    return false;
+  }
+  return true;
+}
+
 ParserExtensionParseResult LanceTokenStream::MakeNoMatch() {
   ParserExtensionParseResult res;
   res.consumed_tokens = 0;
@@ -610,6 +897,91 @@ string QuoteSqlIdentifier(const string &identifier) {
   }
   out.push_back('"');
   return out;
+}
+
+// --- Shared WITH Option Encoder Helpers ---
+
+bool AppendLanceJsonOption(string &json, bool &first, const string &key,
+                           const LanceWithValue &val, bool null_as_json_null,
+                           string &out_error) {
+  if (val.kind == LanceWithValueKind::LIST) {
+    out_error = "WITH option \"" + key + "\" does not accept a list value";
+    return false;
+  }
+  if (!first) {
+    json += ",";
+  }
+  first = false;
+  json += "\"";
+  json += EscapeLanceJsonString(key);
+  json += "\":";
+
+  switch (val.kind) {
+  case LanceWithValueKind::STRING_LITERAL:
+  case LanceWithValueKind::BARE_WORD:
+    json += "\"";
+    json += EscapeLanceJsonString(val.text);
+    json += "\"";
+    return true;
+  case LanceWithValueKind::NUMBER:
+  case LanceWithValueKind::BOOLEAN:
+    json += val.text;
+    return true;
+  case LanceWithValueKind::NULL_LITERAL:
+    if (null_as_json_null) {
+      json += "null";
+    } else {
+      json += "\"";
+      json += EscapeLanceJsonString(val.raw_text);
+      json += "\"";
+    }
+    return true;
+  case LanceWithValueKind::LIST:
+    break;
+  }
+  out_error = "unsupported WITH option value";
+  return false;
+}
+
+bool TryFormatUint64ListOption(const LanceWithValue &val,
+                               const char *type_error, string &out_json,
+                               string &out_error) {
+  out_json.clear();
+  if (val.kind != LanceWithValueKind::LIST) {
+    out_error = type_error;
+    return false;
+  }
+  string json = "[";
+  for (idx_t i = 0; i < val.list_items.size(); i++) {
+    const auto &item = val.list_items[i];
+    uint64_t parsed = 0;
+    if (item.kind != LanceWithValueKind::NUMBER ||
+        !TryParseStrictUInt64Text(item.raw_text, parsed)) {
+      out_error = type_error;
+      return false;
+    }
+    if (i > 0) {
+      json += ",";
+    }
+    json += to_string(parsed);
+  }
+  json += "]";
+  out_json = std::move(json);
+  return true;
+}
+
+bool TryParsePositiveInt64Option(const LanceWithValue &val,
+                                 int64_t &out_value) {
+  out_value = 0;
+  if (val.kind != LanceWithValueKind::NUMBER) {
+    return false;
+  }
+  int64_t parsed = 0;
+  if (!TryParseStrictInt64Text(val.raw_text, parsed) || parsed <= 0) {
+    return false;
+  }
+  out_value = parsed;
+  return true;
 }
 
 } // namespace duckdb
