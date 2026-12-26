@@ -29,173 +29,13 @@
 #include "lance_table_entry.hpp"
 #include "lance_write_fence.hpp"
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstring>
 #include <mutex>
 
 namespace duckdb {
 
 // --- Utilities ---
-
-static bool IsSpace(char c) {
-  return std::isspace(static_cast<unsigned char>(c)) != 0;
-}
-
-static string TrimCopy(string s) {
-  StringUtil::Trim(s);
-  return s;
-}
-
-static string TrimTrailingSemicolons(string s) {
-  StringUtil::Trim(s);
-  while (!s.empty() && s.back() == ';') {
-    s.pop_back();
-    StringUtil::Trim(s);
-  }
-  return s;
-}
-
-static bool HasKeywordPrefix(const string &lower, const char *keyword) {
-  auto kw_len = strlen(keyword);
-  if (lower.size() < kw_len) {
-    return false;
-  }
-  if (lower.compare(0, kw_len, keyword) != 0) {
-    return false;
-  }
-  if (lower.size() == kw_len) {
-    return true;
-  }
-  return IsSpace(lower[kw_len]);
-}
-
-static bool ConsumeKeyword(string &sql, const string &keyword) {
-  auto trimmed = TrimCopy(sql);
-  auto lower = StringUtil::Lower(trimmed);
-  if (!HasKeywordPrefix(lower, keyword.c_str())) {
-    return false;
-  }
-  sql = TrimCopy(trimmed.substr(keyword.size()));
-  return true;
-}
-
-static vector<string>
-StripMatchingColumnQualifier(const vector<string> &column_names,
-                             const vector<string> &table_qualifier) {
-  if (column_names.size() <= 1 || table_qualifier.empty()) {
-    return column_names;
-  }
-
-  auto max_prefix =
-      std::min<idx_t>(column_names.size() - 1, table_qualifier.size());
-  for (idx_t prefix_len = max_prefix; prefix_len > 0; prefix_len--) {
-    auto qualifier_offset = table_qualifier.size() - prefix_len;
-    bool matches = true;
-    for (idx_t i = 0; i < prefix_len; i++) {
-      if (!StringUtil::CIEquals(column_names[i],
-                                table_qualifier[qualifier_offset + i])) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      return vector<string>(column_names.begin() + prefix_len,
-                            column_names.end());
-    }
-  }
-
-  return column_names;
-}
-
-static bool TryParseLanceFieldPathSegments(const string &path,
-                                           vector<string> &out_segments) {
-  out_segments.clear();
-  auto s = TrimCopy(path);
-  if (s.empty()) {
-    return false;
-  }
-
-  idx_t i = 0;
-  while (i < s.size()) {
-    string segment;
-    // Support both Lance backtick-quoted segments and SQL double-quoted
-    // identifiers (each doubled to escape).
-    if (s[i] == '`' || s[i] == '"') {
-      const auto quote = s[i];
-      i++;
-      bool closed = false;
-      while (i < s.size()) {
-        auto c = s[i];
-        if (c == quote) {
-          if (i + 1 < s.size() && s[i + 1] == quote) {
-            segment.push_back(quote);
-            i += 2;
-            continue;
-          }
-          i++;
-          closed = true;
-          break;
-        }
-        segment.push_back(c);
-        i++;
-      }
-      if (!closed) {
-        return false;
-      }
-    } else {
-      auto start = i;
-      while (i < s.size() && s[i] != '.') {
-        if (s[i] == '`' || s[i] == '"') {
-          return false;
-        }
-        i++;
-      }
-      segment = s.substr(start, i - start);
-    }
-
-    if (segment.empty()) {
-      return false;
-    }
-    out_segments.push_back(std::move(segment));
-
-    if (i == s.size()) {
-      return true;
-    }
-    if (s[i] != '.') {
-      return false;
-    }
-    i++;
-    if (i == s.size()) {
-      return false;
-    }
-  }
-
-  return !out_segments.empty();
-}
-
-static string NormalizeLanceFieldPath(const string &column) {
-  vector<string> segments;
-  if (!TryParseLanceFieldPathSegments(column, segments)) {
-    return column;
-  }
-  return FormatLanceFieldPath(segments);
-}
-
-static string NormalizeTableIndexColumnPath(const string &column,
-                                            const QualifiedName &table_name) {
-  vector<string> segments;
-  if (!TryParseLanceFieldPathSegments(column, segments)) {
-    return column;
-  }
-
-  vector<string> table_qualifier = {table_name.Catalog().GetIdentifierName(),
-                                    table_name.Schema().GetIdentifierName(),
-                                    table_name.Name().GetIdentifierName()};
-  return FormatLanceFieldPath(
-      StripMatchingColumnQualifier(segments, table_qualifier));
-}
 
 // DuckDB deduplicates case-insensitive column names, so the catalog name of a
 // column can differ from its Lance field. Resolve the leading segment by its
@@ -224,328 +64,6 @@ static string ResolveTableIndexColumnPath(const LanceTableEntry &table,
   }
   return FormatLanceFieldPath(
       ResolveTableIndexFieldSegments(table, std::move(segments)));
-}
-
-static bool StartsWithQuotedString(const string &sql) {
-  return !sql.empty() && sql[0] == '\'';
-}
-
-static bool TryParseSqlStringLiteral(const string &sql, string &out_value,
-                                     idx_t &out_consumed) {
-  out_value.clear();
-  out_consumed = 0;
-  if (sql.empty() || sql[0] != '\'') {
-    return false;
-  }
-  idx_t i = 1;
-  while (i < sql.size()) {
-    auto c = sql[i];
-    if (c == '\'') {
-      if (i + 1 < sql.size() && sql[i + 1] == '\'') {
-        out_value.push_back('\'');
-        i += 2;
-        continue;
-      }
-      out_consumed = i + 1;
-      return true;
-    }
-    out_value.push_back(c);
-    i++;
-  }
-  return false;
-}
-
-static bool TryParseParenList(const string &sql, vector<string> &out_items,
-                              idx_t &out_consumed) {
-  out_items.clear();
-  out_consumed = 0;
-  auto s = TrimCopy(sql);
-  if (s.empty() || s[0] != '(') {
-    return false;
-  }
-  idx_t i = 1;
-  idx_t start = i;
-  bool in_str = false;
-  bool in_backtick = false;
-  bool in_double_quote = false;
-  for (; i < s.size(); i++) {
-    auto c = s[i];
-    if (in_str) {
-      if (c == '\'') {
-        if (i + 1 < s.size() && s[i + 1] == '\'') {
-          i++;
-          continue;
-        }
-        in_str = false;
-      }
-      continue;
-    }
-    if (in_backtick) {
-      if (c == '`') {
-        if (i + 1 < s.size() && s[i + 1] == '`') {
-          i++;
-          continue;
-        }
-        in_backtick = false;
-      }
-      continue;
-    }
-    if (in_double_quote) {
-      if (c == '"') {
-        if (i + 1 < s.size() && s[i + 1] == '"') {
-          i++;
-          continue;
-        }
-        in_double_quote = false;
-      }
-      continue;
-    }
-    if (c == '\'') {
-      in_str = true;
-      continue;
-    }
-    if (c == '`') {
-      in_backtick = true;
-      continue;
-    }
-    if (c == '"') {
-      in_double_quote = true;
-      continue;
-    }
-    if (c == ',') {
-      auto part = TrimCopy(s.substr(start, i - start));
-      if (!part.empty()) {
-        out_items.push_back(part);
-      }
-      start = i + 1;
-      continue;
-    }
-    if (c == ')') {
-      auto part = TrimCopy(s.substr(start, i - start));
-      if (!part.empty()) {
-        out_items.push_back(part);
-      }
-      out_consumed = i + 1;
-      return true;
-    }
-  }
-  return false;
-}
-
-static string NormalizeIndexType(string t) {
-  StringUtil::Trim(t);
-  t = StringUtil::Upper(t);
-  t = StringUtil::Replace(t, "-", "_");
-  t = StringUtil::Replace(t, " ", "_");
-  return t;
-}
-
-static bool IsNumberLiteral(const string &s) {
-  if (s.empty()) {
-    return false;
-  }
-  idx_t i = 0;
-  if (s[i] == '-' || s[i] == '+') {
-    i++;
-  }
-  bool saw_digit = false;
-  bool saw_dot = false;
-  for (; i < s.size(); i++) {
-    auto c = s[i];
-    if (c >= '0' && c <= '9') {
-      saw_digit = true;
-      continue;
-    }
-    if (c == '.' && !saw_dot) {
-      saw_dot = true;
-      continue;
-    }
-    return false;
-  }
-  return saw_digit;
-}
-
-static bool TryParseWithBool(const string &raw_val, const char *key, bool &out,
-                             string &out_error) {
-  string val = raw_val;
-  // Honor a single-quoted literal (e.g. replace='true') like a bare token,
-  // matching the spellings the DuckDB-native ValueToBoolOrThrow accepts.
-  if (StartsWithQuotedString(val)) {
-    string lit;
-    idx_t lit_consumed = 0;
-    if (!TryParseSqlStringLiteral(val, lit, lit_consumed) ||
-        !TrimCopy(val.substr(lit_consumed)).empty()) {
-      out_error = string("WITH ") + key + " must be a boolean";
-      return false;
-    }
-    val = lit;
-  }
-  auto lowered = StringUtil::Lower(val);
-  if (lowered == "true" || lowered == "1") {
-    out = true;
-    return true;
-  }
-  if (lowered == "false" || lowered == "0") {
-    out = false;
-    return true;
-  }
-  out_error = string("WITH ") + key + " must be a boolean";
-  return false;
-}
-
-static bool TryBuildParamsJsonFromWithClause(const string &with_clause_sql,
-                                             bool &out_replace, bool &out_train,
-                                             bool &out_retrain,
-                                             string &out_params_json,
-                                             string &out_error) {
-  out_error.clear();
-  out_params_json.clear();
-  out_replace = false;
-  out_train = true;
-  out_retrain = false;
-
-  auto rest = TrimCopy(with_clause_sql);
-  if (rest.empty()) {
-    out_params_json.clear();
-    return true;
-  }
-
-  // Accept either "(...)" or "WITH (...)"
-  auto lower = StringUtil::Lower(rest);
-  if (HasKeywordPrefix(lower, "with")) {
-    rest = TrimCopy(rest.substr(strlen("with")));
-  }
-
-  vector<string> kvs;
-  idx_t consumed = 0;
-  if (!TryParseParenList(rest, kvs, consumed)) {
-    out_error = "WITH clause must be a parenthesized key=value list";
-    return false;
-  }
-  auto trailing = TrimCopy(rest.substr(consumed));
-  if (!trailing.empty()) {
-    out_error = "unexpected trailing tokens after WITH (...)";
-    return false;
-  }
-
-  bool has_raw_params_json = false;
-  string raw_params_json;
-  vector<pair<string, string>> passthrough;
-  case_insensitive_set_t seen_keys;
-  for (auto &kv : kvs) {
-    auto eq_pos = kv.find('=');
-    if (eq_pos == string::npos) {
-      out_error = "WITH (...) entries must be key=value";
-      return false;
-    }
-    auto key = TrimCopy(kv.substr(0, eq_pos));
-    auto val = TrimCopy(kv.substr(eq_pos + 1));
-    if (key.empty()) {
-      out_error = "WITH (...) entry key cannot be empty";
-      return false;
-    }
-    // Option names are case-insensitive, as in DuckDB's own WITH clauses, so a
-    // repeated name would silently drop one of its values.
-    if (!seen_keys.insert(key).second) {
-      out_error = "Duplicate option \"" + key + "\" in WITH clause";
-      return false;
-    }
-    auto key_lower = StringUtil::Lower(key);
-    if (key_lower == "replace") {
-      if (!TryParseWithBool(val, "replace", out_replace, out_error)) {
-        return false;
-      }
-      continue;
-    }
-    if (key_lower == "train") {
-      if (!TryParseWithBool(val, "train", out_train, out_error)) {
-        return false;
-      }
-      continue;
-    }
-    if (key_lower == "retrain") {
-      if (!TryParseWithBool(val, "retrain", out_retrain, out_error)) {
-        return false;
-      }
-      continue;
-    }
-    if (key_lower == "params") {
-      if (StartsWithQuotedString(val)) {
-        string lit;
-        idx_t lit_consumed = 0;
-        if (!TryParseSqlStringLiteral(val, lit, lit_consumed) ||
-            TrimCopy(val.substr(lit_consumed)) != "") {
-          out_error = "WITH params must be a single-quoted string literal";
-          return false;
-        }
-        raw_params_json = std::move(lit);
-        has_raw_params_json = true;
-      } else {
-        out_error = "WITH params must be a single-quoted string literal";
-        return false;
-      }
-      continue;
-    }
-    // Lance option names are lower-case.
-    passthrough.emplace_back(std::move(key_lower), std::move(val));
-  }
-
-  if (has_raw_params_json) {
-    // A raw `params` JSON is the complete parameter set. Silently dropping any
-    // sibling index options (e.g. metric_type) would build a different index
-    // than the user asked for, so reject the combination instead.
-    if (!passthrough.empty()) {
-      out_error = "WITH params cannot be combined with other index options";
-      return false;
-    }
-    out_params_json = raw_params_json;
-    return true;
-  }
-
-  // Build a minimal JSON object from the remaining options.
-  string json = "{";
-  bool first = true;
-  for (auto &kv : passthrough) {
-    if (!first) {
-      json += ",";
-    }
-    first = false;
-    json += "\"";
-    json += EscapeLanceJsonString(kv.first);
-    json += "\":";
-
-    auto v = kv.second;
-    if (StartsWithQuotedString(v)) {
-      string lit;
-      idx_t lit_consumed = 0;
-      if (!TryParseSqlStringLiteral(v, lit, lit_consumed) ||
-          TrimCopy(v.substr(lit_consumed)) != "") {
-        out_error = "WITH string values must be single-quoted string literals";
-        return false;
-      }
-      json += "\"";
-      json += EscapeLanceJsonString(lit);
-      json += "\"";
-    } else {
-      auto v_lower = StringUtil::Lower(v);
-      if (v_lower == "true" || v_lower == "false") {
-        json += v_lower;
-      } else if (IsNumberLiteral(v)) {
-        json += v;
-      } else {
-        json += "\"";
-        json += EscapeLanceJsonString(v);
-        json += "\"";
-      }
-    }
-  }
-  json += "}";
-  if (json == "{}") {
-    out_params_json.clear();
-  } else {
-    out_params_json = json;
-  }
-  return true;
 }
 
 static bool ValueToBoolOrThrow(const Value &value, const string &key) {
@@ -1070,7 +588,7 @@ LanceCreateIndexBind(ClientContext &, TableFunctionBindInput &input,
   columns.push_back(std::move(column));
   return make_uniq<LanceIndexDdlBindData>(
       std::move(dataset_uri), std::move(index_name), std::move(columns),
-      NormalizeIndexType(std::move(index_type)), std::move(params_json),
+      NormalizeLanceIndexType(std::move(index_type)), std::move(params_json),
       replace, train, if_clause);
 }
 
@@ -1122,7 +640,7 @@ LanceCreateIndexTableBind(ClientContext &context, TableFunctionBindInput &input,
   return make_uniq<LanceIndexDdlBindData>(
       std::move(catalog), std::move(schema), std::move(table),
       std::move(index_name), std::move(columns),
-      NormalizeIndexType(std::move(index_type)), std::move(params_json),
+      NormalizeLanceIndexType(std::move(index_type)), std::move(params_json),
       replace, train, if_clause);
 }
 
@@ -1485,7 +1003,7 @@ static PhysicalOperator &LanceBtreeCreatePlan(PlanIndexInput &input) {
   }
 
   auto column = GetSingleColumnNameOrThrow(*op.info, *lance_table);
-  auto index_type = NormalizeIndexType(op.info->index_type);
+  auto index_type = NormalizeLanceIndexType(op.info->index_type);
 
   bool replace = false;
   bool train = true;
@@ -1504,268 +1022,6 @@ static PhysicalOperator &LanceBtreeCreatePlan(PlanIndexInput &input) {
 
 // --- Parser extension ---
 
-enum class LanceIndexStmtKind : uint8_t { Create = 0, Drop = 1, Show = 2 };
-
-struct LanceIndexParseData final : public ParserExtensionParseData {
-  explicit LanceIndexParseData(LanceIndexStmtKind kind_p) : kind(kind_p) {}
-
-  LanceIndexStmtKind kind;
-
-  string index_name;
-  string target_sql;
-  bool target_is_path = false;
-  string dataset_uri;
-
-  vector<string> columns;
-  string index_type;
-  string params_json;
-  bool replace = false;
-  bool train = true;
-  // IF NOT EXISTS on CREATE INDEX, IF EXISTS on DROP INDEX.
-  bool if_clause = false;
-
-  unique_ptr<ParserExtensionParseData> Copy() const override {
-    auto out = make_uniq<LanceIndexParseData>(kind);
-    out->index_name = index_name;
-    out->target_sql = target_sql;
-    out->target_is_path = target_is_path;
-    out->dataset_uri = dataset_uri;
-    out->columns = columns;
-    out->index_type = index_type;
-    out->params_json = params_json;
-    out->replace = replace;
-    out->train = train;
-    out->if_clause = if_clause;
-    return std::move(out);
-  }
-
-  string ToString() const override {
-    switch (kind) {
-    case LanceIndexStmtKind::Create:
-      return "CREATE INDEX " + string(if_clause ? "IF NOT EXISTS " : "") +
-             index_name + " ON " + target_sql + " (" +
-             StringUtil::Join(columns, ", ") + ") USING " + index_type;
-    case LanceIndexStmtKind::Drop:
-      return "DROP INDEX " + string(if_clause ? "IF EXISTS " : "") +
-             index_name + " ON " + target_sql;
-    case LanceIndexStmtKind::Show:
-      return "SHOW INDEXES ON " + target_sql;
-    default:
-      return "LANCE INDEX STMT";
-    }
-  }
-};
-
-static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
-                                                  const string &query) {
-  auto trimmed = TrimTrailingSemicolons(query);
-  if (trimmed.empty()) {
-    return ParserExtensionParseResult();
-  }
-  auto lower = StringUtil::Lower(trimmed);
-
-  // CREATE INDEX ... USING <type> ...
-  if (HasKeywordPrefix(lower, "create")) {
-    auto rest = TrimCopy(trimmed.substr(strlen("create")));
-    auto rest_lower = StringUtil::Lower(rest);
-    if (!HasKeywordPrefix(rest_lower, "index")) {
-      return ParserExtensionParseResult();
-    }
-    rest = TrimCopy(rest.substr(strlen("index")));
-    bool if_clause = ConsumeKeyword(rest, "if not exists");
-
-    string index_name;
-    idx_t consumed = 0;
-    if (!TryParseLanceIdentifier(rest, index_name, consumed)) {
-      return ParserExtensionParseResult("CREATE INDEX requires an index name");
-    }
-    rest = TrimCopy(rest.substr(consumed));
-    if (!ConsumeKeyword(rest, "on")) {
-      return ParserExtensionParseResult("CREATE INDEX requires ON <dataset>");
-    }
-
-    bool target_is_path = false;
-    string dataset_uri;
-    string target_sql;
-    if (StartsWithQuotedString(rest)) {
-      string lit;
-      idx_t lit_consumed = 0;
-      if (!TryParseSqlStringLiteral(rest, lit, lit_consumed)) {
-        return ParserExtensionParseResult(
-            "invalid dataset path string literal");
-      }
-      dataset_uri = lit;
-      target_sql = rest.substr(0, lit_consumed);
-      rest = TrimCopy(rest.substr(lit_consumed));
-      target_is_path = true;
-    } else {
-      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
-        return ParserExtensionParseResult("CREATE INDEX requires ON <dataset>");
-      }
-      rest = TrimCopy(rest.substr(consumed));
-    }
-
-    // Note: Parser extensions are only invoked when DuckDB fails to parse a
-    // statement. We accept both dataset path literals and table identifiers
-    // (for tables in ATTACH TYPE LANCE namespaces). For non-Lance tables, the
-    // binder will reject the statement with a clear error.
-
-    vector<string> columns;
-    idx_t paren_consumed = 0;
-    if (!TryParseParenList(rest, columns, paren_consumed) || columns.empty()) {
-      return ParserExtensionParseResult(
-          "CREATE INDEX requires a non-empty column list");
-    }
-    rest = TrimCopy(rest.substr(paren_consumed));
-
-    // If there is no USING clause then this is likely a DuckDB table index.
-    if (!ConsumeKeyword(rest, "using")) {
-      return ParserExtensionParseResult();
-    }
-    string index_type;
-    if (!TryParseLanceIdentifier(rest, index_type, consumed)) {
-      return ParserExtensionParseResult("CREATE INDEX requires USING <type>");
-    }
-    rest = TrimCopy(rest.substr(consumed));
-    index_type = NormalizeIndexType(index_type);
-
-    bool replace = false;
-    bool train = true;
-    bool retrain = false;
-    string params_json;
-    if (!rest.empty()) {
-      string err;
-      if (!TryBuildParamsJsonFromWithClause(rest, replace, train, retrain,
-                                            params_json, err)) {
-        return ParserExtensionParseResult(err);
-      }
-      if (retrain) {
-        return ParserExtensionParseResult(
-            "CREATE INDEX does not accept retrain");
-      }
-    }
-
-    auto out = make_uniq<LanceIndexParseData>(LanceIndexStmtKind::Create);
-    out->index_name = index_name;
-    out->target_sql = target_sql;
-    out->target_is_path = target_is_path;
-    out->dataset_uri = dataset_uri;
-    out->columns = columns;
-    out->index_type = index_type;
-    out->params_json = params_json;
-    out->replace = replace;
-    out->train = train;
-    out->if_clause = if_clause;
-    return ParserExtensionParseResult(std::move(out));
-  }
-
-  // DROP INDEX <name> ON <dataset>
-  if (HasKeywordPrefix(lower, "drop")) {
-    auto rest = TrimCopy(trimmed.substr(strlen("drop")));
-    auto rest_lower = StringUtil::Lower(rest);
-    if (!HasKeywordPrefix(rest_lower, "index")) {
-      return ParserExtensionParseResult();
-    }
-    rest = TrimCopy(rest.substr(strlen("index")));
-    bool if_clause = ConsumeKeyword(rest, "if exists");
-
-    string index_name;
-    idx_t consumed = 0;
-    if (!TryParseLanceIdentifier(rest, index_name, consumed)) {
-      return ParserExtensionParseResult("DROP INDEX requires an index name");
-    }
-    rest = TrimCopy(rest.substr(consumed));
-    if (!ConsumeKeyword(rest, "on")) {
-      return ParserExtensionParseResult();
-    }
-
-    bool target_is_path = false;
-    string dataset_uri;
-    string target_sql;
-    if (StartsWithQuotedString(rest)) {
-      string lit;
-      idx_t lit_consumed = 0;
-      if (!TryParseSqlStringLiteral(rest, lit, lit_consumed)) {
-        return ParserExtensionParseResult(
-            "invalid dataset path string literal");
-      }
-      dataset_uri = lit;
-      target_sql = rest.substr(0, lit_consumed);
-      rest = TrimCopy(rest.substr(lit_consumed));
-      target_is_path = true;
-    } else {
-      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
-        return ParserExtensionParseResult();
-      }
-      rest = TrimCopy(rest.substr(consumed));
-    }
-
-    if (!rest.empty()) {
-      return ParserExtensionParseResult();
-    }
-
-    auto out = make_uniq<LanceIndexParseData>(LanceIndexStmtKind::Drop);
-    out->index_name = index_name;
-    out->target_sql = target_sql;
-    out->target_is_path = target_is_path;
-    out->dataset_uri = dataset_uri;
-    out->if_clause = if_clause;
-    return ParserExtensionParseResult(std::move(out));
-  }
-
-  // SHOW INDEXES ON <dataset>
-  if (HasKeywordPrefix(lower, "show")) {
-    auto rest = TrimCopy(trimmed.substr(strlen("show")));
-    auto rest_lower = StringUtil::Lower(rest);
-    if (!HasKeywordPrefix(rest_lower, "indexes")) {
-      return ParserExtensionParseResult();
-    }
-    rest = TrimCopy(rest.substr(strlen("indexes")));
-    auto rest_lower2 = StringUtil::Lower(rest);
-    if (HasKeywordPrefix(rest_lower2, "on")) {
-      rest = TrimCopy(rest.substr(strlen("on")));
-    } else if (HasKeywordPrefix(rest_lower2, "from")) {
-      rest = TrimCopy(rest.substr(strlen("from")));
-    } else {
-      return ParserExtensionParseResult();
-    }
-
-    bool target_is_path = false;
-    string dataset_uri;
-    string target_sql;
-    idx_t consumed = 0;
-    if (StartsWithQuotedString(rest)) {
-      string lit;
-      idx_t lit_consumed = 0;
-      if (!TryParseSqlStringLiteral(rest, lit, lit_consumed)) {
-        return ParserExtensionParseResult(
-            "invalid dataset path string literal");
-      }
-      dataset_uri = lit;
-      target_sql = rest.substr(0, lit_consumed);
-      rest = TrimCopy(rest.substr(lit_consumed));
-      target_is_path = true;
-    } else {
-      if (!TryParseLanceIdentifier(rest, target_sql, consumed, true)) {
-        return ParserExtensionParseResult();
-      }
-      rest = TrimCopy(rest.substr(consumed));
-    }
-
-    if (!rest.empty()) {
-      return ParserExtensionParseResult();
-    }
-
-    auto out = make_uniq<LanceIndexParseData>(LanceIndexStmtKind::Show);
-    out->target_sql = target_sql;
-    out->target_is_path = target_is_path;
-    out->dataset_uri = dataset_uri;
-    return ParserExtensionParseResult(std::move(out));
-  }
-
-  return ParserExtensionParseResult();
-}
-
 static ParserExtensionPlanResult
 LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
                unique_ptr<ParserExtensionParseData> parse_data_p) {
@@ -1777,9 +1033,10 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
   ParserExtensionPlanResult result;
   optional_ptr<QualifiedName> qname;
   QualifiedName parsed;
-  if (!parse_data->target_is_path) {
+  if (!parse_data->target.is_path) {
     string error;
-    if (!QualifiedName::TryParse(parse_data->target_sql, parsed, error)) {
+    if (!QualifiedName::TryParse(parse_data->target.target_sql, parsed,
+                                 error)) {
       throw ParserException(error);
     }
     Binder::BindSchemaOrCatalog(context, parsed);
@@ -1798,18 +1055,18 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
   }
   switch (parse_data->kind) {
   case LanceIndexStmtKind::Create: {
-    if (parse_data->columns.size() != 1) {
+    if (parse_data->column_segments.size() != 1) {
       throw NotImplementedException(
           "Lance CREATE INDEX currently supports a single column");
     }
-    if (parse_data->target_is_path) {
-      if (parse_data->dataset_uri.empty()) {
+    if (parse_data->target.is_path) {
+      if (parse_data->target.dataset_uri.empty()) {
         throw BinderException("dataset uri cannot be empty");
       }
-      auto column = NormalizeLanceFieldPath(parse_data->columns[0]);
+      auto column = FormatLanceFieldPath(parse_data->column_segments[0]);
       result.function = LanceCreateIndexTableFunction();
       result.parameters = {
-          Value(parse_data->dataset_uri),
+          Value(parse_data->target.dataset_uri),
           Value(parse_data->index_name),
           Value(std::move(column)),
           Value(parse_data->index_type),
@@ -1822,8 +1079,11 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       if (!qname) {
         throw InternalException("CREATE INDEX is missing a target");
       }
-      auto column =
-          NormalizeTableIndexColumnPath(parse_data->columns[0], *qname);
+      vector<string> table_qualifier = {qname->Catalog().GetIdentifierName(),
+                                        qname->Schema().GetIdentifierName(),
+                                        qname->Name().GetIdentifierName()};
+      auto column = FormatLanceFieldPath(StripMatchingColumnQualifier(
+          parse_data->column_segments[0], table_qualifier));
       result.function = LanceCreateIndexTableTableFunction();
       result.parameters = {
           Value(qname->Catalog().GetIdentifierName()),
@@ -1842,12 +1102,12 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
     break;
   }
   case LanceIndexStmtKind::Drop: {
-    if (parse_data->target_is_path) {
-      if (parse_data->dataset_uri.empty()) {
+    if (parse_data->target.is_path) {
+      if (parse_data->target.dataset_uri.empty()) {
         throw BinderException("dataset uri cannot be empty");
       }
       result.function = LanceDropIndexTableFunction();
-      result.parameters = {Value(parse_data->dataset_uri),
+      result.parameters = {Value(parse_data->target.dataset_uri),
                            Value(parse_data->index_name),
                            Value::BOOLEAN(parse_data->if_clause)};
     } else {
@@ -1865,12 +1125,12 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
     break;
   }
   case LanceIndexStmtKind::Show: {
-    if (parse_data->target_is_path) {
-      if (parse_data->dataset_uri.empty()) {
+    if (parse_data->target.is_path) {
+      if (parse_data->target.dataset_uri.empty()) {
         throw BinderException("dataset uri cannot be empty");
       }
       result.function = LanceInternalIndexesTableFunction();
-      result.parameters = {Value(parse_data->dataset_uri)};
+      result.parameters = {Value(parse_data->target.dataset_uri)};
     } else {
       if (!qname) {
         throw InternalException("SHOW INDEX is missing a target");
@@ -1895,10 +1155,7 @@ void RegisterLanceIndex(DBConfig &config, ExtensionLoader &loader) {
       "lance_prewarm_index", {LogicalType::VARCHAR, LogicalType::VARCHAR},
       LancePrewarmIndex, LancePrewarmIndexBind, LanceIndexDdlInitGlobal));
   ParserExtension extension;
-  extension.parse_function = [](ParserExtensionInfo *info,
-                                const vector<SimpleToken> &tokens) {
-    return ParseLanceStatement(info, tokens, LanceIndexParse);
-  };
+  extension.parse_function = LanceParseIndexTokens;
   extension.plan_function = LanceIndexPlan;
   extension.parser_info = make_shared_ptr<ParserExtensionInfo>();
   ParserExtension::Register(config, std::move(extension));

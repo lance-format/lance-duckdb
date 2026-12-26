@@ -114,6 +114,26 @@ struct LanceWithOption {
   LanceWithValue value;
 };
 
+enum class LanceIndexStmtKind : uint8_t { Create = 0, Drop = 1, Show = 2 };
+
+struct LanceIndexParseData final : public ParserExtensionParseData {
+  explicit LanceIndexParseData(LanceIndexStmtKind kind_p) : kind(kind_p) {}
+
+  LanceIndexStmtKind kind;
+  string index_name;
+  LanceParsedTarget target;
+  vector<vector<string>> column_segments;
+  string index_type;
+  string params_json;
+  bool replace = false;
+  bool train = true;
+  // IF NOT EXISTS on CREATE INDEX, IF EXISTS on DROP INDEX.
+  bool if_clause = false;
+
+  unique_ptr<ParserExtensionParseData> Copy() const override;
+  string ToString() const override;
+};
+
 // Reusable token-stream cursor over DuckDB 2.0's PEG SimpleToken view.
 class LanceTokenStream {
 public:
@@ -186,6 +206,12 @@ DispatchLanceStatementRules(const vector<SimpleToken> &tokens,
 
 // Field-path, identifier, and JSON encoding helpers shared across Lance DDL.
 string FormatLanceFieldPath(const vector<string> &segments);
+vector<string>
+StripMatchingColumnQualifier(const vector<string> &column_names,
+                             const vector<string> &table_qualifier);
+bool TryParseLanceFieldPathSegments(const string &path,
+                                    vector<string> &out_segments);
+string NormalizeLanceIndexType(string index_type);
 string EscapeLanceJsonString(const string &value);
 string QuoteSqlIdentifier(const string &identifier);
 
@@ -197,5 +223,10 @@ bool TryFormatUint64ListOption(const LanceWithValue &val,
                                const char *type_error, string &out_json,
                                string &out_error);
 bool TryParsePositiveInt64Option(const LanceWithValue &val, int64_t &out_value);
+
+// Statement-level entry points registered with DuckDB ParserExtension.
+ParserExtensionParseResult
+LanceParseIndexTokens(ParserExtensionInfo *info,
+                      const vector<SimpleToken> &tokens);
 
 } // namespace duckdb

@@ -9,7 +9,7 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 project(${TARGET_NAME})
 include_directories(src/include)
 
-set(LANCE_PARSER_SOURCES src/lance_parser.cpp)
+set(LANCE_PARSER_SOURCES src/lance_parser.cpp src/lance_index_parser.cpp)
 
 set(EXTENSION_SOURCES
     src/lance_extension.cpp
