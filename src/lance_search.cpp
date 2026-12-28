@@ -552,21 +552,28 @@ struct LanceKnnLocalState : public ArrowScanLocalState {
 // correctness, so the failure surfaces to the caller. A namespace refusal is
 // not a filter problem, so it surfaces too.
 template <class GLOBAL, class LOCAL, class CREATE>
-static void *CreateLanceSearchStreamWithFallback(GLOBAL &global, LOCAL &local,
+static void *CreateLanceSearchStreamWithFallback(ClientContext &context,
+                                                 GLOBAL &global, LOCAL &local,
                                                  bool prefilter,
                                                  CREATE &&create) {
   const uint8_t *filter_ir =
       global.lance_filter_ir.empty()
           ? nullptr
           : reinterpret_cast<const uint8_t *>(global.lance_filter_ir.data());
+  LanceInterruptScope interrupt_scope(context);
   auto *stream = create(filter_ir, global.lance_filter_ir.size());
   if (!stream && filter_ir && !prefilter &&
       lance_last_error_code() != LANCE_FFI_NAMESPACE_QUERY_REJECTED) {
+    // Do not retry an interrupted candidate scan without its filter.
+    LanceThrowIfInterrupted(context, "Lance search filter pushdown failed");
     LanceTakeCheckedError("Lance search filter pushdown failed");
     global.filter_pushdown_fallbacks.fetch_add(1);
     global.filter_pushed_down = false;
     local.filter_pushed_down = false;
     stream = create(nullptr, size_t{0});
+  }
+  if (!stream) {
+    LanceThrowIfInterrupted(context, "Failed to create Lance search stream");
   }
   return stream;
 }
@@ -1045,7 +1052,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
     options.use_index = bind_data.use_index ? 1 : 0;
     options.with_row_id = global.with_row_id ? 1 : 0;
     result->stream = CreateLanceSearchStreamWithFallback(
-        global, *result, bind_data.prefilter,
+        context.client, global, *result, bind_data.prefilter,
         [&](const uint8_t *ir, size_t ir_len) {
           return lance_create_namespace_vector_search_stream(&config, &options,
                                                              ir, ir_len);
@@ -1067,7 +1074,7 @@ LanceKnnLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
   }
   result->profile_search = QueryProfiler::Get(context.client).IsEnabled();
   result->stream = CreateLanceSearchStreamWithFallback(
-      global, *result, bind_data.prefilter,
+      context.client, global, *result, bind_data.prefilter,
       [&](const uint8_t *ir, size_t ir_len) {
         return lance_create_knn_stream_ir(
             dataset, bind_data.vector_column.c_str(),
@@ -1095,7 +1102,7 @@ static bool LanceKnnLoadNextBatch(LanceKnnLocalState &local_state) {
   }
 
   void *batch = nullptr;
-  auto rc = lance_stream_next(local_state.stream, &batch);
+  auto rc = LanceStreamNext(local_state.context, local_state.stream, &batch);
   if (rc == 1) {
     if (!local_state.profile_search) {
       lance_close_stream(local_state.stream);
@@ -1535,7 +1542,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       options.query = SearchString(bind_data.query);
       options.with_row_id = global.with_row_id ? 1 : 0;
       local_state.stream = CreateLanceSearchStreamWithFallback(
-          global, local_state, bind_data.prefilter,
+          context, global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) {
             return lance_create_namespace_fts_search_stream(&config, &options,
                                                             ir, ir_len);
@@ -1556,7 +1563,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
       local_state.profile_search = bind_data.mode == LanceSearchMode::Fts &&
                                    QueryProfiler::Get(context).IsEnabled();
       local_state.stream = CreateLanceSearchStreamWithFallback(
-          global, local_state, bind_data.prefilter,
+          context, global, local_state, bind_data.prefilter,
           [&](const uint8_t *ir, size_t ir_len) -> void * {
             if (bind_data.mode == LanceSearchMode::Fts) {
               return lance_create_fts_stream_ir(
@@ -1570,18 +1577,12 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
             }
             auto *out_plans =
                 QueryProfiler::Get(context).IsEnabled() ? &plans : nullptr;
-            LanceInterruptScope interrupt_scope(context);
-            auto *stream = lance_create_hybrid_stream_ir(
+            return lance_create_hybrid_stream_ir(
                 dataset, bind_data.HybridQuery(),
                 native_column_ptrs.empty() ? nullptr
                                            : native_column_ptrs.data(),
                 native_column_ptrs.size(), ir, ir_len, bind_data.alpha,
                 out_plans);
-            if (!stream) {
-              // Do not retry an interrupted candidate scan without its filter.
-              context.BlockingInterruptCheck();
-            }
-            return stream;
           });
       if (!local_state.stream) {
         throw IOException("Failed to create Lance search stream" +
@@ -1596,7 +1597,7 @@ static bool LanceSearchLoadNextBatch(ClientContext &context,
   }
 
   void *batch = nullptr;
-  auto rc = lance_stream_next(local_state.stream, &batch);
+  auto rc = LanceStreamNext(local_state.context, local_state.stream, &batch);
   if (rc == 1) {
     if (!local_state.profile_search) {
       lance_close_stream(local_state.stream);

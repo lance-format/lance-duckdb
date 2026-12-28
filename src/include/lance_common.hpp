@@ -43,14 +43,25 @@ vector<string> LanceConsumeStringList(LanceStringList &list);
 
 // While alive, Lance calls on this thread fail once the query is interrupted.
 // Call context.BlockingInterruptCheck() after such a failure to raise DuckDB's
-// InterruptException instead of a Lance error.
+// InterruptException instead of a Lance error. Nesting restores the enclosing
+// scope's hook instead of clearing it.
 class LanceInterruptScope {
 public:
   explicit LanceInterruptScope(ClientContext &context);
   ~LanceInterruptScope();
   LanceInterruptScope(const LanceInterruptScope &) = delete;
   LanceInterruptScope &operator=(const LanceInterruptScope &) = delete;
+
+private:
+  ClientContext *previous;
 };
+
+// After a Lance call under a scope failed: rethrow DuckDB's interrupt while
+// consuming the Lance error (a panic still wins). Otherwise return and leave
+// the Lance error for the caller.
+void LanceThrowIfInterrupted(ClientContext &context, const string &what);
+// lance_stream_next under the query's interrupt hook; same 0/1/-1 contract.
+int32_t LanceStreamNext(ClientContext &context, void *stream, void **out_batch);
 
 void ApplyDuckDBFilters(ClientContext &context, TableFilterSet &filters,
                         DataChunk &chunk, SelectionVector &sel);

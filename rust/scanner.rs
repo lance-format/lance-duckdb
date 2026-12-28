@@ -17,7 +17,6 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::{DeletionVector, OffsetMapper};
 use lance_core::ROW_ID;
 use lance_datafusion::projection::ProjectionPlan;
-use tokio::runtime::Handle;
 
 pub(crate) fn nullable_output_schema(schema: SchemaRef) -> SchemaRef {
     Arc::new(ArrowSchema::new_with_metadata(
@@ -72,7 +71,6 @@ pub(crate) fn fill_missing_columns(
 
 /// A stream wrapper that holds the Lance RecordBatchStream
 pub struct LanceStream {
-    handle: Handle,
     stream: Pin<Box<DatasetRecordBatchStream>>,
     pad_schema: Option<SchemaRef>,
     search_plan: Option<Arc<dyn ExecutionPlan>>,
@@ -81,11 +79,9 @@ pub struct LanceStream {
 impl LanceStream {
     /// Create a new stream from a Lance scanner
     pub fn from_scanner(scanner: Scanner) -> Result<Self, Box<dyn std::error::Error>> {
-        let handle = crate::runtime::handle()?;
-        let stream = handle.block_on(async { scanner.try_into_stream().await })?;
+        let stream = crate::runtime::block_on(scanner.try_into_stream())??;
 
         Ok(Self {
-            handle,
             stream: Box::pin(stream),
             pad_schema: None,
             search_plan: None,
@@ -98,17 +94,15 @@ impl LanceStream {
         profile: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut stream = if profile {
-            let handle = crate::runtime::handle()?;
             // These searches set neither a batch override nor a stats callback.
             // Match Scanner::try_into_stream and retain the plan that runs.
-            let (plan, batches) = handle.block_on(async {
+            let (plan, batches) = crate::runtime::block_on(async {
                 let plan = scanner.create_plan().await?;
                 let batches =
                     lance_datafusion::exec::execute_plan(plan.clone(), Default::default())?;
                 Ok::<_, lance::Error>((plan, batches))
-            })?;
+            })??;
             Self {
-                handle,
                 stream: Box::pin(DatasetRecordBatchStream::new(batches)),
                 pad_schema: None,
                 search_plan: Some(plan),
@@ -130,7 +124,7 @@ impl LanceStream {
     pub fn next(&mut self) -> Result<Option<RecordBatch>, lance::Error> {
         use futures::StreamExt;
 
-        self.handle.block_on(async {
+        crate::runtime::block_on(async {
             match self.stream.next().await {
                 Some(Ok(batch)) => {
                     let batch = if let Some(full_schema) = &self.pad_schema {
@@ -145,12 +139,11 @@ impl LanceStream {
                 Some(Err(err)) => Err(err),
                 None => Ok(None),
             }
-        })
+        })?
     }
 }
 
 pub struct LanceTakeStream {
-    handle: Handle,
     dataset: Arc<Dataset>,
     projection: Arc<ProjectionPlan>,
     projection_names: Vec<String>,
@@ -259,7 +252,6 @@ impl LanceTakeStream {
         row_indices: Vec<u64>,
         batch_size: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let handle = crate::runtime::handle()?;
         let mut projection = projection
             .into_projection_plan(dataset.clone())
             .map_err(|err| err.to_string())?;
@@ -285,7 +277,6 @@ impl LanceTakeStream {
             crate::ffi::projection::projection_contains_blob_v2(&dataset, &projection_names)
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         Ok(Self {
-            handle,
             dataset,
             projection: Arc::new(projection),
             projection_names,
@@ -305,7 +296,7 @@ impl LanceTakeStream {
         let start = self.pos;
         self.pos = end;
 
-        self.handle.block_on(async {
+        crate::runtime::block_on(async {
             let row_addrs = row_offsets_to_addresses(
                 &self.dataset,
                 &mut self.sample_fragments,
@@ -327,7 +318,7 @@ impl LanceTakeStream {
                 .await?
             };
             Ok(Some(batch))
-        })
+        })?
     }
 }
 
