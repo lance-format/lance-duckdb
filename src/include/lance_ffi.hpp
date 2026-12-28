@@ -521,7 +521,8 @@ void *lance_create_knn_stream_ir(void *dataset, const char *vector_column,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
                                  LanceStringView filter_sql, uint8_t prefilter,
-                                 uint8_t use_index);
+                                 uint8_t use_index, uint8_t profile);
+const char *lance_search_stream_plan(void *stream, uint8_t verbose);
 
 const char *lance_normalize_distance_type(const char *distance_type);
 const char *lance_explain_knn_scan_ir(
@@ -540,7 +541,8 @@ void *lance_create_fts_stream_ir(void *dataset, const char *text_column,
                                  LanceStringView query, uint64_t k,
                                  const char **columns, size_t columns_len,
                                  const uint8_t *filter_ir, size_t filter_ir_len,
-                                 LanceStringView filter_sql, uint8_t prefilter);
+                                 LanceStringView filter_sql, uint8_t prefilter,
+                                 uint8_t profile);
 const char *lance_explain_fts_scan_ir(
     void *dataset, const char *text_column, LanceStringView query, uint64_t k,
     const char **columns, size_t columns_len, const uint8_t *filter_ir,
@@ -643,8 +645,9 @@ int32_t
 lance_dataset_optimize_index_with_options(void *dataset, const char *index_name,
                                           const char *options_json,
                                           const char **out_metrics_json);
-void *lance_get_index_list_schema();
-void *lance_create_index_list_stream(void *dataset, const void *pending);
+void *lance_get_index_list_schema(uint8_t with_coverage);
+void *lance_create_index_list_stream(void *dataset, const void *pending,
+                                     uint8_t with_coverage);
 char **lance_dataset_list_scalar_indexed_columns(void *dataset,
                                                  size_t *out_len);
 void lance_free_scalar_indexed_columns(char **ptr, size_t len);

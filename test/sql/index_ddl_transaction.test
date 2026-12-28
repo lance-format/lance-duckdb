@@ -273,6 +273,12 @@ BEGIN;
 statement ok writer
 CREATE INDEX rebased ON idx.main.t (id) USING BTREE WITH (replace=true, train=false);
 
+query TTTITIIIII writer
+SHOW INDEXES ON idx.main.t WITH COVERAGE;
+----
+other_idx	BTree	value	1	<REGEX>:.*	1	1	2	1	0
+rebased	BTree	id	0	<REGEX>:.*	1	NULL	NULL	NULL	NULL
+
 query TTTIT writer
 SHOW INDEXES ON idx.main.t;
 ----
@@ -287,6 +293,12 @@ rebased	BTree	id	1	<REGEX>:.*
 
 statement ok writer
 ROLLBACK;
+
+query TTTITIIIII writer
+SHOW INDEXES ON idx.main.t WITH COVERAGE;
+----
+other_idx	BTree	value	1	<REGEX>:.*	1	1	2	1	0
+rebased	BTree	id	1	<REGEX>:.*	1	1	2	1	0
 
 query I observer
 SELECT max(version) FROM lance_versions('idx.main.t');

@@ -757,7 +757,13 @@ query II
 EXPLAIN (ANALYZE, FORMAT JSON)
 SELECT id FROM lance_fts('{TEST_DIR}/search_hybrid_indexed.lance', 'text', 'puppy', k = 3);
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*" *MatchQuery: column=text[\s\S]*
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*" *MatchQuery: column=text[^\n]*output_rows=[1-9][\s\S]*
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM lance_fts('{TEST_DIR}/search_hybrid_indexed.lance', 'text', 'nohits', k = 3);
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*output_rows=0,[\s\S]*
 
 # After a filter pushdown fallback the stream runs without the filter, and so
 # does the plan EXPLAIN ANALYZE shows
@@ -766,14 +772,14 @@ EXPLAIN (ANALYZE, FORMAT JSON)
 SELECT id FROM lance_fts('{TEST_DIR}/search_hybrid_indexed.lance', 'text', 'puppy', k = 3, prefilter = false)
 WHERE regexp_matches(text, 'p.ppy', 'p');
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "1"[\s\S]*"Lance Plan": \[[\s\S]*
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "1"[\s\S]*"Lance Plan": \[[\s\S]*MatchQuery:[^\n]*output_rows=[1-9][\s\S]*
 
 query II
 EXPLAIN (ANALYZE, FORMAT JSON)
 SELECT id FROM lance_vector_search('{TEST_DIR}/search_hybrid_indexed.lance', 'vec', [0.0, 0.0, 0.0, 0.0]::FLOAT[4], k = 3, prefilter = false)
 WHERE regexp_matches(text, 'p.ppy', 'p');
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "1"[\s\S]*"Lance Plan": \[[\s\S]*
+analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "1"[\s\S]*"Lance Plan": \[[\s\S]*output_rows=3,[\s\S]*
 
 # Hybrid search exposes vector search controls in EXPLAIN when using an index
 query II
@@ -1429,7 +1435,16 @@ FROM lance_vector_search(
   nprobs = 2
 );
 ----
-analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*projection=\[id\][\s\S]*
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*projection=\[id\][\s\S]*ANNSubIndex:[^\n]*output_rows=5,[\s\S]*
+
+# Early termination must still report the executed flat search.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM lance_vector_search('{TEST_DIR}/search_proj_pruning.lance',
+  'vec', [1.0, 4.0, 1.0, 0.5]::FLOAT[4], k=5, use_index=false, explain_verbose=true)
+LIMIT 1;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Plan": \[[\s\S]*KNNVectorDistance[^\n]*output_rows=[1-9][\s\S]*
 
 query II
 EXPLAIN (ANALYZE, FORMAT JSON)

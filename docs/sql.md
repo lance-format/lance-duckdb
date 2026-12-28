@@ -321,6 +321,13 @@ nested blob columns.
 
 ## Search
 
+For native vector and full-text searches, `EXPLAIN` shows the plan at bind
+time. In `EXPLAIN ANALYZE`, `Lance Plan` shows the operators that produced the
+stream, including their reported row counts and timings. A downstream
+`LIMIT` can stop consumption early. Operator counts reflect work done up
+to that point and can exceed the number of rows returned. Searches delegated
+to a namespace service have no local plan.
+
 ### Vector search: `lance_vector_search`
 
 ```sql
@@ -1094,7 +1101,31 @@ Notes:
 
 ```sql
 SHOW INDEXES ON 'path/to/dataset.lance';
+SHOW INDEXES ON ns.main.docs WITH COVERAGE;
 ```
+
+`WITH COVERAGE` appends five `UBIGINT` columns after `details`. Plain
+`SHOW INDEXES` keeps its five columns. Both forms also accept `FROM` in place of `ON`.
+
+| Column | Meaning |
+| --- | --- |
+| `segment_count` | Number of segments visible for the logical index |
+| `covered_fragment_count` | Current fragments covered by at least one segment |
+| `current_fragment_count` | Fragments in the selected dataset snapshot |
+| `missing_fragment_count` | Current fragments outside the index |
+| `stale_fragment_count` | Fragment IDs in the index that are absent from the snapshot |
+
+Lance accounts for fragment reuse before reporting coverage. Overlapping
+segments count a fragment once. All four fragment counts are `NULL` for system
+indexes such as `__lance_frag_reuse` and whenever Lance has no coverage
+summary. This includes staged builds and legacy indexes listed without a
+native description during a pending drop. Their segment counts are still
+available. A committed, untrained BTree has zero covered fragments.
+
+After an append, a positive `missing_fragment_count` can help identify indexes
+to catch up with `ALTER INDEX ... OPTIMIZE`. If all fragments are covered,
+`segment_count` can still grow. Use it to decide how many segments to
+consolidate with `mode = 'merge'`. The existing `rows_indexed` is an estimate.
 
 ### `CALL lance_prewarm_index`
 
@@ -1147,9 +1178,9 @@ Maintenance statements accept either:
 - An attached Lance table name (for example `ns.main.my_table`)
 
 In a read-only transaction, you can use `SHOW MAINTENANCE` and preview
-`OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on an attached table. Running cleanup,
-compacting files, optimizing indexes or changing the cleanup policy requires a
-writable transaction.
+`OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on an attached table.
+Running cleanup requires autocommit. Compacting files, optimizing indexes
+or changing the cleanup policy requires a writable transaction.
 
 ### `OPTIMIZE`
 
@@ -1256,6 +1287,13 @@ plans again against the table it opens. The preview's `MetricsJSON` includes
 
 ### `VACUUM LANCE`
 
+Running cleanup requires autocommit for both table names and dataset paths.
+Lance deletes files immediately, so `ROLLBACK` cannot restore removed versions.
+If you previously ran cleanup alongside pending writes, use `dry_run = true`
+to preview it in the transaction, commit the writes, then run cleanup as a
+separate statement. Review the preview again after committing if the writes
+change which versions you want to keep.
+
 When `versions`, `older_than_seconds` and `retain_n_versions` are omitted, cleanup retains
 versions from the last 14 days. This also applies when only the safety flags are
 supplied. Set `older_than_seconds = 0` to use the current time as the cutoff, or
@@ -1350,7 +1388,7 @@ Supported `mode` values:
 - `merge` (`num_indices_to_merge` defaults to 1; `enable_partition_rebalancing = true` also splits or joins partitions inside the merged segments)
 - `retrain`: retrain vector indices over all rows (Lance supports it for v3 vector indices only; scalar indices only merge their newest segment, as under `auto`); rejects `num_indices_to_merge`
 
-`enable_partition_rebalancing` is only valid with `mode = 'merge'`. Under `auto` a vector index gains one segment per run unless a partition splits or joins. A scheduled job that must keep the segment count flat should use `mode = 'merge', num_indices_to_merge = 1, enable_partition_rebalancing = true`; a larger `num_indices_to_merge` consolidates segments that have already accumulated.
+`enable_partition_rebalancing` is only valid with `mode = 'merge'`, and `retrain` must not conflict with an explicit `mode`. Option names in `WITH (...)` are case-insensitive across all maintenance statements. Under `auto` a vector index gains one segment per run unless a partition splits or joins. A scheduled job that must keep the segment count flat should use `mode = 'merge', num_indices_to_merge = 1, enable_partition_rebalancing = true`; a larger `num_indices_to_merge` consolidates segments that have already accumulated.
 
 Returns:
 - `Operation` (`optimize_index`)

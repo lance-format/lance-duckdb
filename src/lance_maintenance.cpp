@@ -337,6 +337,15 @@ static void LanceMaintenanceFunc(ClientContext &context,
   gstate.finished = true;
 
   auto &bind_data = data.bind_data->Cast<LanceMaintenanceBindData>();
+  // Lance deletes files immediately. Check at execution so prepared and
+  // path-based calls cannot remove history inside a transaction either.
+  const bool dry_run = bind_data.mode == LanceMaintenanceMode::DRY_RUN;
+  if (bind_data.op == LanceMaintenanceOp::CLEANUP && !dry_run &&
+      !context.transaction.IsAutoCommit()) {
+    throw TransactionException(
+        "VACUUM LANCE requires autocommit. Use dry_run = true to preview "
+        "cleanup inside a transaction.");
+  }
   const char *options_ptr =
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
 
@@ -352,7 +361,6 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // the writer side of the same fence.
   const bool destructive_cleanup =
       bind_data.mode == LanceMaintenanceMode::DELETE_UNVERIFIED;
-  const bool dry_run = bind_data.mode == LanceMaintenanceMode::DRY_RUN;
   const bool writes_files = bind_data.op == LanceMaintenanceOp::COMPACT ||
                             bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
   LanceWriteTicketPtr cleanup_ticket;
@@ -803,12 +811,8 @@ static bool TryBuildOptionsJsonFromWithClause(
       out_error = "WITH (...) entries must be key=value";
       return false;
     }
-    auto key = TrimCopy(kv.substr(0, eq_pos));
+    auto key = StringUtil::Lower(TrimCopy(kv.substr(0, eq_pos)));
     auto val = TrimCopy(kv.substr(eq_pos + 1));
-    if (kind == MaintenanceOptions::VACUUM ||
-        kind == MaintenanceOptions::AUTO_CLEANUP) {
-      key = StringUtil::Lower(key);
-    }
     if (key.empty()) {
       out_error = "WITH (...) entry key cannot be empty";
       return false;

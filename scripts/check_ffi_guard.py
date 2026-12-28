@@ -149,7 +149,7 @@ def rust_exports(files):
     compare("cleanup", policies["cleanup"], CLEANUP)
     compare("fail-stop", policies["fail_stop"], FAIL_STOP)
     require(PARTITIONS in policies["error"], "missing guarded partition count")
-    require(len(policies["error"]) == 126, "review error policy count")
+    require(len(policies["error"]) == 127, "review error policy count")
     return names
 
 

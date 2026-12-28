@@ -157,6 +157,9 @@ jobs:
       - name: Check Blob range read cancellation
         run: python3 test/scripts/check_blob_range_interrupt.py --library build/release/src/libduckdb.so
 
+      - name: Check hybrid candidate overlap and cancellation
+        run: python3 test/scripts/check_hybrid_interrupt.py --library build/release/src/libduckdb.so
+
       - name: Check DML RETURNING lifecycle
         run: python3 test/scripts/check_dml_returning_lifecycle.py --library build/release/src/libduckdb.so
 

@@ -1,0 +1,77 @@
+# name: test/sql/maintenance_vacuum_transaction.test
+# description: A transaction can preview cleanup but cannot remove committed history
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/vac_tx' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO ns.t VALUES (2);
+
+statement ok
+BEGIN;
+
+query TTT
+VACUUM LANCE ns.t WITH (versions = [1], dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"old_versions":1[,}].*
+
+statement error
+VACUUM LANCE ns.t WITH (versions = [1]);
+----
+VACUUM LANCE requires autocommit
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement error
+VACUUM LANCE '{TEST_DIR}/vac_tx/t.lance';
+----
+VACUUM LANCE requires autocommit
+
+statement ok
+ROLLBACK;
+
+# Check the transaction at execution even when no catalog is bound.
+statement ok
+PREPARE cleanup AS SELECT Operation FROM __lance_cleanup_old_versions('{TEST_DIR}/vac_tx/t.lance', '{"versions":[1]}');
+
+statement ok
+BEGIN;
+
+statement error
+EXECUTE cleanup;
+----
+VACUUM LANCE requires autocommit
+
+statement ok
+ROLLBACK;
+
+query I fresh
+SELECT id FROM ns.t AT (VERSION => 1);
+----
+1
+
+query I fresh
+SELECT id FROM ns.t ORDER BY id;
+----
+1
+2
+
+query T
+EXECUTE cleanup;
+----
+cleanup
+
+query I observer
+SELECT version FROM lance_versions('ns.t');
+----
+2

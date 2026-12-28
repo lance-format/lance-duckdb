@@ -95,6 +95,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
     filter_ir_len: usize,
     filter_sql: LanceStringView,
     prefilter: u8,
+    profile: u8,
 ) -> *mut c_void {
     match create_fts_stream_ir_inner(
         dataset,
@@ -107,6 +108,7 @@ pub unsafe extern "C" fn lance_create_fts_stream_ir(
         filter_ir_len,
         filter_sql,
         prefilter,
+        profile,
     ) {
         Ok(stream) => {
             clear_last_error();
@@ -181,6 +183,7 @@ fn create_fts_stream_ir_inner(
     filter_ir_len: usize,
     filter_sql: LanceStringView,
     prefilter: u8,
+    profile: u8,
 ) -> FfiResult<StreamHandle> {
     let scan = fts_scanner(
         dataset,
@@ -197,12 +200,13 @@ fn create_fts_stream_ir_inner(
     )?;
     let handle = unsafe { super::util::dataset_handle(dataset)? };
     let full_schema = projection::build_fts_schema(&handle.read_schema);
-    let stream = LanceStream::from_scanner_with_schema(scan, full_schema).map_err(|err| {
-        FfiError::new(
-            ErrorCode::FtsStreamCreate,
-            format!("fts stream create: {err}"),
-        )
-    })?;
+    let stream =
+        LanceStream::from_scanner_with_schema(scan, full_schema, profile != 0).map_err(|err| {
+            FfiError::new(
+                ErrorCode::FtsStreamCreate,
+                format!("fts stream create: {err}"),
+            )
+        })?;
     Ok(StreamHandle::Lance(stream))
 }
 
@@ -364,17 +368,24 @@ pub unsafe extern "C" fn lance_create_hybrid_stream_ir(
         // SAFETY: columns covers columns_len live strings when non-null.
         let requested = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
         let scans = hybrid_scanners(handle, query, filter_ir, filter_ir_len)?;
-        let mut plans = Vec::new();
-        let vector_rows = collect_hybrid_candidates(
+        let mut plans = [String::new(), String::new()];
+        let [vector_plan, text_plan] = &mut plans;
+        let vector = collect_hybrid_candidates(
             scans.vector,
             DISTANCE_COLUMN,
-            profile.then_some(&mut plans),
-        )?;
-        let fts_rows =
-            collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(&mut plans))?;
+            profile.then_some(vector_plan),
+        );
+        let text =
+            collect_hybrid_candidates(scans.text, SCORE_COLUMN, profile.then_some(text_plan));
+        // Keep vector errors first even when the text scan finishes earlier.
+        // A vector failure or interrupt drops the other scan in place.
+        let (vector_rows, fts_rows) =
+            runtime::block_on(futures::future::try_join(vector, async { Ok(text.await) }))
+                .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))??;
+        let fts_rows = fts_rows?;
         let ranked = rank_hybrid(vector_rows, fts_rows, alpha, scans.k);
         let stream = Box::new(hybrid_stream(handle, ranked, requested)?);
-        let plans = profile.then(|| prepare_string_list(plans));
+        let plans = profile.then(|| prepare_string_list(plans.into()));
         Ok::<_, FfiError>((stream, plans))
     })();
     match result {
@@ -700,8 +711,9 @@ fn rank_hybrid(
     let (dist_min, dist_max) = finite_min_max(vector_rows.iter().map(|(_, v)| *v));
     let (score_min, score_max) = finite_min_max(fts_rows.iter().map(|(_, v)| *v));
 
-    // Ordered by row id, so the stable sort below breaks score ties by row id.
-    let mut merged = std::collections::BTreeMap::<u64, (Option<f32>, Option<f32>)>::new();
+    let mut merged = std::collections::HashMap::<u64, (Option<f32>, Option<f32>)>::with_capacity(
+        vector_rows.len() + fts_rows.len(),
+    );
     for (rowid, dist) in vector_rows {
         merged
             .entry(rowid)
@@ -740,8 +752,13 @@ fn rank_hybrid(
         })
         .collect();
 
-    ranked.sort_by(|a, b| cmp_desc_f32(b.3, a.3));
-    ranked.truncate(k);
+    // Apply the row ID tie-break at the cutoff as well as in the final order.
+    let by_rank = |a: &HybridRow, b: &HybridRow| cmp_desc_f32(b.3, a.3).then_with(|| a.0.cmp(&b.0));
+    if k < ranked.len() {
+        ranked.select_nth_unstable_by(k, by_rank);
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(by_rank);
     ranked
 }
 
@@ -755,12 +772,12 @@ fn hybrid_plan_text(plan: String) -> String {
     }
 }
 
-fn collect_hybrid_candidates(
+async fn collect_hybrid_candidates(
     scan: Scanner,
     value_col: &str,
-    plans: Option<&mut Vec<String>>,
+    executed_plan: Option<&mut String>,
 ) -> FfiResult<Vec<(u64, f32)>> {
-    runtime::block_on(async {
+    async {
         // Both candidate scanners use Lance's default execution options. Render
         // the plan that produced the rows after its metrics are complete.
         let plan = scan.create_plan().await?;
@@ -785,12 +802,12 @@ fn collect_hybrid_candidates(
                 }
             }
         }
-        if let Some(plans) = plans {
-            plans.push(hybrid_plan_text(format_plan(plan)));
+        if let Some(executed_plan) = executed_plan {
+            *executed_plan = hybrid_plan_text(format_plan(plan));
         }
         Ok::<_, anyhow::Error>(out)
-    })
-    .map_err(|err| FfiError::new(ErrorCode::Runtime, err.to_string()))?
+    }
+    .await
     .map_err(|err| {
         FfiError::new(
             ErrorCode::HybridStreamCreate,
@@ -874,6 +891,31 @@ mod tests {
         assert_eq!(normalize_value(f32::NAN, 1.0, 1.0), 0.0);
         assert_eq!(normalize_value(f32::INFINITY, 1.0, 0.0), 0.0);
         assert_eq!(normalize_value(-1e-9, 0.0, -1.0) as f32, 1e-9);
+    }
+
+    #[test]
+    fn hybrid_selects_from_the_full_component_ranges() {
+        // Row 8's discarded distance still sets the normalization range.
+        let vector = vec![(8, 4.0), (1, 2.0), (8, 0.0), (5, 2.0), (9, f32::INFINITY)];
+        let text = vec![
+            (1, 4.0),
+            (8, 0.0),
+            (1, 0.0),
+            (3, 4.0),
+            (6, f32::NEG_INFINITY),
+        ];
+        let expected = [
+            (1, Some(2.0), Some(4.0), 0.75),
+            (3, None, Some(4.0), 0.5),
+            (8, Some(0.0), Some(0.0), 0.5),
+            (5, Some(2.0), None, 0.25),
+            (6, None, Some(f32::NEG_INFINITY), 0.0),
+            (9, Some(f32::INFINITY), None, 0.0),
+        ];
+        for k in 0..=expected.len() + 1 {
+            let ranked = rank_hybrid(vector.clone(), text.clone(), 0.5, k);
+            assert_eq!(ranked, &expected[..k.min(expected.len())]);
+        }
     }
 
     #[test]

@@ -502,8 +502,10 @@ void CheckReadSql(const char *root) {
   fail("lance_normalize_distance_type", hybrid);
   fail("lance_create_knn_stream_ir", knn);
   fail("lance_create_fts_stream_ir", fts);
-  explain("lance_explain_knn_scan_ir", knn);
-  explain("lance_explain_fts_scan_ir", fts);
+  fail("lance_explain_knn_scan_ir", "EXPLAIN " + knn);
+  fail("lance_explain_fts_scan_ir", "EXPLAIN " + fts);
+  fail("lance_search_stream_plan", "EXPLAIN ANALYZE " + knn);
+  fail("lance_search_stream_plan", "EXPLAIN ANALYZE " + fts);
   fail("lance_explain_hybrid_scan_ir", "EXPLAIN " + hybrid);
   fail("lance_create_hybrid_stream_ir", "EXPLAIN ANALYZE " + hybrid, PUBLISH);
 }
