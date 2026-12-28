@@ -259,4 +259,9 @@ CREATE SECRET (
 ## Notes on Secret Redaction
 
 When listing secrets, DuckDB may redact values depending on secret display mode. Additionally, the `TYPE LANCE` secret
-marks keys containing `secret`, `password`, or `token` as redacted by default.
+marks keys containing `secret`, `password`, or `token`, keys ending in `key` or `key_base64`, and the key `credential`
+as redacted by default. This covers credential options such as `ACCOUNT_KEY`, `SAS_KEY`, `SERVICE_ACCOUNT_KEY` and the
+SSE-C aliases accepted by the object store. Identifiers such as `ACCESS_KEY_ID`, `AWS_SSE_KMS_KEY_ID` and `ACCOUNT_NAME`
+stay visible. Redaction affects display only; values are still forwarded to Lance unchanged. Persistent secrets created
+before this rule was added keep their recorded redaction until they are recreated with
+`CREATE OR REPLACE PERSISTENT SECRET`.
