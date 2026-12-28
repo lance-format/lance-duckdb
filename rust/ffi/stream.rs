@@ -95,8 +95,9 @@ mod tests {
     use crate::runtime::{set_interrupt_hook, InterruptHook};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use std::ffi::CStr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Waker;
     use std::time::Duration;
 
     #[test]
@@ -138,12 +139,20 @@ mod tests {
         let held = owner.clone();
         let polls = Arc::new(AtomicUsize::new(0));
         let poll_count = polls.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let stream_released = released.clone();
+        let waker = Arc::new(Mutex::new(None::<Waker>));
+        let stream_waker = waker.clone();
         let batches = futures::stream::poll_fn::<
             datafusion_common::Result<arrow_array::RecordBatch>,
             _,
-        >(move |_| {
+        >(move |cx| {
             let _ = &held;
             poll_count.fetch_add(1, Ordering::SeqCst);
+            if stream_released.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(None);
+            }
+            *stream_waker.lock().unwrap() = Some(cx.waker().clone());
             std::task::Poll::Pending
         });
         let stream =
@@ -181,10 +190,19 @@ mod tests {
             });
             let received = rx.recv_timeout(Duration::from_secs(5));
             if received.is_err() {
-                // Wake the permanently pending stream so the scoped worker can exit
-                // instead of hanging the test when interruption stops working.
+                // A cancellation regression can leave the hook unpolled and the stream
+                // permanently Pending. Release and wake it so the scoped worker exits
+                // and the test fails promptly instead of hanging.
                 checks.store(usize::MAX, Ordering::SeqCst);
-                let _ = rx.recv();
+                released.store(true, Ordering::SeqCst);
+                if let Some(pending) = waker.lock().unwrap().take() {
+                    pending.wake();
+                }
+                if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    // thread::scope would join the stuck worker forever.
+                    eprintln!("interrupt test stream did not wake on release");
+                    std::process::abort();
+                }
                 unsafe { lance_close_stream(stream) };
                 panic!("interrupt did not stop the pending stream");
             }
