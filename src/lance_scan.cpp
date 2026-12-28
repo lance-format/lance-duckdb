@@ -773,8 +773,6 @@ struct LanceExecBindData : public TableFunctionData {
   bool dataset_cache_hit = false;
   ArrowSchemaWrapper schema_root;
   ArrowTableSchema arrow_table;
-  vector<string> names;
-  vector<LogicalType> types;
 
   // Pins a dataset handle checked out at bind time; force a rebind per
   // execution so prepared statements observe external commits (see
@@ -4135,59 +4133,6 @@ struct LanceExecLocalState : public ArrowScanLocalState {
   }
 };
 
-static unique_ptr<FunctionData> LanceExecBind(ClientContext &context,
-                                              TableFunctionBindInput &input,
-                                              vector<LogicalType> &return_types,
-                                              vector<Identifier> &names) {
-  if (input.inputs.size() != 2 || input.inputs[0].IsNull() ||
-      input.inputs[1].IsNull()) {
-    throw InvalidInputException("__lance_exec requires (path, exec_ir)");
-  }
-
-  auto result = make_uniq<LanceExecBindData>();
-  result->file_path = input.inputs[0].GetValue<string>();
-  result->exec_ir =
-      input.inputs[1].DefaultCastAs(LogicalType::BLOB).GetValue<string>();
-
-  result->dataset_entry = LanceGetOrOpenDatasetEntry(
-      context, result->file_path, &result->dataset_cache_hit);
-  result->dataset =
-      result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
-  if (!result->dataset) {
-    throw IOException("Failed to open Lance dataset: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-
-  auto *schema_handle = lance_get_exec_schema(
-      result->dataset,
-      result->exec_ir.empty()
-          ? nullptr
-          : reinterpret_cast<const uint8_t *>(result->exec_ir.data()),
-      result->exec_ir.size());
-  if (!schema_handle) {
-    throw IOException("Failed to validate Lance exec IR: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-
-  memset(&result->schema_root.arrow_schema, 0,
-         sizeof(result->schema_root.arrow_schema));
-  LanceExportSchema(
-      schema_handle, result->schema_root.arrow_schema,
-      "Failed to export Lance exec schema to Arrow C Data Interface");
-  LanceCoerceArrowSchemaForDuckDB(&result->schema_root.arrow_schema);
-  ArrowTableFunction::PopulateArrowTableSchema(
-      context, result->arrow_table, result->schema_root.arrow_schema);
-  result->names = result->arrow_table.GetNames();
-  result->types = result->arrow_table.GetTypes();
-
-  names.clear();
-  for (const auto &name : result->names) {
-    names.emplace_back(name);
-  }
-  return_types = result->types;
-  return std::move(result);
-}
-
 static unique_ptr<GlobalTableFunctionState>
 LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceExecBindData>();
@@ -4337,12 +4282,11 @@ static void LanceExecGetMetrics(TableFunctionGetMetricsInput &input) {
   input.operator_metrics.SetExtraInfo(std::move(result));
 }
 
-// A plan cannot rebuild these scans from their serialized form: an attached
-// table's scan is bound from its catalog entry and is not in the function
-// catalog, and `__lance_exec` rebound from its serialized arguments receives a
-// corrupted exec IR. Reporting that the way DuckDB's own scans do lets
-// optimizers that copy plans (CTE inlining, window self-joins) keep the
-// original plan instead of failing the query.
+// `__lance_exec` is built only by the exec-pushdown optimizer and is not in
+// the function catalog: deserializing a plan holding it cannot rebind it, and
+// without this callback the name lookup would fail with a Catalog Error.
+// Reporting NotImplemented the way DuckDB's own scans do lets optimizers that
+// copy plans (CTE inlining, window self-joins) keep the original plan.
 static void LanceScanSerialize(Serializer &, const optional_ptr<FunctionData>,
                                const BoundTableFunction &function) {
   throw NotImplementedException("%s cannot be serialized", function.GetName());
@@ -4357,7 +4301,7 @@ LanceScanDeserialize(Deserializer &, BoundTableFunction &function) {
 static TableFunction LanceExecFunction() {
   TableFunction function(
       "__lance_exec", {LogicalType::VARCHAR, LogicalType::BLOB}, LanceExecFunc,
-      LanceExecBind, LanceExecInitGlobal, LanceExecLocalInit);
+      nullptr, LanceExecInitGlobal, LanceExecLocalInit);
   function.serialize = LanceScanSerialize;
   function.deserialize = LanceScanDeserialize;
   function.to_string = LanceExecToString;
@@ -4570,11 +4514,6 @@ void RegisterLanceScan(ExtensionLoader &loader) {
   internal_info.internal = true;
   internal_info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
   loader.RegisterFunction(std::move(internal_info));
-
-  TableFunction exec_fun = LanceExecFunction();
-  CreateTableFunctionInfo exec_info(std::move(exec_fun));
-  exec_info.internal = true;
-  loader.RegisterFunction(std::move(exec_info));
 }
 
 } // namespace duckdb
