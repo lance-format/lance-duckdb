@@ -170,6 +170,19 @@ ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:/
 ----
 DML value contract
 
+# The member cast also accepts VARCHAR range fields and a string-typed ingest
+# member parsed by the VARCHAR-to-STRUCT cast. The detector has to key on the
+# member type DuckDB can cast to a descriptor, not on its child names/types.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///data/a.jpg','position':'0','size':'4'});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := '{''uri'':''file:///data/a.jpg''}');
+----
+DML value contract
+
 # Rejection publishes no metadata commit and leaves the previous default so
 # both insert forms (omitted column and explicit DEFAULT) still use it.
 query I

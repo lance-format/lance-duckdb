@@ -93,35 +93,18 @@ bool LanceIsBlobInput(const LogicalType &type) {
          IsStrictBlobDescriptorType(UnionType::GetMemberType(type, 2));
 }
 
-// Stored default text is reparsed and bound on every INSERT/UPDATE/MERGE.
-// DuckDB can coerce a UNION member holding a URI struct into the ingest or
-// reference member of LANCE_BLOB_INPUT: identifiers are case-insensitive,
-// struct fields are matched by name in any order, missing range fields become
-// NULL, and integral offsets are widened to UBIGINT. Detect that coercible
-// shape here, independently of strict write admission, so no URI-shaped
+// A reparsed default is bound against LanceBlobInputType(): DuckDB's
+// UNION-to-UNION cast matches a source member to the target's reference or
+// ingest tag by (case-insensitive) Identifier name and then applies an
+// ordinary cast from that member's type to the descriptor STRUCT. Judge the
+// member type rather than copying DuckDB's coercion rules by hand: both a
+// string-typed member (VARCHAR-to-STRUCT cast) and any STRUCT member can
+// supply a URI descriptor, whatever its child names, order or field types.
+// Detect that shape independently of strict write admission so no URI-shaped
 // default can reach table metadata.
-static bool IsCoercibleBlobDescriptor(const LogicalType &type) {
-  if (type.id() != LogicalTypeId::STRUCT) {
-    return false;
-  }
-  bool has_uri = false;
-  for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
-    const auto &name = StructType::GetChildName(type, i);
-    const auto &child = StructType::GetChildType(type, i);
-    if (name == "uri") {
-      if (child != LogicalType::VARCHAR) {
-        return false;
-      }
-      has_uri = true;
-    } else if (name == "position" || name == "size") {
-      if (!child.IsIntegral() && child.id() != LogicalTypeId::SQLNULL) {
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-  return has_uri;
+static bool CanCoerceToBlobDescriptor(const LogicalType &type) {
+  return type.id() == LogicalTypeId::STRUCT ||
+         type.id() == LogicalTypeId::VARCHAR;
 }
 
 bool LanceIsBlobInputVariant(const LogicalType &type) {
@@ -131,7 +114,7 @@ bool LanceIsBlobInputVariant(const LogicalType &type) {
   for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
     const auto &name = UnionType::GetMemberName(type, i);
     if ((name == "reference" || name == "ingest") &&
-        IsCoercibleBlobDescriptor(UnionType::GetMemberType(type, i))) {
+        CanCoerceToBlobDescriptor(UnionType::GetMemberType(type, i))) {
       return true;
     }
   }
