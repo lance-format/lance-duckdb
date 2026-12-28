@@ -94,27 +94,20 @@ bool LanceIsBlobInput(const LogicalType &type) {
 }
 
 // A reparsed default is bound against LanceBlobInputType(): DuckDB's
-// UNION-to-UNION cast matches a source member to the target's reference or
+// UNION-to-UNION cast pairs a source member with the target's reference or
 // ingest tag by (case-insensitive) Identifier name and then applies an
-// ordinary cast from that member's type to the descriptor STRUCT. Judge the
-// member type rather than copying DuckDB's coercion rules by hand: both a
-// string-typed member (VARCHAR-to-STRUCT cast) and any STRUCT member can
-// supply a URI descriptor, whatever its child names, order or field types.
-// Detect that shape independently of strict write admission so no URI-shaped
-// default can reach table metadata.
-static bool CanCoerceToBlobDescriptor(const LogicalType &type) {
-  return type.id() == LogicalTypeId::STRUCT ||
-         type.id() == LogicalTypeId::VARCHAR;
-}
-
+// ordinary member cast. That cast set is wider than any structural mimic
+// (VARCHAR and STRUCT, but also ENUM through its VARCHAR fallback), and a
+// member DuckDB cannot cast only fails later at INSERT. Fail closed on the
+// tag spelling instead, independently of strict write admission, so no
+// URI-shaped default can reach table metadata.
 bool LanceIsBlobInputVariant(const LogicalType &type) {
   if (type.id() != LogicalTypeId::UNION) {
     return false;
   }
   for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
     const auto &name = UnionType::GetMemberName(type, i);
-    if ((name == "reference" || name == "ingest") &&
-        CanCoerceToBlobDescriptor(UnionType::GetMemberType(type, i))) {
+    if (name == "reference" || name == "ingest") {
       return true;
     }
   }

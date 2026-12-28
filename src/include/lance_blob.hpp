@@ -43,10 +43,10 @@ LogicalType LanceBlobInputType();
 // exact physical names the Arrow/Rust boundary decodes.
 bool LanceIsBlobInput(const LogicalType &type);
 
-// True for a UNION with a reference/ingest member DuckDB can cast into a Blob
-// descriptor, including the unaliased single-member union_value() form. Used
-// only to keep such expressions out of stored defaults, not to admit them at
-// write time.
+// True for a UNION with a reference/ingest member, the shape DuckDB can bind
+// into the Blob write input contract, including the unaliased single-member
+// union_value() form. Used only to keep such expressions out of stored
+// defaults, not to admit them at write time.
 bool LanceIsBlobInputVariant(const LogicalType &type);
 
 // Validate and normalize a SQL value into the shared write input
