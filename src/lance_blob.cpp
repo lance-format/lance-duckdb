@@ -55,17 +55,40 @@ LogicalType LanceBlobInputType() {
       .WithAlias(LANCE_BLOB_INPUT_TYPE_NAME);
 }
 
-static bool IsBlobDescriptorType(const LogicalType &type) {
+static bool IsInferredOffsetType(const LogicalType &type) {
+  // union_value() infers untyped NULLs as "NULL" and integer literals as
+  // INTEGER instead of the descriptor's UBIGINT.
+  switch (type.id()) {
+  case LogicalTypeId::UBIGINT:
+  case LogicalTypeId::BIGINT:
+  case LogicalTypeId::INTEGER:
+  case LogicalTypeId::SQLNULL:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool IsBlobDescriptorShape(const LogicalType &type,
+                                  bool allow_inferred_offsets) {
   if (type.id() != LogicalTypeId::STRUCT ||
       StructType::GetChildCount(type) != 3) {
     return false;
   }
-  return StructType::GetChildName(type, 0).GetIdentifierName() == "uri" &&
+  const auto &position = StructType::GetChildType(type, 1);
+  const auto &size = StructType::GetChildType(type, 2);
+  return StructType::GetChildName(type, 0) == "uri" &&
          StructType::GetChildType(type, 0) == LogicalType::VARCHAR &&
-         StructType::GetChildName(type, 1).GetIdentifierName() == "position" &&
-         StructType::GetChildType(type, 1) == LogicalType::UBIGINT &&
-         StructType::GetChildName(type, 2).GetIdentifierName() == "size" &&
-         StructType::GetChildType(type, 2) == LogicalType::UBIGINT;
+         StructType::GetChildName(type, 1) == "position" &&
+         (allow_inferred_offsets ? IsInferredOffsetType(position)
+                                 : position == LogicalType::UBIGINT) &&
+         StructType::GetChildName(type, 2) == "size" &&
+         (allow_inferred_offsets ? IsInferredOffsetType(size)
+                                 : size == LogicalType::UBIGINT);
+}
+
+static bool IsBlobDescriptorType(const LogicalType &type) {
+  return IsBlobDescriptorShape(type, false);
 }
 
 bool LanceIsBlobInput(const LogicalType &type) {
@@ -80,11 +103,11 @@ bool LanceIsBlobInput(const LogicalType &type) {
   if (UnionType::GetMemberCount(type) != 3) {
     return false;
   }
-  return UnionType::GetMemberName(type, 0).GetIdentifierName() == "bytes" &&
+  return UnionType::GetMemberName(type, 0) == "bytes" &&
          UnionType::GetMemberType(type, 0) == LogicalType::BLOB &&
-         UnionType::GetMemberName(type, 1).GetIdentifierName() == "reference" &&
+         UnionType::GetMemberName(type, 1) == "reference" &&
          IsBlobDescriptorType(UnionType::GetMemberType(type, 1)) &&
-         UnionType::GetMemberName(type, 2).GetIdentifierName() == "ingest" &&
+         UnionType::GetMemberName(type, 2) == "ingest" &&
          IsBlobDescriptorType(UnionType::GetMemberType(type, 2));
 }
 
@@ -93,18 +116,34 @@ bool LanceIsBlobInputVariant(const LogicalType &type) {
       UnionType::GetMemberCount(type) == 0) {
     return false;
   }
+  if (LanceIsBlobInput(type)) {
+    return true;
+  }
   // Reparsing stored default text loses the alias, and union_value() builds a
-  // single-member UNION for the selected tag with inferred member types (NULL
-  // or INTEGER rather than UBIGINT). Match the names of any non-empty subset of
-  // the write input contract; writes still use the strict LanceIsBlobInput
-  // check, so widening only this default guard cannot admit new write values.
+  // subset of the contract with inferred member types (NULL or INTEGER rather
+  // than UBIGINT). A descriptor-shaped URI member is what makes such a UNION
+  // a blob input; member names alone also match legal user unions such as
+  // UNION(bytes INTEGER). Writes still use the strict LanceIsBlobInput check,
+  // so widening only this default guard cannot admit new write values.
+  bool has_descriptor = false;
   for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
-    const auto name = UnionType::GetMemberName(type, i).GetIdentifierName();
-    if (name != "bytes" && name != "reference" && name != "ingest") {
+    const auto &name = UnionType::GetMemberName(type, i);
+    const auto &member = UnionType::GetMemberType(type, i);
+    if (name == "bytes") {
+      if (member != LogicalType::BLOB &&
+          member.id() != LogicalTypeId::SQLNULL) {
+        return false;
+      }
+    } else if (name == "reference" || name == "ingest") {
+      if (!IsBlobDescriptorShape(member, true)) {
+        return false;
+      }
+      has_descriptor = true;
+    } else {
       return false;
     }
   }
-  return true;
+  return has_descriptor;
 }
 
 // Require an absolute URI. Relative paths would otherwise be resolved against

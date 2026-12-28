@@ -133,9 +133,21 @@ ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:/
 DML value contract
 
 # union_value() infers member types too: untyped NULLs are not UBIGINT, so the
-# guard must key on member names rather than the descriptor shape.
+# guard must key on the descriptor shape rather than exact types.
 statement error
 ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL,'size':NULL});
+----
+DML value contract
+
+# DuckDB identifiers are case-insensitive, so a mixed-case member name still
+# denotes the canonical ingest tag in both the single-member and full contracts.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(InGeSt := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT), InGeSt STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT));
 ----
 DML value contract
 
@@ -150,6 +162,20 @@ WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'
   AND column_default = 'X''00''';
 ----
 1
+
+# A generic UNION sharing a member name with the write contract is not a blob
+# input. ValidateLanceStoredDefault is shared by ALTER COLUMN SET DEFAULT and
+# ADD COLUMN ... DEFAULT, so neither path may reject legal scalar defaults.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT (union_extract(union_value(bytes := 42), 'bytes'));
+
+statement ok
+INSERT INTO ns.t (id) VALUES (6);
+
+query I
+SELECT v FROM ns.t WHERE id = 6;
+----
+42
 
 # Nested targets cannot receive a default that metadata restore never reads.
 statement error
