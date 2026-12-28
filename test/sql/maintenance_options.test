@@ -102,3 +102,50 @@ ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (
 );
 ----
 num_indices_to_merge is invalid for mode='retrain'
+
+statement error
+ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (
+  mode = 'append',
+  retrain = true
+);
+----
+retrain=true conflicts with mode='append'
+
+statement error
+ALTER TABLE '{TEST_DIR}/maintenance_options.lance' OPTIMIZE INDEXES WITH (
+  mode = 'auto',
+  retrain = true
+);
+----
+retrain=true conflicts with mode='auto'
+
+statement error
+ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (
+  mode = 'merge',
+  retrain = true
+);
+----
+retrain=true conflicts with mode='merge'
+
+statement error
+ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (
+  mode = 'retrain',
+  retrain = false
+);
+----
+retrain=false conflicts with mode='retrain'
+
+query TTT
+ALTER INDEX id_idx_opt
+ON '{TEST_DIR}/maintenance_options.lance'
+OPTIMIZE WITH (MODE = 'append');
+----
+optimize_index	{TEST_DIR}/maintenance_options.lance	<REGEX>:\{.*"index_name":"id_idx_opt".*"mode":"append".*\}
+
+query TTT
+OPTIMIZE '{TEST_DIR}/maintenance_options.lance' WITH (
+  TARGET_ROWS_PER_FRAGMENT = 1024,
+  MAX_OVERLAYS_PER_FRAGMENT = NULL
+);
+----
+compact	{TEST_DIR}/maintenance_options.lance	<REGEX>:\{.*"fragments_removed".*"files_added".*\}
