@@ -95,7 +95,7 @@ These keys are commonly used across providers:
 - `ALLOW_INVALID_CERTIFICATES`: Allow invalid TLS certificates (use with care).
 - `CONNECT_TIMEOUT`: Connection timeout (string value forwarded to Lance).
 - `TIMEOUT`: Per-request deadline of the object_store HTTP client on S3, GCS and Azure, from connect until the response body is read. Use a duration with a unit such as `60s` or `500ms`; nonzero values require a unit (bare `0` is accepted). Defaults to 30 seconds. OpenDAL-based backends do not read it.
-- `REQUEST_TIMEOUT`: Deprecated alias of `TIMEOUT`, ignored when `TIMEOUT` is also set.
+- `REQUEST_TIMEOUT`: Deprecated alias of `TIMEOUT`, ignored when `TIMEOUT` or a provider-prefixed deadline such as `AWS_TIMEOUT` is also set.
 - `CLIENT_MAX_RETRIES`: Retry count for object store client.
 - `CLIENT_RETRY_TIMEOUT`: Retry timeout for object store client.
 - `DOWNLOAD_RETRY_COUNT`: Download retry count for reads.

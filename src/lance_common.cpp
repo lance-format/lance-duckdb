@@ -232,13 +232,24 @@ void LanceFillStorageOptionsFromSecrets(ClientContext &context,
   }
 
   // object_store reads the request deadline only as `timeout`. The documented
-  // `request_timeout` is a legacy alias; the canonical key wins on a conflict,
-  // as in lance-io's own alias handling. Deciding that before the loop keeps
-  // the result independent of secret_map's iteration order.
-  Value canonical_timeout;
-  const bool has_timeout =
-      kv_secret->TryGetValue("timeout", canonical_timeout) &&
-      !canonical_timeout.IsNull();
+  // `request_timeout` is a legacy alias; a canonical deadline wins on a
+  // conflict, as in lance-io's own alias handling. Provider-prefixed spellings
+  // resolve to the same ClientConfigKey::Timeout (AmazonS3ConfigKey strips
+  // "aws_", AzureConfigKey "azure_", GoogleCloudStorageConfigKey "google_"),
+  // so translating over one would override a deadline that existing secrets
+  // already rely on. Deciding that before the loop keeps the result independent
+  // of secret_map's iteration order.
+  bool has_timeout = false;
+  for (auto &kv : kv_secret->secret_map) {
+    if (kv.second.IsNull()) {
+      continue;
+    }
+    if (kv.first == "timeout" || kv.first == "aws_timeout" ||
+        kv.first == "azure_timeout" || kv.first == "google_timeout") {
+      has_timeout = true;
+      break;
+    }
+  }
 
   for (auto &kv : kv_secret->secret_map) {
     if (kv.second.IsNull()) {
