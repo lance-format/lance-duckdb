@@ -72,6 +72,9 @@ jobs:
       - name: Check direct search on managed REST tables
         run: python3 test/scripts/check_direct_search_rest.py --library build/release/src/libduckdb.so
 
+      - name: Check namespace filter retry on refused requests
+        run: python3 test/scripts/check_namespace_filter_retry.py --library build/release/src/libduckdb.so
+
       - name: Check AT TIMESTAMP dataset identity
         run: python3 test/scripts/check_time_travel_at_rest.py --library build/release/src/libduckdb.so
 

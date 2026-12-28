@@ -21,7 +21,7 @@ use lance_namespace::LanceNamespace;
 use lance_namespace_impls::DirectoryNamespaceBuilder;
 
 use crate::constants::ROW_ID_COLUMN;
-use crate::error::{clear_last_error, set_last_error, ErrorCode};
+use crate::error::{clear_last_error, downcast_namespace_error, set_last_error, ErrorCode};
 use crate::runtime;
 
 use super::namespace::build_config as rest_namespace_builder;
@@ -251,6 +251,28 @@ fn apply_base_request(config: &ParsedNamespaceQueryConfig, request: &mut QueryTa
     }
 }
 
+/// A typed refusal of the request itself does not depend on the pushed filter,
+/// so it gets its own code and callers surface it instead of retrying unfiltered.
+fn query_table_error(context: &str, err: lance_core::Error) -> FfiError {
+    use lance_namespace::NamespaceError as E;
+    let typed = downcast_namespace_error(&err);
+    let code = match typed {
+        Some(
+            E::Throttling { .. }
+            | E::ServiceUnavailable { .. }
+            | E::Unauthenticated { .. }
+            | E::PermissionDenied { .. }
+            | E::TableNotFound { .. },
+        ) => ErrorCode::NamespaceQueryRejected,
+        _ => ErrorCode::NamespaceQueryTable,
+    };
+    let mut message = format!("{context}: {err}");
+    if let Some(delay) = typed.and_then(|e| e.retry_after()) {
+        message.push_str(&format!(" (retry after {}s)", delay.as_secs()));
+    }
+    FfiError::new(code, message)
+}
+
 async fn execute_query_table(
     config: ParsedNamespaceQueryConfig,
     request: QueryTableRequest,
@@ -274,12 +296,7 @@ async fn execute_query_table(
                 .query_table(request)
                 .await
                 .map(|bytes| bytes.to_vec())
-                .map_err(|err| {
-                    FfiError::new(
-                        ErrorCode::NamespaceQueryTable,
-                        format!("dir namespace query_table: {err}"),
-                    )
-                })
+                .map_err(|err| query_table_error("dir namespace query_table", err))
         }
         NamespaceBackend::Rest {
             endpoint,
@@ -302,12 +319,7 @@ async fn execute_query_table(
                 .query_table(request)
                 .await
                 .map(|bytes| bytes.to_vec())
-                .map_err(|err| {
-                    FfiError::new(
-                        ErrorCode::NamespaceQueryTable,
-                        format!("namespace query_table: {err}"),
-                    )
-                })
+                .map_err(|err| query_table_error("namespace query_table", err))
         }
     }
 }
@@ -970,6 +982,71 @@ mod tests {
     use datafusion_expr::{col, lit};
 
     use super::*;
+
+    #[test]
+    fn query_table_error_separates_refusals_from_filter_failures() {
+        use lance_namespace::NamespaceError as E;
+        use std::time::Duration;
+
+        fn code_of(err: E) -> i32 {
+            let err: lance_core::Error = err.into();
+            query_table_error("namespace query_table", err).code as i32
+        }
+
+        for refused in [
+            E::Throttling {
+                message: "slow down".into(),
+                retry_after: Some(Duration::from_secs(2)),
+            },
+            E::ServiceUnavailable {
+                message: "down".into(),
+            },
+            E::Unauthenticated {
+                message: "no token".into(),
+            },
+            E::PermissionDenied {
+                message: "denied".into(),
+            },
+            E::TableNotFound {
+                message: "gone".into(),
+            },
+        ] {
+            assert_eq!(code_of(refused), ErrorCode::NamespaceQueryRejected as i32);
+        }
+        for retriable in [
+            E::InvalidInput {
+                message: "unsupported filter".into(),
+            },
+            E::Unsupported {
+                message: "unsupported".into(),
+            },
+            E::Internal {
+                message: "decode".into(),
+            },
+            E::TableColumnNotFound {
+                message: "missing".into(),
+            },
+        ] {
+            assert_eq!(code_of(retriable), ErrorCode::NamespaceQueryTable as i32);
+        }
+
+        let throttled: lance_core::Error = E::Throttling {
+            message: "slow down".into(),
+            retry_after: Some(Duration::from_secs(2)),
+        }
+        .into();
+        let message = query_table_error("namespace query_table", throttled).message;
+        assert!(message.contains("slow down"), "{message}");
+        assert!(message.ends_with("(retry after 2s)"), "{message}");
+
+        let plain: lance_core::Error = E::Throttling {
+            message: "slow down".into(),
+            retry_after: None,
+        }
+        .into();
+        let message = query_table_error("namespace query_table", plain).message;
+        assert!(!message.contains("retry after"), "{message}");
+    }
 
     fn rest_config(columns: &[&str]) -> ParsedNamespaceQueryConfig {
         ParsedNamespaceQueryConfig {

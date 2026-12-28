@@ -549,7 +549,8 @@ struct LanceKnnLocalState : public ArrowScanLocalState {
 // without it and DuckDB re-applies the filters after top-k. The explicit
 // namespace filter is unaffected by the retry -- it travels in the query
 // config, not in the IR. With prefilter=true the IR is required for
-// correctness, so the failure surfaces to the caller.
+// correctness, so the failure surfaces to the caller. A namespace refusal is
+// not a filter problem, so it surfaces too.
 template <class GLOBAL, class LOCAL, class CREATE>
 static void *CreateLanceSearchStreamWithFallback(ClientContext &context,
                                                  GLOBAL &global, LOCAL &local,
@@ -561,7 +562,8 @@ static void *CreateLanceSearchStreamWithFallback(ClientContext &context,
           : reinterpret_cast<const uint8_t *>(global.lance_filter_ir.data());
   LanceInterruptScope interrupt_scope(context);
   auto *stream = create(filter_ir, global.lance_filter_ir.size());
-  if (!stream && filter_ir && !prefilter) {
+  if (!stream && filter_ir && !prefilter &&
+      lance_last_error_code() != LANCE_FFI_NAMESPACE_QUERY_REJECTED) {
     // Do not retry an interrupted candidate scan without its filter.
     LanceThrowIfInterrupted(context, "Lance search filter pushdown failed");
     LanceTakeCheckedError("Lance search filter pushdown failed");

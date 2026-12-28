@@ -14,6 +14,8 @@ bool LanceNamespaceQueryTableEnabled(ClientContext &context);
 
 constexpr int32_t LANCE_FFI_PANIC = 70;
 constexpr int32_t LANCE_FFI_TAG_REJECTED = 71;
+// Mirrored by ErrorCode::NamespaceQueryRejected in rust/error.rs.
+constexpr int32_t LANCE_FFI_NAMESPACE_QUERY_REJECTED = 72;
 struct LanceErrorSnapshot {
   int32_t code;
   string message;
