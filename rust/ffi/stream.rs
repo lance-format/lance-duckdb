@@ -154,13 +154,14 @@ mod tests {
         // thread that installed the hook.
         let (tx, rx) = std::sync::mpsc::channel();
         let stream_addr = stream as usize;
+        let checks = AtomicUsize::new(0);
         std::thread::scope(|scope| {
+            let checks = &checks;
             scope.spawn(move || {
                 let stream = stream_addr as *mut c_void;
-                let checks = AtomicUsize::new(0);
                 set_interrupt_hook(Some(InterruptHook::new(
                     interrupted_after_three_checks,
-                    &checks as *const AtomicUsize as *mut c_void,
+                    checks as *const AtomicUsize as *mut c_void,
                 )));
                 let mut batch = ptr::null_mut();
                 let rc = unsafe { lance_stream_next(stream, &mut batch) };
@@ -178,7 +179,16 @@ mod tests {
                 set_interrupt_hook(None);
                 tx.send((rc, batch.is_null(), code, message)).unwrap();
             });
-            let (rc, no_batch, code, message) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let received = rx.recv_timeout(Duration::from_secs(5));
+            if received.is_err() {
+                // Wake the permanently pending stream so the scoped worker can exit
+                // instead of hanging the test when interruption stops working.
+                checks.store(usize::MAX, Ordering::SeqCst);
+                let _ = rx.recv();
+                unsafe { lance_close_stream(stream) };
+                panic!("interrupt did not stop the pending stream");
+            }
+            let (rc, no_batch, code, message) = received.unwrap();
             assert_eq!(rc, -1);
             assert!(no_batch);
             assert_eq!(code, ErrorCode::StreamNext as i32);

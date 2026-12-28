@@ -30,11 +30,13 @@ def main():
     interrupt = bind("interrupt", None, ptr)
     query = bind("query", c.c_int, ptr, c.c_char_p, c.POINTER(Result))
     error = bind("result_error", c.c_char_p, c.POINTER(Result))
-    chunk_count = bind("result_chunk_count", c.c_int64, c.POINTER(Result))
-    get_chunk = bind("result_get_chunk", ptr, c.POINTER(Result), c.c_int64)
+    # These two take duckdb_result by value, unlike duckdb_query/duckdb_result_error.
+    chunk_count = bind("result_chunk_count", c.c_int64, Result)
+    get_chunk = bind("result_get_chunk", ptr, Result, c.c_int64)
     chunk_size = bind("data_chunk_get_size", c.c_uint64, ptr)
     get_vector = bind("data_chunk_get_vector", ptr, ptr, c.c_uint64)
     vector_data = bind("vector_get_data", ptr, ptr)
+    destroy_chunk = bind("destroy_data_chunk", None, c.POINTER(ptr))
     destroy = bind("destroy_result", None, c.POINTER(Result))
 
     class DuckString(c.Structure):
@@ -111,13 +113,16 @@ def main():
             if query(client, statement.encode(), c.byref(result)):
                 raise RuntimeError(error(c.byref(result)).decode())
             parts = []
-            for index in range(chunk_count(c.byref(result))):
-                chunk = get_chunk(c.byref(result), index)
-                strings = c.cast(vector_data(get_vector(chunk, 1)), c.POINTER(DuckString))
-                for row in range(chunk_size(chunk)):
-                    value = strings[row]
-                    raw = c.addressof(value) + 4 if value.length <= 12 else value.ptr
-                    parts.append(c.string_at(raw, value.length).decode())
+            for index in range(chunk_count(result)):
+                chunk = ptr(get_chunk(result, index))
+                try:
+                    strings = c.cast(vector_data(get_vector(chunk, 1)), c.POINTER(DuckString))
+                    for row in range(chunk_size(chunk)):
+                        value = strings[row]
+                        raw = c.addressof(value) + 4 if value.length <= 12 else value.ptr
+                        parts.append(c.string_at(raw, value.length).decode())
+                finally:
+                    destroy_chunk(c.byref(chunk))
             return "\n".join(parts)
         finally:
             destroy(c.byref(result))
@@ -155,7 +160,7 @@ def main():
                         "sample",
                         "SELECT count(DISTINCT id) FROM 's3://data/sample.lance' TABLESAMPLE SYSTEM (100 PERCENT)",
                         4096,
-                        "Lance Sampling Pushdown",
+                        '"Lance Sampling Pushdown": "true"',
                     ),
                     (
                         "fts",
