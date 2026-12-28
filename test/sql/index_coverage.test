@@ -1,0 +1,84 @@
+# name: test/sql/index_coverage.test
+# description: SHOW INDEXES WITH COVERAGE distinguishes catch-up from segment consolidation
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/coverage' AS cov (TYPE LANCE);
+
+statement ok
+COPY (SELECT i AS id, [i::FLOAT, 1]::FLOAT[2] AS v, 'orchid' AS body FROM range(32) t(i))
+TO '{TEST_DIR}/coverage/search.docs.lance' (FORMAT lance, max_rows_per_file 16);
+
+statement ok
+CREATE INDEX v_idx ON cov."search.docs" (v) USING IVF_FLAT WITH (num_partitions=1, metric_type='l2');
+
+statement ok
+CREATE INDEX body_idx ON cov."search.docs" (body) USING INVERTED;
+
+statement ok
+COPY (SELECT i AS id, [i::FLOAT, 1]::FLOAT[2] AS v, 'violet' AS body FROM range(32, 64) t(i))
+TO '{TEST_DIR}/coverage/search.docs.lance' (FORMAT lance, mode 'append', max_rows_per_file 16);
+
+query TTTIT
+SHOW INDEXES ON cov."search.docs";
+----
+body_idx	Inverted	body	32	<REGEX>:.*
+v_idx	IVF_FLAT	v	32	<REGEX>:.*
+
+query TTTITIIIII
+SHOW INDEXES FROM cov.main."search.docs" WITH COVERAGE;
+----
+body_idx	Inverted	body	32	<REGEX>:.*	1	2	4	2	0
+v_idx	IVF_FLAT	v	32	<REGEX>:.*	1	2	4	2	0
+
+# Compaction remaps two indexed fragments to one. The system index has no data coverage.
+statement ok
+OPTIMIZE cov."search.docs" WITH (target_rows_per_fragment=1024, defer_index_remap=true);
+
+query TTTITIIIII
+SHOW INDEXES ON '{TEST_DIR}/coverage/search.docs.lance' WITH COVERAGE;
+----
+__lance_frag_reuse	FragmentReuse	(empty)	64	{}	1	NULL	NULL	NULL	NULL
+body_idx	Inverted	body	32	<REGEX>:.*	1	1	2	1	0
+v_idx	IVF_FLAT	v	32	<REGEX>:.*	1	1	2	1	0
+
+statement ok
+ALTER INDEX v_idx ON cov."search.docs" OPTIMIZE WITH (mode='append');
+
+query TTTITIIIII
+SHOW INDEXES ON cov."search.docs" WITH COVERAGE;
+----
+__lance_frag_reuse	FragmentReuse	(empty)	64	{}	1	NULL	NULL	NULL	NULL
+body_idx	Inverted	body	32	<REGEX>:.*	1	1	2	1	0
+v_idx	IVF_FLAT	v	64	<REGEX>:.*	2	2	2	0	0
+
+# Consolidating the vector segments preserves both the row and fragment counts.
+statement ok
+ALTER INDEX v_idx ON cov."search.docs" OPTIMIZE WITH (mode='merge', num_indices_to_merge=2);
+
+query TTTITIIIII
+SHOW INDEXES ON cov."search.docs" WITH COVERAGE;
+----
+__lance_frag_reuse	FragmentReuse	(empty)	64	{}	1	NULL	NULL	NULL	NULL
+body_idx	Inverted	body	32	<REGEX>:.*	1	1	2	1	0
+v_idx	IVF_FLAT	v	64	<REGEX>:.*	1	2	2	0	0
+
+statement ok
+DELETE FROM cov."search.docs" WHERE id >= 32;
+
+query TTTITIIIII
+SHOW INDEXES ON cov."search.docs" WITH COVERAGE;
+----
+__lance_frag_reuse	FragmentReuse	(empty)	32	{}	1	NULL	NULL	NULL	NULL
+body_idx	Inverted	body	32	<REGEX>:.*	1	1	1	0	0
+v_idx	IVF_FLAT	v	32	<REGEX>:.*	1	1	1	0	1
+
+statement error
+SHOW INDEXES ON cov."search.docs" WITH COVERAGE extra;
+----
+syntax error
+
+statement ok
+DETACH cov;

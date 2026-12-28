@@ -409,6 +409,12 @@ SHOW INDEXES ON '{TEST_DIR}/index_ddl_untrained.lance';
 ----
 label_idx_untrained	<REGEX>:.*	label	0	<REGEX>:.*
 
+# A committed, untrained index has known zero coverage.
+query TTTITIIIII
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_untrained.lance' WITH COVERAGE;
+----
+label_idx_untrained	BTree	label	0	<REGEX>:.*	1	0	1	1	0
+
 statement ok
 DROP INDEX label_idx_untrained ON '{TEST_DIR}/index_ddl_untrained.lance';
 

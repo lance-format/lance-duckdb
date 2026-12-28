@@ -775,6 +775,7 @@ static void BuildLanceParamsJsonFromDuckdbWithOptions(
 
 struct LanceIndexListBindData final : public TableFunctionData {
   LanceDatasetReference target;
+  bool with_coverage = false;
   ArrowSchemaWrapper schema_root;
   ArrowTableSchema arrow_table;
 };
@@ -804,11 +805,12 @@ struct LanceIndexListLocalState final : public ArrowScanLocalState {
 
 static unique_ptr<FunctionData>
 BindIndexListSchema(ClientContext &context, LanceDatasetReference target,
-                    vector<LogicalType> &return_types,
+                    bool with_coverage, vector<LogicalType> &return_types,
                     vector<Identifier> &names) {
   auto result = make_uniq<LanceIndexListBindData>();
   result->target = std::move(target);
-  auto *schema_handle = lance_get_index_list_schema();
+  result->with_coverage = with_coverage;
+  auto *schema_handle = lance_get_index_list_schema(with_coverage);
   if (!schema_handle) {
     throw IOException("Failed to get Lance index list schema" +
                       LanceFormatErrorSuffix());
@@ -831,8 +833,8 @@ static unique_ptr<FunctionData>
 LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
                    vector<LogicalType> &return_types,
                    vector<Identifier> &names) {
-  if (input.inputs.size() != 1) {
-    throw BinderException("__lance_indexes requires exactly one input");
+  if (input.inputs.size() != 2) {
+    throw BinderException("__lance_indexes requires (uri, with_coverage)");
   }
   if (input.inputs[0].IsNull()) {
     throw BinderException("__lance_indexes dataset uri cannot be NULL");
@@ -842,7 +844,8 @@ LanceIndexListBind(ClientContext &context, TableFunctionBindInput &input,
   if (path.empty()) {
     throw BinderException("__lance_indexes dataset uri cannot be empty");
   }
-  return BindIndexListSchema(context, {std::move(path), false}, return_types,
+  return BindIndexListSchema(context, {std::move(path), false},
+                             input.inputs[1].GetValue<bool>(), return_types,
                              names);
 }
 
@@ -870,9 +873,9 @@ static unique_ptr<FunctionData>
 LanceIndexListTableBind(ClientContext &context, TableFunctionBindInput &input,
                         vector<LogicalType> &return_types,
                         vector<Identifier> &names) {
-  if (input.inputs.size() != 3) {
-    throw BinderException(
-        "__lance_indexes_table requires (catalog, schema, table)");
+  if (input.inputs.size() != 4) {
+    throw BinderException("__lance_indexes_table requires (catalog, schema, "
+                          "table, with_coverage)");
   }
   if (input.inputs[0].IsNull() || input.inputs[1].IsNull() ||
       input.inputs[2].IsNull()) {
@@ -891,7 +894,7 @@ LanceIndexListTableBind(ClientContext &context, TableFunctionBindInput &input,
 
   return BindIndexListSchema(
       context, LanceResolvedDataset{string(), &lance_entry}.Reference(),
-      return_types, names);
+      input.inputs[3].GetValue<bool>(), return_types, names);
 }
 
 static unique_ptr<GlobalTableFunctionState>
@@ -931,7 +934,8 @@ LanceIndexListInitLocal(ExecutionContext &context,
     pinned = make_shared_ptr<LanceDatasetCacheEntry>(LanceDatasetHandle(handle),
                                                      display_uri);
   }
-  result->stream = lance_create_index_list_stream(pinned->Handle(), pending);
+  result->stream = lance_create_index_list_stream(pinned->Handle(), pending,
+                                                  bind.with_coverage);
   if (!result->stream) {
     throw IOException("Failed to open Lance index list stream" +
                       LanceFormatErrorSuffix());
@@ -1010,19 +1014,20 @@ static void LanceIndexListFunc(ClientContext &context, TableFunctionInput &data,
 }
 
 static TableFunction LanceInternalIndexesTableFunction() {
-  TableFunction f("__lance_indexes", {LogicalType::VARCHAR}, LanceIndexListFunc,
-                  LanceIndexListBind, LanceIndexListInitGlobal,
-                  LanceIndexListInitLocal);
+  TableFunction f("__lance_indexes",
+                  {LogicalType::VARCHAR, LogicalType::BOOLEAN},
+                  LanceIndexListFunc, LanceIndexListBind,
+                  LanceIndexListInitGlobal, LanceIndexListInitLocal);
   f.projection_pushdown = true;
   return f;
 }
 
 static TableFunction LanceInternalIndexesTableTableFunction() {
-  TableFunction f(
-      "__lance_indexes_table",
-      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-      LanceIndexListFunc, LanceIndexListTableBind, LanceIndexListInitGlobal,
-      LanceIndexListInitLocal);
+  TableFunction f("__lance_indexes_table",
+                  {LogicalType::VARCHAR, LogicalType::VARCHAR,
+                   LogicalType::VARCHAR, LogicalType::BOOLEAN},
+                  LanceIndexListFunc, LanceIndexListTableBind,
+                  LanceIndexListInitGlobal, LanceIndexListInitLocal);
   f.projection_pushdown = true;
   return f;
 }
@@ -1593,6 +1598,7 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
   bool train = true;
   // IF NOT EXISTS on CREATE INDEX, IF EXISTS on DROP INDEX.
   bool if_clause = false;
+  bool with_coverage = false;
 
   unique_ptr<ParserExtensionParseData> Copy() const override {
     auto out = make_uniq<LanceIndexParseData>(kind);
@@ -1606,6 +1612,7 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
     out->replace = replace;
     out->train = train;
     out->if_clause = if_clause;
+    out->with_coverage = with_coverage;
     return std::move(out);
   }
 
@@ -1619,7 +1626,8 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
       return "DROP INDEX " + string(if_clause ? "IF EXISTS " : "") +
              index_name + " ON " + target_sql;
     case LanceIndexStmtKind::Show:
-      return "SHOW INDEXES ON " + target_sql;
+      return "SHOW INDEXES ON " + target_sql +
+             (with_coverage ? " WITH COVERAGE" : "");
     default:
       return "LANCE INDEX STMT";
     }
@@ -1822,11 +1830,13 @@ static ParserExtensionParseResult LanceIndexParse(ParserExtensionInfo *,
       rest = TrimCopy(rest.substr(consumed));
     }
 
-    if (!rest.empty()) {
+    const bool with_coverage = ConsumeKeyword(rest, "with");
+    if ((with_coverage && !ConsumeKeyword(rest, "coverage")) || !rest.empty()) {
       return ParserExtensionParseResult();
     }
 
     auto out = make_uniq<LanceIndexParseData>(LanceIndexStmtKind::Show);
+    out->with_coverage = with_coverage;
     out->target_sql = target_sql;
     out->target_is_path = target_is_path;
     out->dataset_uri = dataset_uri;
@@ -1940,7 +1950,8 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
         throw BinderException("dataset uri cannot be empty");
       }
       result.function = LanceInternalIndexesTableFunction();
-      result.parameters = {Value(parse_data->dataset_uri)};
+      result.parameters = {Value(parse_data->dataset_uri),
+                           Value::BOOLEAN(parse_data->with_coverage)};
     } else {
       if (!qname) {
         throw InternalException("SHOW INDEX is missing a target");
@@ -1948,7 +1959,8 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       result.function = LanceInternalIndexesTableTableFunction();
       result.parameters = {Value(qname->Catalog().GetIdentifierName()),
                            Value(qname->Schema().GetIdentifierName()),
-                           Value(qname->Name().GetIdentifierName())};
+                           Value(qname->Name().GetIdentifierName()),
+                           Value::BOOLEAN(parse_data->with_coverage)};
     }
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
