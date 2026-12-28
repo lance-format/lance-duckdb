@@ -88,6 +88,30 @@ bool LanceIsBlobInput(const LogicalType &type) {
          IsBlobDescriptorType(UnionType::GetMemberType(type, 2));
 }
 
+bool LanceIsBlobInputVariant(const LogicalType &type) {
+  if (type.id() != LogicalTypeId::UNION ||
+      UnionType::GetMemberCount(type) == 0) {
+    return false;
+  }
+  // Reparsing stored default text loses the alias, and union_value() builds a
+  // single-member UNION for the selected tag. Guard defaults with any
+  // non-empty subset of the named member contract; writes still use the
+  // canonical LanceIsBlobInput check.
+  for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+    const auto name = UnionType::GetMemberName(type, i).GetIdentifierName();
+    const auto &member = UnionType::GetMemberType(type, i);
+    if (name == "bytes" && member == LogicalType::BLOB) {
+      continue;
+    }
+    if ((name == "reference" || name == "ingest") &&
+        IsBlobDescriptorType(member)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 // Require an absolute URI. Relative paths would otherwise be resolved against
 // the query process's working directory, which is not part of the SQL value
 // contract. Scheme support and URI normalization stay with Lance.

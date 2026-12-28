@@ -119,6 +119,24 @@ SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.
 ----
 0
 
+# Reparsed defaults can rebuild the write input as an unaliased UNION, either
+# as the single union_value() member or the full member contract. Neither may
+# reach metadata: both break later INSERT once the default is reparsed as BLOB.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT), ingest STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT));
+----
+DML value contract
+
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
 query I
 SELECT count(*) FROM duckdb_columns()
 WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'

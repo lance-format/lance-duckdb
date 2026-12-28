@@ -104,13 +104,14 @@ static void RestoreColumnDefault(ClientContext &context,
 // lance_blob_ref and lance_blob_ingest produce a LANCE_BLOB_INPUT union
 // resolved at the write boundary. A stored default is reparsed on every
 // INSERT/UPDATE, so publishing one would bypass that boundary; docs/sql.md
-// reserves URI inputs for DML values. ExpressionIterator stops at
+// reserves URI inputs for DML values. SQL roundtrips rebuild the type as an
+// unaliased UNION (possibly a single union_value() member), so the member
+// contract is checked rather than the alias. ExpressionIterator stops at
 // BOUND_LAMBDA: the lambda body lives in the function's bind data rather than
 // in the expression tree, so descend into it the same way DuckDB's own
 // bound-function stability checks do.
 static void RejectLanceBlobInputInDefault(const Expression &expr) {
-  if (StringUtil::CIEquals(expr.GetReturnType().GetAlias(),
-                           "LANCE_BLOB_INPUT")) {
+  if (LanceIsBlobInputVariant(expr.GetReturnType())) {
     throw InvalidInputException(
         "Lance stored DEFAULT cannot use URI inputs such as "
         "lance_blob_ref or lance_blob_ingest; they are a DML value "

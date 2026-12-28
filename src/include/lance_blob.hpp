@@ -43,6 +43,11 @@ LogicalType LanceBlobInputType();
 // also matched structurally.
 bool LanceIsBlobInput(const LogicalType &type);
 
+// True for a UNION built from a subset of the named write input members,
+// including the unaliased single-member union_value() form. Used only to keep
+// such expressions out of stored defaults, not to admit them at write time.
+bool LanceIsBlobInputVariant(const LogicalType &type);
+
 // Validate and normalize a SQL value into the shared write input
 // representation. Returns false and fills `error` for values that are not a
 // valid LANCE_BLOB_INPUT.
