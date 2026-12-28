@@ -1,0 +1,45 @@
+# name: test/sql/exec_ir_catalog_boundary.test
+# description: __lance_exec is built only by the exec pushdown optimizer and is not callable from SQL
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT range::BIGINT AS id FROM range(10)) TO '{TEST_DIR}/exec_ir_catalog_boundary.lance' (FORMAT lance, mode 'overwrite');
+
+# The internal function must not appear in the catalog.
+query I
+SELECT count(*) FROM duckdb_functions() WHERE function_name = '__lance_exec';
+----
+0
+
+statement error
+SELECT * FROM __lance_exec('{TEST_DIR}/exec_ir_catalog_boundary.lance', ''::BLOB);
+----
+Table Function with name __lance_exec does not exist
+
+# The optimizer still builds it: the IR bytes are non-empty and the filter
+# exercises both Rust decoders on the internal path.
+query II
+EXPLAIN (FORMAT JSON) SELECT sum(id) FROM '{TEST_DIR}/exec_ir_catalog_boundary.lance' WHERE id > 2;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+
+query I
+SELECT sum(id) FROM '{TEST_DIR}/exec_ir_catalog_boundary.lance' WHERE id > 2;
+----
+42
+
+# Each execution re-plans and re-runs the optimizer; no catalog entry needed.
+statement ok
+PREPARE exec_boundary_sum AS SELECT sum(id) FROM '{TEST_DIR}/exec_ir_catalog_boundary.lance' WHERE id > 2;
+
+query I
+EXECUTE exec_boundary_sum;
+----
+42
+
+query I
+EXECUTE exec_boundary_sum;
+----
+42
