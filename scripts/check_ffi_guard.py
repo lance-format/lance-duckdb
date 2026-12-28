@@ -49,6 +49,7 @@ ERROR_CODES = [
     ("OutOfMemory", 65, "src/lance_scan.cpp", "LANCE_FFI_OUT_OF_MEMORY"),
     ("IndexNotFound", 67, "src/lance_index.cpp", "INDEX_NOT_FOUND"),
     ("FfiPanic", 70, "src/include/lance_common.hpp", "LANCE_FFI_PANIC"),
+    ("NamespaceQueryRejected", 72, "src/include/lance_common.hpp", "LANCE_FFI_NAMESPACE_QUERY_REJECTED"),
 ]
 
 

@@ -88,6 +88,9 @@ pub enum ErrorCode {
     #[cfg(panic = "unwind")]
     FfiPanic = 70,
     TagRejected = 71,
+    // The namespace refused the request itself, not the pushed filter: callers
+    // must surface this error instead of retrying the request in another shape.
+    NamespaceQueryRejected = 72,
 }
 
 pub(crate) fn datafusion_error_code(

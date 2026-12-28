@@ -2266,7 +2266,10 @@ static bool LanceScanOpenStream(ClientContext &context,
     stream = lance_create_namespace_scan_stream_ir(
         &config, filter_ir, filter_ir_len, limit_i64, offset_i64,
         global_state.scan_includes_virtual_rowid ? 1 : 0);
-    if (!stream && filter_ir) {
+    // A refused request fails the same way without its filter, so surface the
+    // original error instead of issuing a heavier unfiltered request.
+    if (!stream && filter_ir &&
+        lance_last_error_code() != LANCE_FFI_NAMESPACE_QUERY_REJECTED) {
       if (global_state.limit_offset_pushed_down) {
         throw IOException("Lance namespace query_table filter pushdown failed" +
                           LanceFormatErrorSuffix());

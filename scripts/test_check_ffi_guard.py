@@ -41,6 +41,8 @@ fn local() {{ let guard = lock(); drop(guard); }}
             ("rust/ffi/merge.rs", "(cleanup)", "(fail_stop)"),
             ("rust/error.rs", "FfiPanic = 70", "FfiPanic = 71"),
             ("src/include/lance_common.hpp", "LANCE_FFI_PANIC = 70", "LANCE_FFI_PANIC = 71"),
+            ("rust/error.rs", "NamespaceQueryRejected = 72", "NamespaceQueryRejected = 73"),
+            ("src/include/lance_common.hpp", "LANCE_FFI_NAMESPACE_QUERY_REJECTED = 72", "LANCE_FFI_NAMESPACE_QUERY_REJECTED = 73"),
             (HEADER, 'extern "C" {', 'extern "C" {} {'),
             (HEADER, "lance_close_stream(", "lance_stream_next("),
         ]:
