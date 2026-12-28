@@ -151,6 +151,27 @@ ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:/
 ----
 DML value contract
 
+# DuckDB can coerce a URI struct into the ingest member of LANCE_BLOB_INPUT:
+# struct fields match by case-insensitive name in any order, absent range
+# fields become NULL, and integral offsets widen to UBIGINT. Reject every such
+# shape rather than only the exact descriptor contract.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(InGeSt := {'uri':'file:///data/a.jpg'});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'size':NULL::UBIGINT,'uri':'file:///data/a.jpg','position':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(size UBIGINT, uri VARCHAR, position UBIGINT), ingest STRUCT(size UBIGINT, uri VARCHAR, position UBIGINT));
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///data/a.jpg','position':0::UINTEGER,'size':0::UINTEGER});
+----
+DML value contract
+
+# Rejection publishes no metadata commit and leaves the previous default so
+# both insert forms (omitted column and explicit DEFAULT) still use it.
 query I
 SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
 ----
@@ -162,6 +183,18 @@ WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'
   AND column_default = 'X''00''';
 ----
 1
+
+statement ok
+INSERT INTO ns.t (id) VALUES (7);
+
+statement ok
+INSERT INTO ns.t (id, b) VALUES (8, DEFAULT);
+
+query IT
+SELECT id, hex(b) FROM ns.t WHERE id IN (7, 8) ORDER BY id;
+----
+7	00
+8	00
 
 # A generic UNION sharing a member name with the write contract is not a blob
 # input. ValidateLanceStoredDefault is shared by ALTER COLUMN SET DEFAULT and

@@ -266,6 +266,67 @@ SELECT count(*) FROM ns.main.blob_v2_ctas_empty
 ----
 0
 
+# --- write admission requires the canonical physical field names ---
+# Arrow preserves struct-field spelling and the Rust blob decoder looks up
+# "uri"/"position"/"size" verbatim. A mixed-case descriptor must fail
+# explicitly rather than silently dropping the requested range.
+
+statement ok
+COPY (SELECT 'xxGateyy'::BLOB)
+TO '{TEST_DIR}/blob_v2_range_src.bin' (FORMAT BLOB);
+
+statement ok
+COPY (
+  SELECT union_value(reference := {
+    'uri':'file://{TEMP_DIR_ABSOLUTE}/blob_v2_range_src.bin',
+    'position':2::UBIGINT, 'size':4::UBIGINT})::UNION(
+      bytes BLOB,
+      reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT),
+      ingest STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT)) AS payload
+) TO '{TEST_DIR}/blob_v2_range_copy.lance' (FORMAT lance, mode 'overwrite');
+
+query T
+SELECT hex(payload) FROM '{TEST_DIR}/blob_v2_range_copy.lance';
+----
+47617465
+
+statement ok
+CREATE OR REPLACE TABLE ns.main.blob_v2_range_ctas AS
+  SELECT union_value(ingest := {
+    'uri':'file://{TEMP_DIR_ABSOLUTE}/blob_v2_range_src.bin',
+    'position':2::UBIGINT, 'size':4::UBIGINT})::UNION(
+      bytes BLOB,
+      reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT),
+      ingest STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT)) AS payload;
+
+query T
+SELECT hex(payload) FROM ns.main.blob_v2_range_ctas;
+----
+47617465
+
+statement error
+COPY (
+  SELECT union_value(reference := {
+    'uri':'file://{TEMP_DIR_ABSOLUTE}/blob_v2_range_src.bin',
+    'PoSiTiOn':2::UBIGINT, 'SiZe':4::UBIGINT})::UNION(
+      bytes BLOB,
+      reference STRUCT(uri VARCHAR, PoSiTiOn UBIGINT, SiZe UBIGINT),
+      ingest STRUCT(uri VARCHAR, PoSiTiOn UBIGINT, SiZe UBIGINT)) AS payload
+) TO '{TEST_DIR}/blob_v2_range_mixed_copy.lance' (FORMAT lance, mode 'overwrite');
+----
+Unsupported data type: Union
+
+statement error
+CREATE OR REPLACE TABLE ns.main.blob_v2_range_mixed_ctas AS
+  SELECT union_value(ingest := {
+    'uri':'file://{TEMP_DIR_ABSOLUTE}/blob_v2_range_src.bin',
+    'PoSiTiOn':2::UBIGINT, 'SiZe':4::UBIGINT})::UNION(
+      bytes BLOB,
+      reference STRUCT(uri VARCHAR, PoSiTiOn UBIGINT, SiZe UBIGINT),
+      ingest STRUCT(uri VARCHAR, PoSiTiOn UBIGINT, SiZe UBIGINT)) AS payload;
+----
+Unsupported data type: Union
+
 # --- ALTER TABLE ADD COLUMN keeps the Blob v2 write contract ---
 
 statement ok

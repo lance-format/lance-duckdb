@@ -55,95 +55,87 @@ LogicalType LanceBlobInputType() {
       .WithAlias(LANCE_BLOB_INPUT_TYPE_NAME);
 }
 
-static bool IsInferredOffsetType(const LogicalType &type) {
-  // union_value() infers untyped NULLs as "NULL" and integer literals as
-  // INTEGER instead of the descriptor's UBIGINT.
-  switch (type.id()) {
-  case LogicalTypeId::UBIGINT:
-  case LogicalTypeId::BIGINT:
-  case LogicalTypeId::INTEGER:
-  case LogicalTypeId::SQLNULL:
-    return true;
-  default:
-    return false;
-  }
+// DuckDB's Identifier equality is case-insensitive (SQL identifier semantics),
+// but Arrow preserves the physical spelling of struct fields and the Rust blob
+// decoder looks up "uri"/"position"/"size" verbatim. Write admission therefore
+// has to compare raw names: admitting a mixed-case descriptor would silently
+// lose the requested byte range.
+static bool IsExactName(const Identifier &name, const char *expected) {
+  return name.GetIdentifierName() == expected;
 }
 
-static bool IsBlobDescriptorShape(const LogicalType &type,
-                                  bool allow_inferred_offsets) {
+static bool IsStrictBlobDescriptorType(const LogicalType &type) {
   if (type.id() != LogicalTypeId::STRUCT ||
       StructType::GetChildCount(type) != 3) {
     return false;
   }
-  const auto &position = StructType::GetChildType(type, 1);
-  const auto &size = StructType::GetChildType(type, 2);
-  return StructType::GetChildName(type, 0) == "uri" &&
+  return IsExactName(StructType::GetChildName(type, 0), "uri") &&
          StructType::GetChildType(type, 0) == LogicalType::VARCHAR &&
-         StructType::GetChildName(type, 1) == "position" &&
-         (allow_inferred_offsets ? IsInferredOffsetType(position)
-                                 : position == LogicalType::UBIGINT) &&
-         StructType::GetChildName(type, 2) == "size" &&
-         (allow_inferred_offsets ? IsInferredOffsetType(size)
-                                 : size == LogicalType::UBIGINT);
-}
-
-static bool IsBlobDescriptorType(const LogicalType &type) {
-  return IsBlobDescriptorShape(type, false);
+         IsExactName(StructType::GetChildName(type, 1), "position") &&
+         StructType::GetChildType(type, 1) == LogicalType::UBIGINT &&
+         IsExactName(StructType::GetChildName(type, 2), "size") &&
+         StructType::GetChildType(type, 2) == LogicalType::UBIGINT;
 }
 
 bool LanceIsBlobInput(const LogicalType &type) {
-  if (type.id() != LogicalTypeId::UNION) {
-    return false;
-  }
-  if (type == LanceBlobInputType()) {
-    return true;
-  }
   // DuckDB expression composition (UNION ALL, COALESCE, temporary tables, ...)
-  // can drop the type alias. The member contract is the durable identity.
-  if (UnionType::GetMemberCount(type) != 3) {
+  // can drop the type alias. The member contract is the durable identity, and
+  // it must match the physical names the Arrow/Rust boundary decodes.
+  if (type.id() != LogicalTypeId::UNION ||
+      UnionType::GetMemberCount(type) != 3) {
     return false;
   }
-  return UnionType::GetMemberName(type, 0) == "bytes" &&
+  return IsExactName(UnionType::GetMemberName(type, 0), "bytes") &&
          UnionType::GetMemberType(type, 0) == LogicalType::BLOB &&
-         UnionType::GetMemberName(type, 1) == "reference" &&
-         IsBlobDescriptorType(UnionType::GetMemberType(type, 1)) &&
-         UnionType::GetMemberName(type, 2) == "ingest" &&
-         IsBlobDescriptorType(UnionType::GetMemberType(type, 2));
+         IsExactName(UnionType::GetMemberName(type, 1), "reference") &&
+         IsStrictBlobDescriptorType(UnionType::GetMemberType(type, 1)) &&
+         IsExactName(UnionType::GetMemberName(type, 2), "ingest") &&
+         IsStrictBlobDescriptorType(UnionType::GetMemberType(type, 2));
 }
 
-bool LanceIsBlobInputVariant(const LogicalType &type) {
-  if (type.id() != LogicalTypeId::UNION ||
-      UnionType::GetMemberCount(type) == 0) {
+// Stored default text is reparsed and bound on every INSERT/UPDATE/MERGE.
+// DuckDB can coerce a UNION member holding a URI struct into the ingest or
+// reference member of LANCE_BLOB_INPUT: identifiers are case-insensitive,
+// struct fields are matched by name in any order, missing range fields become
+// NULL, and integral offsets are widened to UBIGINT. Detect that coercible
+// shape here, independently of strict write admission, so no URI-shaped
+// default can reach table metadata.
+static bool IsCoercibleBlobDescriptor(const LogicalType &type) {
+  if (type.id() != LogicalTypeId::STRUCT) {
     return false;
   }
-  if (LanceIsBlobInput(type)) {
-    return true;
-  }
-  // Reparsing stored default text loses the alias, and union_value() builds a
-  // subset of the contract with inferred member types (NULL or INTEGER rather
-  // than UBIGINT). A descriptor-shaped URI member is what makes such a UNION
-  // a blob input; member names alone also match legal user unions such as
-  // UNION(bytes INTEGER). Writes still use the strict LanceIsBlobInput check,
-  // so widening only this default guard cannot admit new write values.
-  bool has_descriptor = false;
-  for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
-    const auto &name = UnionType::GetMemberName(type, i);
-    const auto &member = UnionType::GetMemberType(type, i);
-    if (name == "bytes") {
-      if (member != LogicalType::BLOB &&
-          member.id() != LogicalTypeId::SQLNULL) {
+  bool has_uri = false;
+  for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+    const auto &name = StructType::GetChildName(type, i);
+    const auto &child = StructType::GetChildType(type, i);
+    if (name == "uri") {
+      if (child != LogicalType::VARCHAR) {
         return false;
       }
-    } else if (name == "reference" || name == "ingest") {
-      if (!IsBlobDescriptorShape(member, true)) {
+      has_uri = true;
+    } else if (name == "position" || name == "size") {
+      if (!child.IsIntegral() && child.id() != LogicalTypeId::SQLNULL) {
         return false;
       }
-      has_descriptor = true;
     } else {
       return false;
     }
   }
-  return has_descriptor;
+  return has_uri;
+}
+
+bool LanceIsBlobInputVariant(const LogicalType &type) {
+  if (type.id() != LogicalTypeId::UNION) {
+    return false;
+  }
+  for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+    const auto &name = UnionType::GetMemberName(type, i);
+    if ((name == "reference" || name == "ingest") &&
+        IsCoercibleBlobDescriptor(UnionType::GetMemberType(type, i))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Require an absolute URI. Relative paths would otherwise be resolved against
