@@ -217,18 +217,21 @@ static string SecretValueToString(const Value &value) {
 // ClientConfigKey::Timeout. A timeout key for another provider is ignored by
 // the backend reading this URI, so it must not suppress the alias translation.
 static const char *LanceProviderTimeoutKey(const string &path) {
-  if (StringUtil::StartsWith(path, "s3://") ||
-      StringUtil::StartsWith(path, "s3+ddb://")) {
+  // Lance normalizes URI schemes case-insensitively, and secret lookup does
+  // too. Compare only the scheme so `path` stays untouched for the lookup.
+  auto scheme_end = path.find("://");
+  if (scheme_end == string::npos) {
+    return nullptr;
+  }
+  const auto scheme = StringUtil::Lower(path.substr(0, scheme_end));
+  if (scheme == "s3" || scheme == "s3+ddb") {
     return "aws_timeout";
   }
-  if (StringUtil::StartsWith(path, "gs://") ||
-      StringUtil::StartsWith(path, "gcs://")) {
+  if (scheme == "gs" || scheme == "gcs") {
     return "google_timeout";
   }
-  if (StringUtil::StartsWith(path, "az://") ||
-      StringUtil::StartsWith(path, "azure://") ||
-      StringUtil::StartsWith(path, "abfs://") ||
-      StringUtil::StartsWith(path, "abfss://")) {
+  if (scheme == "az" || scheme == "azure" || scheme == "abfs" ||
+      scheme == "abfss") {
     return "azure_timeout";
   }
   return nullptr;
