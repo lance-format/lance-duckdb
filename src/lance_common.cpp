@@ -89,12 +89,47 @@ void LanceExportSchema(void *schema, ArrowSchema &out, const char *context) {
   }
 }
 
-LanceInterruptScope::LanceInterruptScope(ClientContext &context) {
-  lance_set_interrupt_check(LanceIsInterrupted<ClientContext>, &context);
+static thread_local ClientContext *lance_interrupt_context = nullptr;
+
+static void InstallLanceInterruptCheck(ClientContext *context) {
+  if (context) {
+    lance_set_interrupt_check(LanceIsInterrupted<ClientContext>, context);
+  } else {
+    lance_set_interrupt_check(nullptr, nullptr);
+  }
+}
+
+LanceInterruptScope::LanceInterruptScope(ClientContext &context)
+    : previous(lance_interrupt_context) {
+  lance_interrupt_context = &context;
+  InstallLanceInterruptCheck(&context);
 }
 
 LanceInterruptScope::~LanceInterruptScope() {
-  lance_set_interrupt_check(nullptr, nullptr);
+  lance_interrupt_context = previous;
+  InstallLanceInterruptCheck(previous);
+}
+
+void LanceThrowIfInterrupted(ClientContext &context, const string &what) {
+  try {
+    context.BlockingInterruptCheck();
+  } catch (const InterruptException &) {
+    LanceTakeCheckedError(what);
+    throw;
+  }
+}
+
+int32_t LanceStreamNext(ClientContext &context, void *stream,
+                        void **out_batch) {
+  int32_t rc;
+  {
+    LanceInterruptScope interrupt_scope(context);
+    rc = lance_stream_next(stream, out_batch);
+  }
+  if (rc < 0) {
+    LanceThrowIfInterrupted(context, "Failed to read next Lance RecordBatch");
+  }
+  return rc;
 }
 
 vector<string> LanceConsumeStringList(LanceStringList &list) {

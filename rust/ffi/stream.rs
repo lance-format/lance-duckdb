@@ -92,8 +92,12 @@ mod tests {
     use super::*;
     use crate::error::lance_last_error_code;
     use crate::ffi::types::StreamHandle;
+    use crate::runtime::{set_interrupt_hook, InterruptHook};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn panic_during_poll_returns_no_batch_and_allows_close() {
@@ -121,5 +125,68 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&owner), 1);
         assert_eq!(lance_last_error_code(), ErrorCode::FfiPanic as i32);
+    }
+
+    unsafe extern "C" fn interrupted_after_three_checks(ctx: *mut c_void) -> i32 {
+        let checks = unsafe { &*(ctx as *const AtomicUsize) };
+        i32::from(checks.fetch_add(1, Ordering::SeqCst) >= 2)
+    }
+
+    #[test]
+    fn interrupt_during_pending_next_returns_no_batch_and_allows_close() {
+        let owner = Arc::new(());
+        let held = owner.clone();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let poll_count = polls.clone();
+        let batches = futures::stream::poll_fn::<
+            datafusion_common::Result<arrow_array::RecordBatch>,
+            _,
+        >(move |_| {
+            let _ = &held;
+            poll_count.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Pending
+        });
+        let stream =
+            RecordBatchStreamAdapter::new(Arc::new(arrow_schema::Schema::empty()), batches);
+        let stream = crate::datafusion_stream::DataFusionStream::try_new(Box::pin(stream)).unwrap();
+        let stream = Box::into_raw(Box::new(StreamHandle::DataFusion(stream))).cast();
+        // The last error is per-thread, so observe the FFI call on the same
+        // thread that installed the hook.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream_addr = stream as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let stream = stream_addr as *mut c_void;
+                let checks = AtomicUsize::new(0);
+                set_interrupt_hook(Some(InterruptHook::new(
+                    interrupted_after_three_checks,
+                    &checks as *const AtomicUsize as *mut c_void,
+                )));
+                let mut batch = ptr::null_mut();
+                let rc = unsafe { lance_stream_next(stream, &mut batch) };
+                let code = lance_last_error_code();
+                let message = crate::error::lance_last_error_message();
+                let message = if message.is_null() {
+                    String::new()
+                } else {
+                    let text = unsafe { CStr::from_ptr(message) }
+                        .to_string_lossy()
+                        .into_owned();
+                    unsafe { crate::error::lance_free_string(message) };
+                    text
+                };
+                set_interrupt_hook(None);
+                tx.send((rc, batch.is_null(), code, message)).unwrap();
+            });
+            let (rc, no_batch, code, message) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(rc, -1);
+            assert!(no_batch);
+            assert_eq!(code, ErrorCode::StreamNext as i32);
+            assert!(message.contains("interrupted"), "{message}");
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            // SAFETY: the FFI call returned its unique stream handle.
+            unsafe { lance_close_stream(stream) };
+        });
+        assert_eq!(Arc::strong_count(&owner), 1);
     }
 }

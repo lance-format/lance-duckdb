@@ -2241,6 +2241,7 @@ static bool LanceScanOpenStream(ClientContext &context,
       global_state.filter_pushed_down && filter_ir && filter_ir_len > 0;
 
   void *stream = nullptr;
+  LanceInterruptScope interrupt_scope(context);
   if (global_state.use_namespace_query) {
     if (!bind_data.namespace_query_config) {
       throw InternalException(
@@ -2267,6 +2268,8 @@ static bool LanceScanOpenStream(ClientContext &context,
         &config, filter_ir, filter_ir_len, limit_i64, offset_i64,
         global_state.scan_includes_virtual_rowid ? 1 : 0);
     if (!stream && filter_ir) {
+      LanceThrowIfInterrupted(context,
+                              "Lance namespace query_table filter pushdown");
       if (global_state.limit_offset_pushed_down) {
         throw IOException("Lance namespace query_table filter pushdown failed" +
                           LanceFormatErrorSuffix());
@@ -2304,6 +2307,7 @@ static bool LanceScanOpenStream(ClientContext &context,
         filter_ir_len, limit_i64, offset_i64,
         local_state.scan_in_order ? 1 : 0);
     if (!stream && filter_ir) {
+      LanceThrowIfInterrupted(context, "Lance dataset scan filter pushdown");
       if (global_state.limit_offset_pushed_down &&
           local_state.filter_pushed_down) {
         throw IOException("Lance dataset scan filter pushdown failed" +
@@ -2329,6 +2333,7 @@ static bool LanceScanOpenStream(ClientContext &context,
         columns.data(), columns.size(), nested_projection, filter_ir,
         filter_ir_len, local_state.scan_in_order ? 1 : 0);
     if (!stream && filter_ir) {
+      LanceThrowIfInterrupted(context, "Lance fragment scan filter pushdown");
       // Best-effort: if filter pushdown failed, retry without it and rely on
       // DuckDB-side filter execution for correctness.
       LanceTakeCheckedError("Lance fragment scan filter pushdown failed");
@@ -2344,6 +2349,7 @@ static bool LanceScanOpenStream(ClientContext &context,
     auto message = global_state.use_namespace_query
                        ? "Failed to create Lance namespace query_table stream"
                        : "Failed to create Lance scan stream";
+    LanceThrowIfInterrupted(context, message);
     throw IOException(message + LanceFormatErrorSuffix());
   }
   global_state.streams_opened.fetch_add(1);
@@ -2356,7 +2362,7 @@ static bool LanceScanLoadNextBatch(LanceScanLocalState &local_state) {
     return false;
   }
   void *batch = nullptr;
-  auto rc = lance_stream_next(local_state.stream, &batch);
+  auto rc = LanceStreamNext(local_state.context, local_state.stream, &batch);
   if (rc == 1) {
     lance_close_stream(local_state.stream);
     local_state.stream = nullptr;
@@ -2463,10 +2469,15 @@ static void LanceFillDeferredColumns(ClientContext &context,
     col_ptrs.push_back(name.c_str());
   }
   auto *dataset = LanceScanDatasetHandle(bind_data, global_state);
-  auto take_stream = lance_create_dataset_take_stream_unfiltered(
-      dataset, row_ids.data(), row_ids.size(), col_ptrs.data(),
-      col_ptrs.size());
+  void *take_stream;
+  {
+    LanceInterruptScope interrupt_scope(context);
+    take_stream = lance_create_dataset_take_stream_unfiltered(
+        dataset, row_ids.data(), row_ids.size(), col_ptrs.data(),
+        col_ptrs.size());
+  }
   if (!take_stream) {
+    LanceThrowIfInterrupted(context, "Failed to create deferred take stream");
     throw IOException("Failed to create deferred take stream" +
                       LanceFormatErrorSuffix());
   }
@@ -2475,7 +2486,7 @@ static void LanceFillDeferredColumns(ClientContext &context,
       take_stream, lance_close_stream);
 
   void *batch = nullptr;
-  auto rc = lance_stream_next(take_stream, &batch);
+  auto rc = LanceStreamNext(context, take_stream, &batch);
   if (rc != 0 || !batch) {
     throw IOException(rc == 1 ? "Deferred take returned no data for " +
                                     to_string(surviving_count) + " row IDs"
@@ -2490,7 +2501,7 @@ static void LanceFillDeferredColumns(ClientContext &context,
   // Verify take stream is exhausted (take_rows should return exactly one
   // batch).
   void *extra_batch = nullptr;
-  auto extra_rc = lance_stream_next(take_stream, &extra_batch);
+  auto extra_rc = LanceStreamNext(context, take_stream, &extra_batch);
   std::unique_ptr<void, decltype(&lance_free_batch)> extra_owner(
       extra_batch, lance_free_batch);
   if (extra_rc != 0 && extra_rc != 1) {
@@ -4107,7 +4118,9 @@ struct LanceExecGlobalState : public GlobalTableFunctionState {
   }
 };
 
-[[noreturn]] static void ThrowLanceExecError(const string &message) {
+[[noreturn]] static void ThrowLanceExecError(ClientContext &context,
+                                             const string &message) {
+  LanceThrowIfInterrupted(context, message);
   // Mirrored by ErrorCode::OutOfMemory in rust/error.rs.
   static constexpr int32_t LANCE_FFI_OUT_OF_MEMORY = 65;
   auto error = LanceTakeError();
@@ -4152,18 +4165,23 @@ LanceExecInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
                           LanceExecMemoryPool::MemoryLimit,
                           LanceExecMemoryPool::Release};
   memory_pool.release(); // The FFI call takes ownership even on failure.
-  global.plan = lance_create_exec_plan(
-      bind_data.dataset,
-      bind_data.exec_ir.empty()
-          ? nullptr
-          : reinterpret_cast<const uint8_t *>(bind_data.exec_ir.data()),
-      bind_data.exec_ir.size(), &exec_ctx);
-  if (!global.plan) {
-    ThrowLanceExecError("Failed to plan Lance exec");
+  {
+    LanceInterruptScope interrupt_scope(context);
+    global.plan = lance_create_exec_plan(
+        bind_data.dataset,
+        bind_data.exec_ir.empty()
+            ? nullptr
+            : reinterpret_cast<const uint8_t *>(bind_data.exec_ir.data()),
+        bind_data.exec_ir.size(), &exec_ctx);
+    if (global.plan) {
+      global.partition_count = lance_exec_plan_partition_count(global.plan);
+    }
   }
-  global.partition_count = lance_exec_plan_partition_count(global.plan);
+  if (!global.plan) {
+    ThrowLanceExecError(context, "Failed to plan Lance exec");
+  }
   if (!global.partition_count && lance_last_error_code() != 0) {
-    ThrowLanceExecError("Failed to count Lance exec partitions");
+    ThrowLanceExecError(context, "Failed to count Lance exec partitions");
   }
   return state;
 }
@@ -4189,17 +4207,22 @@ static bool LanceExecLoadNextBatch(LanceExecLocalState &local_state) {
       if (partition >= global.partition_count) {
         return false;
       }
-      local_state.stream = lance_exec_plan_execute(global.plan, partition);
+      {
+        LanceInterruptScope interrupt_scope(local_state.context);
+        local_state.stream = lance_exec_plan_execute(global.plan, partition);
+      }
       if (!local_state.stream) {
-        ThrowLanceExecError("Failed to create Lance exec stream");
+        ThrowLanceExecError(local_state.context,
+                            "Failed to create Lance exec stream");
       }
     }
-    auto rc = lance_stream_next(local_state.stream, &batch);
+    auto rc = LanceStreamNext(local_state.context, local_state.stream, &batch);
     if (rc == 0) {
       break;
     }
     if (rc != 1) {
-      ThrowLanceExecError("Failed to read next Lance RecordBatch");
+      ThrowLanceExecError(local_state.context,
+                          "Failed to read next Lance RecordBatch");
     }
     lance_close_stream(local_state.stream);
     local_state.stream = nullptr;
