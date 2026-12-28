@@ -5,10 +5,15 @@
 
 namespace duckdb {
 
+// Storage option names are forwarded to Lance as-is, so cover the credential
+// spellings used by object_store and OpenDAL as well as the registered keys.
 static bool ShouldRedactLanceStorageOption(const string &key) {
-  return StringUtil::Contains(StringUtil::Lower(key), "secret") ||
-         StringUtil::Contains(StringUtil::Lower(key), "password") ||
-         StringUtil::Contains(StringUtil::Lower(key), "token");
+  const auto name = StringUtil::Lower(key);
+  return StringUtil::Contains(name, "secret") ||
+         StringUtil::Contains(name, "password") ||
+         StringUtil::Contains(name, "token") ||
+         StringUtil::EndsWith(name, "key") ||
+         StringUtil::EndsWith(name, "key_base64") || name == "credential";
 }
 
 static unique_ptr<BaseSecret>
