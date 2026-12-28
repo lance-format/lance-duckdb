@@ -213,6 +213,26 @@ static string SecretValueToString(const Value &value) {
   return value.ToString();
 }
 
+// object_store's per-provider config strips only its own prefix when resolving
+// ClientConfigKey::Timeout. A timeout key for another provider is ignored by
+// the backend reading this URI, so it must not suppress the alias translation.
+static const char *LanceProviderTimeoutKey(const string &path) {
+  if (StringUtil::StartsWith(path, "s3://")) {
+    return "aws_timeout";
+  }
+  if (StringUtil::StartsWith(path, "gs://") ||
+      StringUtil::StartsWith(path, "gcs://")) {
+    return "google_timeout";
+  }
+  if (StringUtil::StartsWith(path, "az://") ||
+      StringUtil::StartsWith(path, "azure://") ||
+      StringUtil::StartsWith(path, "abfs://") ||
+      StringUtil::StartsWith(path, "abfss://")) {
+    return "azure_timeout";
+  }
+  return nullptr;
+}
+
 void LanceFillStorageOptionsFromSecrets(ClientContext &context,
                                         const string &path,
                                         vector<string> &out_keys,
@@ -233,19 +253,21 @@ void LanceFillStorageOptionsFromSecrets(ClientContext &context,
 
   // object_store reads the request deadline only as `timeout`. The documented
   // `request_timeout` is a legacy alias; a canonical deadline wins on a
-  // conflict, as in lance-io's own alias handling. Provider-prefixed spellings
-  // resolve to the same ClientConfigKey::Timeout (AmazonS3ConfigKey strips
-  // "aws_", AzureConfigKey "azure_", GoogleCloudStorageConfigKey "google_"),
-  // so translating over one would override a deadline that existing secrets
-  // already rely on. Deciding that before the loop keeps the result independent
-  // of secret_map's iteration order.
+  // conflict, as in lance-io's own alias handling. The backend's own
+  // provider-prefixed deadline (AmazonS3ConfigKey strips "aws_",
+  // AzureConfigKey "azure_", GoogleCloudStorageConfigKey "google_") resolves
+  // to the same ClientConfigKey::Timeout, so translating over it would
+  // override a setting existing secrets rely on; other providers' prefixes do
+  // not. Deciding that before the loop keeps the result independent of
+  // secret_map's iteration order.
+  auto provider_timeout = LanceProviderTimeoutKey(path);
   bool has_timeout = false;
   for (auto &kv : kv_secret->secret_map) {
     if (kv.second.IsNull()) {
       continue;
     }
-    if (kv.first == "timeout" || kv.first == "aws_timeout" ||
-        kv.first == "azure_timeout" || kv.first == "google_timeout") {
+    if (kv.first == "timeout" ||
+        (provider_timeout && kv.first == provider_timeout)) {
       has_timeout = true;
       break;
     }
