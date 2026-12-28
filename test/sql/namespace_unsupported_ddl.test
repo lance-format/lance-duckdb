@@ -1,0 +1,311 @@
+# name: test/sql/namespace_unsupported_ddl.test
+# description: Lance schemas reject unsupported catalog object DDL instead of creating in-memory entries
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_unsupported_ddl' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.main.items AS SELECT 1::BIGINT AS id, 'a'::VARCHAR AS label;
+
+statement error
+CREATE TYPE ns.main.mood AS ENUM ('happy', 'sad');
+----
+Binder Error: CREATE TYPE is not supported in Lance schemas
+
+statement error
+CREATE TYPE ns.main.query_mood AS ENUM (SELECT label FROM ns.main.items);
+----
+Binder Error: CREATE TYPE is not supported in Lance schemas
+
+statement error
+CREATE SEQUENCE ns.main.seq;
+----
+Binder Error: CREATE SEQUENCE is not supported in Lance schemas
+
+statement error
+CREATE MACRO ns.main.add_one(x) AS x + 1;
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+statement error
+CREATE MACRO ns.main.one_row() AS TABLE SELECT 1 AS v;
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+# No in-memory types, sequences, or macros were silently registered.
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'ns' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'ns';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE database_name = 'ns' AND NOT internal;
+----
+0
+
+# TEMP catalog objects remain usable when a Lance database is active, while
+# unqualified non-TEMP DDL still targets the Lance schema and is rejected.
+statement ok
+USE ns;
+
+statement error
+CREATE TYPE unqualified_mood AS ENUM ('happy', 'sad');
+----
+Binder Error: CREATE TYPE is not supported in Lance schemas
+
+statement ok
+CREATE TEMP TYPE tmp_mood AS ENUM ('happy', 'sad');
+
+statement ok
+CREATE TEMP SEQUENCE tmp_seq;
+
+statement ok
+CREATE TEMP MACRO tmp_add_one(x) AS x + 1;
+
+query I
+SELECT tmp_add_one(41);
+----
+42
+
+statement ok
+USE memory;
+
+# Tables, views, and Lance-managed indexes remain supported.
+statement ok
+CREATE VIEW ns.main.items_view AS SELECT id FROM ns.main.items;
+
+query I
+SELECT id FROM ns.main.items_view;
+----
+1
+
+statement ok
+CREATE INDEX btree_idx ON ns.main.items (id) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON ns.main.items;
+----
+btree_idx	<REGEX>:.*	id	1	<REGEX>:.*
+
+statement ok
+DETACH ns;
+
+# COPY FROM DATABASE preflights unsupported entries before persisting any table.
+statement ok
+ATTACH ':memory:' AS copy_src_macro;
+
+statement ok
+CREATE TABLE copy_src_macro.items(id BIGINT, label VARCHAR);
+
+statement ok
+CREATE MACRO copy_src_macro.add_one(x) AS x + 1;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_macro' AS copy_ns (TYPE LANCE);
+
+statement error
+COPY FROM DATABASE copy_src_macro TO copy_ns (SCHEMA);
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+statement ok
+DETACH copy_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_macro' AS copy_ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'copy_ns';
+----
+0
+
+statement error
+COPY FROM DATABASE copy_src_macro TO copy_ns;
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+statement ok
+DETACH copy_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_macro' AS copy_ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'copy_ns';
+----
+0
+
+statement ok
+DETACH copy_ns;
+
+statement ok
+DETACH copy_src_macro;
+
+# COPY FROM DATABASE also preflights DuckDB indexes before persisting tables.
+statement ok
+ATTACH ':memory:' AS copy_src_index;
+
+statement ok
+CREATE TABLE copy_src_index.items(id BIGINT);
+
+statement ok
+CREATE INDEX items_id_idx ON copy_src_index.items(id);
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_index' AS copy_idx_ns (TYPE LANCE);
+
+statement error
+COPY FROM DATABASE copy_src_index TO copy_idx_ns (SCHEMA);
+----
+Binder Error: CREATE INDEX is not supported in Lance schemas
+
+statement ok
+DETACH copy_idx_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_index' AS copy_idx_ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'copy_idx_ns';
+----
+0
+
+statement ok
+DETACH copy_idx_ns;
+
+statement ok
+DETACH copy_src_index;
+
+# COPY FROM DATABASE also preflights table macros, sequences, types, custom
+# schemas on directory attachments, and constrained tables before writing.
+statement ok
+ATTACH ':memory:' AS copy_src_tmacro;
+
+statement ok
+CREATE TABLE copy_src_tmacro.items(id BIGINT);
+
+statement ok
+CREATE MACRO copy_src_tmacro.one_row() AS TABLE SELECT 1 AS v;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_tmacro' AS copy_tm_ns (TYPE LANCE);
+
+statement error
+COPY FROM DATABASE copy_src_tmacro TO copy_tm_ns (SCHEMA);
+----
+Binder Error: CREATE FUNCTION is not supported in Lance schemas
+
+statement ok
+DETACH copy_tm_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_tmacro' AS copy_tm_ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'copy_tm_ns';
+----
+0
+
+statement ok
+DETACH copy_tm_ns;
+
+statement ok
+DETACH copy_src_tmacro;
+
+statement ok
+ATTACH ':memory:' AS copy_src_seq_type;
+
+statement ok
+CREATE SEQUENCE copy_src_seq_type.seq;
+
+statement ok
+CREATE TABLE copy_src_seq_type.items(id BIGINT);
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_seq' AS copy_seq_ns (TYPE LANCE);
+
+statement error
+COPY FROM DATABASE copy_src_seq_type TO copy_seq_ns (SCHEMA);
+----
+Binder Error: CREATE SEQUENCE is not supported in Lance schemas
+
+statement ok
+DETACH copy_seq_ns;
+
+statement ok
+DETACH copy_src_seq_type;
+
+statement ok
+ATTACH ':memory:' AS copy_src_constraint;
+
+statement ok
+CREATE TABLE copy_src_constraint.a_ok(id BIGINT);
+
+statement ok
+CREATE TABLE copy_src_constraint.b_pk(id BIGINT PRIMARY KEY);
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_constraint' AS copy_pk_ns (TYPE LANCE);
+
+statement error
+COPY FROM DATABASE copy_src_constraint TO copy_pk_ns (SCHEMA);
+----
+Not implemented Error: Lance CREATE TABLE does not support constraints
+
+statement ok
+DETACH copy_pk_ns;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_constraint' AS copy_pk_ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'copy_pk_ns';
+----
+0
+
+statement ok
+DETACH copy_pk_ns;
+
+statement ok
+DETACH copy_src_constraint;
+
+# COPY FROM DATABASE with only supported objects (tables and views) succeeds.
+statement ok
+ATTACH ':memory:' AS copy_src_ok;
+
+statement ok
+CREATE TABLE copy_src_ok.items(id BIGINT);
+
+statement ok
+CREATE VIEW copy_src_ok.items_view AS SELECT id FROM copy_src_ok.items;
+
+statement ok
+ATTACH '{TEST_DIR}/nsroot_copy_preflight_ok' AS copy_ok_ns (TYPE LANCE);
+
+statement ok
+COPY FROM DATABASE copy_src_ok TO copy_ok_ns (SCHEMA);
+
+statement ok
+DETACH copy_src_ok;
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_catalog = 'copy_ok_ns' ORDER BY table_name;
+----
+items
+items_view
+
+query I
+SELECT count(*) FROM copy_ok_ns.items_view;
+----
+0
+
+statement ok
+DETACH copy_ok_ns;
