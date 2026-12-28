@@ -60,7 +60,7 @@ cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"read_version":2[,}].*
 statement error
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
 ----
-delete_unverified cannot run while a transaction has uncommitted Lance writes
+VACUUM LANCE requires autocommit
 
 statement ok
 COMMIT;
@@ -72,19 +72,34 @@ SELECT id FROM vac_ns.main.t ORDER BY id;
 1
 10
 
-# Without delete_unverified the pending files are kept and the commit stays readable.
+# Ordinary cleanup also deletes committed history immediately.
 statement ok
 BEGIN;
 
 statement ok
+INSERT INTO vac_ns.main.t VALUES (25);
+
+statement error
+VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0);
+----
+VACUUM LANCE requires autocommit
+
+statement ok
+ROLLBACK;
+
+# Another connection can still run ordinary cleanup during a pending write.
+statement ok con1
+BEGIN;
+
+statement ok con1
 INSERT INTO vac_ns.main.t VALUES (30);
 
-query TTT
+query TTT con2
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0);
 ----
 cleanup	<REGEX>:.*	<REGEX>:\{.*\}
 
-statement ok
+statement ok con1
 COMMIT;
 
 query I
@@ -132,20 +147,25 @@ SELECT id FROM vac_ns.main.u ORDER BY id;
 1
 99
 
-# The same contrast holds when both statements share a transaction.
+# A different target does not make cleanup reversible in the writer's transaction.
 statement ok
 BEGIN;
 
 statement ok
 INSERT INTO vac_ns.main.u VALUES (100);
 
-query TTT
+statement error
 VACUUM LANCE vac_ns.main.t WITH (older_than_seconds = 0, delete_unverified = true);
 ----
-cleanup	<REGEX>:.*	<REGEX>:\{.*\}
+VACUUM LANCE requires autocommit
 
 statement ok
-COMMIT;
+ROLLBACK;
+
+query I
+SELECT count(*) FROM vac_ns.main.u WHERE id = 100;
+----
+0
 
 # A path-spelled target may alias a catalog table, so unknown identity is
 # checked against every active writer rather than its own key only.

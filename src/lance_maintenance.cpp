@@ -327,6 +327,15 @@ static void LanceMaintenanceFunc(ClientContext &context,
   gstate.finished = true;
 
   auto &bind_data = data.bind_data->Cast<LanceMaintenanceBindData>();
+  // Lance deletes files immediately. Check at execution so prepared and
+  // path-based calls cannot remove history inside a transaction either.
+  const bool dry_run = bind_data.cleanup_mode == LanceCleanupMode::DRY_RUN;
+  if (bind_data.op == LanceMaintenanceOp::CLEANUP && !dry_run &&
+      !context.transaction.IsAutoCommit()) {
+    throw TransactionException(
+        "VACUUM LANCE requires autocommit. Use dry_run = true to preview "
+        "cleanup inside a transaction.");
+  }
   const char *options_ptr =
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
 
@@ -347,7 +356,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
   LanceWriteTicketPtr cleanup_ticket;
   LanceWriteTicketPtr write_ticket;
   string cache_key;
-  if (bind_data.cleanup_mode != LanceCleanupMode::DRY_RUN) {
+  if (!dry_run) {
     cache_key = target.table
                     ? LanceBuildDatasetCacheKeyForTable(context, *target.table)
                     : LanceBuildPathDatasetCacheKey(context, target.path);
@@ -403,7 +412,6 @@ static void LanceMaintenanceFunc(ClientContext &context,
   }
   std::unique_ptr<const char, decltype(&lance_free_string)> metrics(
       metrics_ptr, lance_free_string);
-  const bool dry_run = bind_data.cleanup_mode == LanceCleanupMode::DRY_RUN;
   string error;
   if (!dry_run) {
     error = LanceFinishPublication(context, cache_key, rc);
