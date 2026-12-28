@@ -84,6 +84,9 @@ void RegisterLanceSecrets(DatabaseInstance &instance) {
       "allow_http",
       "allow_invalid_certificates",
       "connect_timeout",
+      "timeout",
+      // Legacy alias of timeout, translated in
+      // LanceFillStorageOptionsFromSecrets.
       "request_timeout",
       "client_max_retries",
       "client_retry_timeout",
@@ -149,7 +152,8 @@ void RegisterLanceSecrets(DatabaseInstance &instance) {
   };
 
   // DuckDB's CREATE SECRET binder requires an explicit allowlist of named
-  // parameters. Values are stored as strings and forwarded to Lance as-is.
+  // parameters. Values are stored as strings and forwarded to Lance as-is,
+  // except REQUEST_TIMEOUT which is forwarded as TIMEOUT.
   auto register_provider = [&](const string &provider) {
     CreateSecretFunction fun;
     fun.secret_type = "lance";

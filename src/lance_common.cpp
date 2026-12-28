@@ -231,8 +231,24 @@ void LanceFillStorageOptionsFromSecrets(ClientContext &context,
     return;
   }
 
+  // object_store reads the request deadline only as `timeout`. The documented
+  // `request_timeout` is a legacy alias; the canonical key wins on a conflict,
+  // as in lance-io's own alias handling. Deciding that before the loop keeps
+  // the result independent of secret_map's iteration order.
+  Value canonical_timeout;
+  const bool has_timeout =
+      kv_secret->TryGetValue("timeout", canonical_timeout) &&
+      !canonical_timeout.IsNull();
+
   for (auto &kv : kv_secret->secret_map) {
     if (kv.second.IsNull()) {
+      continue;
+    }
+    if (kv.first == "request_timeout") {
+      if (!has_timeout) {
+        out_keys.emplace_back("timeout");
+        out_values.push_back(kv.second.ToString());
+      }
       continue;
     }
     out_keys.push_back(kv.first.GetIdentifierName());
