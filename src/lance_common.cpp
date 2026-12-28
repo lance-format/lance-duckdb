@@ -217,7 +217,8 @@ static string SecretValueToString(const Value &value) {
 // ClientConfigKey::Timeout. A timeout key for another provider is ignored by
 // the backend reading this URI, so it must not suppress the alias translation.
 static const char *LanceProviderTimeoutKey(const string &path) {
-  if (StringUtil::StartsWith(path, "s3://")) {
+  if (StringUtil::StartsWith(path, "s3://") ||
+      StringUtil::StartsWith(path, "s3+ddb://")) {
     return "aws_timeout";
   }
   if (StringUtil::StartsWith(path, "gs://") ||
