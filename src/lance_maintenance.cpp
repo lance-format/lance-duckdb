@@ -952,6 +952,7 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
   }
 
   string ToString() const override {
+    const auto options = options_sql.empty() ? "" : " " + options_sql;
     switch (kind) {
     case LanceMaintenanceStmtKind::CHANGE_REF: {
       auto sql = "ALTER TABLE " + target_sql +
@@ -970,12 +971,13 @@ struct LanceMaintenanceParseData final : public ParserExtensionParseData {
     case LanceMaintenanceStmtKind::CLEANUP:
       return (kind == LanceMaintenanceStmtKind::COMPACT ? "OPTIMIZE "
                                                         : "VACUUM LANCE ") +
-             target_sql + (options_sql.empty() ? "" : " " + options_sql);
+             target_sql + options;
     case LanceMaintenanceStmtKind::OPTIMIZE_INDEX:
       if (index_name.empty()) {
-        return "ALTER TABLE " + target_sql + " OPTIMIZE INDEXES";
+        return "ALTER TABLE " + target_sql + " OPTIMIZE INDEXES" + options;
       }
-      return "ALTER INDEX " + index_name + " ON " + target_sql + " OPTIMIZE";
+      return "ALTER INDEX " + index_name + " ON " + target_sql + " OPTIMIZE" +
+             options;
     case LanceMaintenanceStmtKind::SET_AUTO_CLEANUP:
       return "ALTER TABLE " + target_sql + " SET AUTO_CLEANUP";
     case LanceMaintenanceStmtKind::UNSET_AUTO_CLEANUP:
@@ -1154,6 +1156,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
       out->dataset_uri = dataset_uri;
       out->target_sql = target_sql;
       out->options_json = options_json;
+      out->options_sql = std::move(rest);
       out->index_name = index_name;
       return ParserExtensionParseResult(std::move(out));
     }
@@ -1274,6 +1277,7 @@ static ParserExtensionParseResult LanceMaintenanceParse(ParserExtensionInfo *,
       out->dataset_uri = dataset_uri;
       out->target_sql = target_sql;
       out->options_json = options_json;
+      out->options_sql = std::move(rest);
       return ParserExtensionParseResult(std::move(out));
     }
 
