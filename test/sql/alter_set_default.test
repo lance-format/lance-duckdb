@@ -13,7 +13,8 @@ CREATE TABLE ns.t (
   v INTEGER DEFAULT 1,
   w INTEGER DEFAULT 5,
   c VARCHAR,
-  s STRUCT(child INTEGER)
+  s STRUCT(child INTEGER),
+  b BLOB DEFAULT X'00'
 );
 
 statement ok
@@ -80,6 +81,33 @@ query I
 SELECT v FROM ns.t WHERE id = 4;
 ----
 3
+
+# URI constructors are a DML value contract, never a stored default. Rejecting
+# them must publish no metadata commit and leave the previous default intact.
+statement ok
+SET VARIABLE before_uri_default = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT lance_blob_ref('file:///data/a.jpg');
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT lance_blob_ingest('file:///data/a.jpg');
+----
+DML value contract
+
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'
+  AND column_default = 'X''00''';
+----
+1
 
 # Nested targets cannot receive a default that metadata restore never reads.
 statement error

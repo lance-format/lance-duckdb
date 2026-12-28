@@ -25,6 +25,7 @@
 #include "duckdb/planner/column_binding.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
@@ -122,6 +123,21 @@ ValidateLanceStoredDefault(ClientContext &context, const string &catalog_name,
     throw InternalException(
         "DuckDB default binder returned an unexpected result");
   }
+  // lance_blob_ref and lance_blob_ingest produce a LANCE_BLOB_INPUT union
+  // resolved at the write boundary. A stored default is reparsed on every
+  // INSERT/UPDATE, so publishing one would bypass that boundary; docs/sql.md
+  // reserves URI inputs for DML values. Reject the union wherever it appears
+  // in the bound expression, not just at the root.
+  ExpressionIterator::EnumerateExpression(
+      bound_defaults[0], [](Expression &node) {
+        if (StringUtil::CIEquals(node.GetReturnType().GetAlias(),
+                                 "LANCE_BLOB_INPUT")) {
+          throw InvalidInputException(
+              "Lance stored DEFAULT cannot use URI inputs such as "
+              "lance_blob_ref or lance_blob_ingest; they are a DML value "
+              "contract");
+        }
+      });
   if (out_bound) {
     *out_bound = std::move(bound_defaults[0]);
   }
