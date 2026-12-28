@@ -102,6 +102,23 @@ SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.
 ----
 0
 
+# Lambda bodies live in the function's bind data rather than in the expression
+# tree, so they must be walked explicitly.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT invoke(lambda x: lance_blob_ref('file:///data/a.jpg')::BLOB, 1);
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT invoke(lambda x: lance_blob_ingest('file:///data/a.jpg')::BLOB, 1);
+----
+DML value contract
+
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
 query I
 SELECT count(*) FROM duckdb_columns()
 WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'

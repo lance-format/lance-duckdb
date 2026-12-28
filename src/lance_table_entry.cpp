@@ -12,6 +12,7 @@
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
@@ -25,6 +26,7 @@
 #include "duckdb/planner/column_binding.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
@@ -99,6 +101,36 @@ static void RestoreColumnDefault(ClientContext &context,
   column.SetDefaultValue(std::move(expressions[0]));
 }
 
+// lance_blob_ref and lance_blob_ingest produce a LANCE_BLOB_INPUT union
+// resolved at the write boundary. A stored default is reparsed on every
+// INSERT/UPDATE, so publishing one would bypass that boundary; docs/sql.md
+// reserves URI inputs for DML values. ExpressionIterator stops at
+// BOUND_LAMBDA: the lambda body lives in the function's bind data rather than
+// in the expression tree, so descend into it the same way DuckDB's own
+// bound-function stability checks do.
+static void RejectLanceBlobInputInDefault(const Expression &expr) {
+  if (StringUtil::CIEquals(expr.GetReturnType().GetAlias(),
+                           "LANCE_BLOB_INPUT")) {
+    throw InvalidInputException(
+        "Lance stored DEFAULT cannot use URI inputs such as "
+        "lance_blob_ref or lance_blob_ingest; they are a DML value "
+        "contract");
+  }
+  if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+    const auto &function = expr.Cast<BoundFunctionExpression>();
+    if (function.Function().HasBindLambdaCallback() && function.BindInfo()) {
+      const auto lambda =
+          function.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+      if (lambda) {
+        RejectLanceBlobInputInDefault(*lambda);
+      }
+    }
+  }
+  ExpressionIterator::EnumerateChildren(expr, [](const Expression &child) {
+    RejectLanceBlobInputInDefault(child);
+  });
+}
+
 // Stored defaults are reparsed by DuckDB when binding every INSERT, UPDATE and
 // MERGE. Validate the exact text before publishing it, so an unbindable default
 // cannot make the table unloadable or break subsequent DML.
@@ -123,21 +155,7 @@ ValidateLanceStoredDefault(ClientContext &context, const string &catalog_name,
     throw InternalException(
         "DuckDB default binder returned an unexpected result");
   }
-  // lance_blob_ref and lance_blob_ingest produce a LANCE_BLOB_INPUT union
-  // resolved at the write boundary. A stored default is reparsed on every
-  // INSERT/UPDATE, so publishing one would bypass that boundary; docs/sql.md
-  // reserves URI inputs for DML values. Reject the union wherever it appears
-  // in the bound expression, not just at the root.
-  ExpressionIterator::EnumerateExpression(
-      bound_defaults[0], [](Expression &node) {
-        if (StringUtil::CIEquals(node.GetReturnType().GetAlias(),
-                                 "LANCE_BLOB_INPUT")) {
-          throw InvalidInputException(
-              "Lance stored DEFAULT cannot use URI inputs such as "
-              "lance_blob_ref or lance_blob_ingest; they are a DML value "
-              "contract");
-        }
-      });
+  RejectLanceBlobInputInDefault(*bound_defaults[0]);
   if (out_bound) {
     *out_bound = std::move(bound_defaults[0]);
   }
