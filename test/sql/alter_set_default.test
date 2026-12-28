@@ -1,0 +1,124 @@
+# name: test/sql/alter_set_default.test
+# description: ALTER COLUMN SET/DROP DEFAULT publishes one native metadata commit and rebinds later DML
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/alter_default' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t (
+  id BIGINT,
+  v INTEGER DEFAULT 1,
+  w INTEGER DEFAULT 5,
+  c VARCHAR,
+  s STRUCT(child INTEGER)
+);
+
+statement ok
+INSERT INTO ns.t (id) VALUES (1);
+
+statement ok
+COMMENT ON COLUMN ns.t.v IS 'keep';
+
+statement ok
+SET VARIABLE before_default = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+# A stored default is field metadata: one commit, no row rewrite, no second commit.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT (1 + 2);
+
+query I
+SELECT max(version) - getvariable('before_default') FROM lance_versions('ns.main.t');
+----
+1
+
+query III
+SELECT id, v, w FROM ns.t ORDER BY id;
+----
+1	1	5
+
+statement ok
+INSERT INTO ns.t (id) VALUES (2);
+
+query III
+SELECT id, v, w FROM ns.t ORDER BY id;
+----
+1	1	5
+2	3	5
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'v'
+  AND column_default IS NOT NULL AND comment = 'keep';
+----
+1
+
+# Quoted and multibyte default text must round-trip through reparsing.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN c SET DEFAULT 'it''s ü';
+
+statement ok
+INSERT INTO ns.t (id) VALUES (3);
+
+query T
+SELECT c FROM ns.t WHERE id = 3;
+----
+it's ü
+
+# An unbindable default is rejected before any publication.
+statement error
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT w;
+----
+cannot contain column names
+
+statement ok
+INSERT INTO ns.t (id) VALUES (4);
+
+query I
+SELECT v FROM ns.t WHERE id = 4;
+----
+3
+
+# Nested targets cannot receive a default that metadata restore never reads.
+statement error
+ALTER TABLE ns.t ALTER COLUMN "s.child" SET DEFAULT 1;
+----
+does not exist
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN s.child SET DEFAULT 1;
+----
+Lance ALTER COLUMN does not support nested field paths
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v DROP DEFAULT;
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN id DROP DEFAULT;
+
+# A fresh catalog read proves the key was removed, not just hidden.
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/alter_default' AS ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'v'
+  AND column_default IS NULL;
+----
+1
+
+statement ok
+INSERT INTO ns.t (id) VALUES (5);
+
+query TII
+SELECT c, v, w FROM ns.t WHERE id = 5;
+----
+it's ü	NULL	5
+
+statement ok
+DETACH ns;

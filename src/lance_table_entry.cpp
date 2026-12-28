@@ -98,6 +98,35 @@ static void RestoreColumnDefault(ClientContext &context,
   column.SetDefaultValue(std::move(expressions[0]));
 }
 
+// Stored defaults are reparsed by DuckDB when binding every INSERT, UPDATE and
+// MERGE. Validate the exact text before publishing it, so an unbindable default
+// cannot make the table unloadable or break subsequent DML.
+static void
+ValidateLanceStoredDefault(ClientContext &context, const string &catalog_name,
+                           const vector<Identifier> &schema_path,
+                           Identifier name, const LogicalType &type,
+                           const string &default_sql,
+                           unique_ptr<Expression> *out_bound = nullptr) {
+  auto expressions = Parser(context).ParseExpressionList(default_sql);
+  if (expressions.size() != 1 || !expressions[0]) {
+    throw InvalidInputException(
+        "Lance column has an invalid stored DEFAULT expression");
+  }
+  ColumnDefinition column(name, type, std::move(expressions[0]),
+                          TableColumnType::STANDARD);
+  auto default_binder = Binder::CreateBinder(context);
+  vector<unique_ptr<Expression>> bound_defaults;
+  default_binder->BindDefaultValue(column, bound_defaults, catalog_name,
+                                   schema_path);
+  if (bound_defaults.size() != 1 || !bound_defaults[0]) {
+    throw InternalException(
+        "DuckDB default binder returned an unexpected result");
+  }
+  if (out_bound) {
+    *out_bound = std::move(bound_defaults[0]);
+  }
+}
+
 LanceTableSchema LanceTableSchema::FromArrow(ClientContext &context,
                                              ArrowSchema &schema,
                                              ArrowTableSchema &arrow_table) {
@@ -174,7 +203,8 @@ LanceTableSchema LanceTableSchema::FromDataset(ClientContext &context,
 // between lookup and use.
 static string ResolveAlterColumn(ClientContext &context, void *dataset,
                                  Identifier name,
-                                 const Identifier *new_name = nullptr) {
+                                 const Identifier *new_name = nullptr,
+                                 LogicalType *out_type = nullptr) {
   ArrowSchemaWrapper root;
   ReadTableArrowSchema(dataset, root);
   ArrowTableSchema arrow_table;
@@ -183,8 +213,10 @@ static string ResolveAlterColumn(ClientContext &context, void *dataset,
   auto index = live.columns.GetColumnIndex(name);
   if (index.index >= live.columns.LogicalColumnCount()) {
     // Quoted Lance paths such as "tags.l" are a documented schema-evolution
-    // entry point. Keep their native path semantics and diagnostics.
-    if (name.GetIdentifierName().find('.') != string::npos) {
+    // entry point. Keep their native path semantics and diagnostics unless the
+    // caller needs a top-level column, in which case a dotted path would reach
+    // a nested field whose metadata this extension never restores.
+    if (!out_type && name.GetIdentifierName().find('.') != string::npos) {
       return name.GetIdentifierName();
     }
     throw BinderException("Column %s does not exist", name);
@@ -196,6 +228,9 @@ static string ResolveAlterColumn(ClientContext &context, void *dataset,
         existing != index) {
       throw CatalogException("Column with name %s already exists", *new_name);
     }
+  }
+  if (out_type) {
+    *out_type = live.columns.GetColumn(LogicalIndex(index.index)).Type();
   }
   string physical = root.arrow_schema.children[index.index]->name;
   if (physical.find_first_of(".`") != string::npos || physical == "*") {
@@ -581,18 +616,12 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
       const bool has_default = add.new_column.HasDefaultValue();
       string default_sql;
       if (has_default) {
-        // DuckDB rebinds stored defaults for subsequent DML. Validate them
-        // before committing the external schema change.
-        auto default_binder = Binder::CreateBinder(context);
-        vector<unique_ptr<Expression>> bound_defaults;
-        default_binder->BindDefaultValue(add.new_column, bound_defaults,
-                                         catalog.GetName().GetIdentifierName(),
-                                         schema.GetSchemaPath());
-        if (bound_defaults.size() != 1 || !bound_defaults[0]) {
-          throw InternalException(
-              "DuckDB default binder returned an unexpected result");
-        }
         default_sql = add.new_column.DefaultValue().ToString();
+        unique_ptr<Expression> validated_default;
+        ValidateLanceStoredDefault(
+            context, catalog.GetName().GetIdentifierName(),
+            schema.GetSchemaPath(), add.new_column.Name(), types[0],
+            default_sql, &validated_default);
 
         if (types[0].id() == LogicalTypeId::BLOB) {
           // Lance's DataFusion planner has no BLOB type. Fold the DuckDB
@@ -600,7 +629,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
           // bytes to the existing expression path as a hex literal. Only
           // constant-foldable BLOB defaults are supported: URI ingestion is
           // a DML value contract, not a stored default.
-          auto &bound_default = *bound_defaults[0];
+          auto &bound_default = *validated_default;
           if (!bound_default.IsFoldable() || bound_default.IsVolatile()) {
             throw NotImplementedException(
                 "ALTER TABLE ADD COLUMN BLOB DEFAULT only supports "
@@ -621,7 +650,7 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
             expressions.push_back("X'" + LanceHexEncode(bytes) + "'");
           }
         } else {
-          auto &bound_default = *bound_defaults[0];
+          auto &bound_default = *validated_default;
           if (bound_default.IsFoldable() && !bound_default.IsVolatile()) {
             Value default_value;
             if (!ExpressionExecutor::TryEvaluateScalar(context, bound_default,
@@ -737,6 +766,31 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
       auto rc = lance_dataset_alter_columns_set_nullable(dataset.get(),
                                                          column.c_str(), 1);
       finish_alter(rc, "Failed to drop NOT NULL in Lance dataset: ");
+      break;
+    }
+    case AlterTableType::SET_DEFAULT: {
+      auto &set_default = info.Cast<SetDefaultInfo>();
+      if (set_default.column_path.size() != 1) {
+        throw NotImplementedException(
+            "Lance ALTER COLUMN does not support nested field paths");
+      }
+      LogicalType column_type;
+      auto column =
+          ResolveAlterColumn(context, dataset.get(), set_default.column_path[0],
+                             nullptr, &column_type);
+      string default_sql;
+      const char *default_ptr = nullptr;
+      if (set_default.expression) {
+        default_sql = set_default.expression->ToString();
+        ValidateLanceStoredDefault(
+            context, catalog.GetName().GetIdentifierName(),
+            schema.GetSchemaPath(), set_default.column_path[0], column_type,
+            default_sql);
+        default_ptr = default_sql.c_str();
+      }
+      auto rc = lance_dataset_update_field_metadata(
+          dataset.get(), column.c_str(), "duckdb_default_expr", default_ptr);
+      finish_alter(rc, "Failed to update column default in Lance dataset: ");
       break;
     }
     case AlterTableType::SET_TABLE_OPTIONS: {
