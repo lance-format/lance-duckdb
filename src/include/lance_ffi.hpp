@@ -274,6 +274,7 @@ void lance_set_interrupt_check(int32_t (*check)(void *ctx), void *ctx);
 int32_t lance_dataset_compact_files(void *dataset);
 int32_t lance_dataset_compact_files_with_options(void *dataset,
                                                  const char *options_json,
+                                                 uint8_t dry_run,
                                                  const char **out_metrics_json);
 int32_t lance_dataset_cleanup_old_versions(void *dataset,
                                            int64_t older_than_seconds,

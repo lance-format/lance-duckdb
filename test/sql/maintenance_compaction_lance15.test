@@ -138,6 +138,12 @@ TO '{TEST_DIR}/maintenance_l15_excluded.lance' (FORMAT lance, mode 'append');
 
 endloop
 
+query TTT
+OPTIMIZE '{TEST_DIR}/maintenance_l15_excluded.lance'
+WITH (target_rows_per_fragment=1024, excluded_fragment_ids=[0, 1], dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"selected_source_bytes":null.*"fragment_ids":\[2,3\].*"kind":"rewrite_fragments".*"tasks_truncated":false.*
+
 statement ok
 OPTIMIZE '{TEST_DIR}/maintenance_l15_excluded.lance'
 WITH (target_rows_per_fragment=1024, excluded_fragment_ids=[0, 1]);
@@ -249,6 +255,14 @@ query I
 SELECT data_files = 6 FROM scope_{scope}_before;
 ----
 1
+
+query II
+SELECT contains(MetricsJSON, '"kind":"rewrite_fragments"') = ('{scope}' <> 'repack_columns'),
+       contains(MetricsJSON, '"kind":"repack_columns"') = ('{scope}' <> 'rewrite_fragments')
+FROM __lance_compact_files('maintenance_l15_ns.main.scope_{scope}',
+    '{"target_rows_per_fragment":16,"max_data_files_per_fragment":1,"materialize_deletions":true,"scope":"{scope}","dry_run":true}');
+----
+1	1
 
 statement ok
 OPTIMIZE maintenance_l15_ns.main.scope_{scope}

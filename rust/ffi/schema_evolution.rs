@@ -10,9 +10,10 @@ use arrow_array::{make_array, Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Duration, Utc};
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, RemovalStats};
+use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::optimize::{
-    compact_files, CompactionMode, CompactionOptions, CompactionScope, IndexRemapMode,
-    SourceBudgetMode,
+    compact_files, CompactionMetrics, CompactionMode, CompactionOptions, CompactionScope,
+    CompactionTaskKind, DefaultCompactionPlanner, IndexRemapMode, SourceBudgetMode, TaskData,
 };
 use lance::dataset::{BatchUDF, ColumnAlteration, NewColumnTransform};
 use lance::index::DatasetIndexExt;
@@ -148,6 +149,7 @@ fn zero_as_unset(value: Option<usize>) -> Option<usize> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct CompactFilesOptionsInput {
+    dry_run: bool,
     target_rows_per_fragment: Option<usize>,
     max_rows_per_group: Option<usize>,
     max_bytes_per_file: Option<usize>,
@@ -271,15 +273,17 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-fn parse_compaction_options_json(options_json: *const c_char) -> FfiResult<CompactionOptions> {
+fn parse_compaction_options_json(
+    options_json: *const c_char,
+) -> FfiResult<(CompactionOptions, bool)> {
     if options_json.is_null() {
-        return Ok(CompactionOptions::default());
+        return Ok((CompactionOptions::default(), false));
     }
     let text = unsafe { CStr::from_ptr(options_json) }
         .to_str()
         .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("options_json utf8: {err}")))?;
     if text.trim().is_empty() {
-        return Ok(CompactionOptions::default());
+        return Ok((CompactionOptions::default(), false));
     }
 
     let input: CompactFilesOptionsInput = serde_json::from_str(text).map_err(|err| {
@@ -374,7 +378,7 @@ fn parse_compaction_options_json(options_json: *const c_char) -> FfiResult<Compa
             format!("compact_files options validate: {err}"),
         )
     })?;
-    Ok(options)
+    Ok((options, input.dry_run))
 }
 
 fn parse_cleanup_options_json(
@@ -1199,7 +1203,7 @@ fn dataset_update_field_metadata_inner(
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_dataset_compact_files(dataset: *mut c_void) -> i32 {
-    mutation_status(dataset_compact_files_with_options_inner(dataset, ptr::null()).map(drop))
+    mutation_status(dataset_compact_files_with_options_inner(dataset, ptr::null(), false).map(drop))
 }
 
 #[no_mangle]
@@ -1207,6 +1211,7 @@ pub unsafe extern "C" fn lance_dataset_compact_files(dataset: *mut c_void) -> i3
 pub unsafe extern "C" fn lance_dataset_compact_files_with_options(
     dataset: *mut c_void,
     options_json: *const c_char,
+    dry_run: u8,
     out_metrics_json: *mut *const c_char,
 ) -> i32 {
     // SAFETY: the optional report slot is writable for this call.
@@ -1215,20 +1220,81 @@ pub unsafe extern "C" fn lance_dataset_compact_files_with_options(
             out_metrics_json,
             "compact_files metrics_json",
             ErrorCode::DatasetCompactFiles,
-            || dataset_compact_files_with_options_inner(dataset, options_json),
+            || dataset_compact_files_with_options_inner(dataset, options_json, dry_run != 0),
         )
     }
+}
+
+// Bound the entire report even when one indivisible task spans many fragments.
+fn preview_tasks(tasks: &[TaskData], limit: usize) -> (Vec<serde_json::Value>, bool) {
+    let mut remaining = limit;
+    let mut preview = Vec::new();
+    for task in tasks.iter().take(limit) {
+        if remaining == 0 {
+            break;
+        }
+        let kind = match task.kind {
+            CompactionTaskKind::RewriteFragments => "rewrite_fragments",
+            CompactionTaskKind::RepackColumns { .. } => "repack_columns",
+        };
+        let ids = task
+            .fragments
+            .iter()
+            .take(remaining)
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        remaining -= ids.len();
+        preview.push(serde_json::json!({
+            "kind": kind, "fragment_ids": ids, "fragment_count": task.fragments.len(),
+        }));
+        if ids.len() < task.fragments.len() {
+            return (preview, true);
+        }
+    }
+    let truncated = preview.len() < tasks.len();
+    (preview, truncated)
 }
 
 fn dataset_compact_files_with_options_inner(
     dataset: *mut c_void,
     options_json: *const c_char,
+    bound_dry_run: bool,
 ) -> FfiResult<impl Serialize> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum CompactResult {
+        Executed(CompactionMetrics),
+        Preview(serde_json::Value),
+    }
+    // SAFETY: the caller keeps the dataset alive for the duration of the call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let mut ds = (*handle.dataset).clone();
-    let options = parse_compaction_options_json(options_json)?;
-
-    match runtime::block_on(compact_files(&mut ds, options, None)) {
+    let (options, dry_run) = parse_compaction_options_json(options_json)?;
+    // A preview has neither registered a write nor acquired a writer ticket.
+    if dry_run != bound_dry_run {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "OPTIMIZE dry_run differs from the bound mode",
+        ));
+    }
+    let result = runtime::block_on(async {
+        if !dry_run {
+            let mut ds = (*handle.dataset).clone();
+            return compact_files(&mut ds, options, None)
+                .await
+                .map(CompactResult::Executed);
+        }
+        // Match compact_files' index boundary rules as well as its source budgets.
+        let planned = DefaultCompactionPlanner::new(options)?
+            .with_index_remapper(&DatasetIndexRemapperOptions::default())
+            .plan_with_budget(&handle.dataset)
+            .await?;
+        let (tasks, truncated) = preview_tasks(&planned.plan.tasks, 1000);
+        Ok(CompactResult::Preview(serde_json::json!({
+            "dry_run": true, "read_version": planned.plan.read_version(),
+            "source_budget": planned.source_budget, "tasks": tasks, "tasks_truncated": truncated,
+        })))
+    });
+    match result {
         Ok(Ok(metrics)) => Ok(metrics),
         Ok(Err(err)) => Err(FfiError::new(
             ErrorCode::DatasetCompactFiles,
@@ -1743,11 +1809,26 @@ mod tests {
 
     fn try_compaction_options_from_json(json: &str) -> FfiResult<CompactionOptions> {
         let owned = CString::new(json).expect("json holds no interior nul");
-        parse_compaction_options_json(owned.as_ptr())
+        parse_compaction_options_json(owned.as_ptr()).map(|(options, _)| options)
     }
 
     fn compaction_options_from_json(json: &str) -> CompactionOptions {
         try_compaction_options_from_json(json).expect("options parse")
+    }
+
+    #[test]
+    fn preview_bounds_fragment_ids_across_tasks() {
+        use lance_table::format::Fragment;
+        let tasks = [
+            TaskData::rewrite_fragments(vec![Fragment::new(1)]),
+            TaskData::rewrite_fragments(vec![Fragment::new(2), Fragment::new(3)]),
+        ];
+        let (preview, truncated) = preview_tasks(&tasks, 2);
+        assert!(truncated);
+        assert_eq!(preview[1]["fragment_count"], 2);
+        assert_eq!(preview[1]["fragment_ids"], serde_json::json!([2]));
+        assert!(!preview_tasks(&tasks, 3).1);
+        assert!(preview_tasks(&tasks, 1).1);
     }
 
     #[test]
