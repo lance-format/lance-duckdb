@@ -94,20 +94,15 @@ bool LanceIsBlobInputVariant(const LogicalType &type) {
     return false;
   }
   // Reparsing stored default text loses the alias, and union_value() builds a
-  // single-member UNION for the selected tag. Guard defaults with any
-  // non-empty subset of the named member contract; writes still use the
-  // canonical LanceIsBlobInput check.
+  // single-member UNION for the selected tag with inferred member types (NULL
+  // or INTEGER rather than UBIGINT). Match the names of any non-empty subset of
+  // the write input contract; writes still use the strict LanceIsBlobInput
+  // check, so widening only this default guard cannot admit new write values.
   for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
     const auto name = UnionType::GetMemberName(type, i).GetIdentifierName();
-    const auto &member = UnionType::GetMemberType(type, i);
-    if (name == "bytes" && member == LogicalType::BLOB) {
-      continue;
+    if (name != "bytes" && name != "reference" && name != "ingest") {
+      return false;
     }
-    if ((name == "reference" || name == "ingest") &&
-        IsBlobDescriptorType(member)) {
-      continue;
-    }
-    return false;
   }
   return true;
 }

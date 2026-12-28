@@ -132,6 +132,13 @@ ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:/
 ----
 DML value contract
 
+# union_value() infers member types too: untyped NULLs are not UBIGINT, so the
+# guard must key on member names rather than the descriptor shape.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL,'size':NULL});
+----
+DML value contract
+
 query I
 SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
 ----
