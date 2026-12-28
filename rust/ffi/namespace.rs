@@ -616,6 +616,7 @@ fn list_tables_inner(
     let tables = runtime::block_on(async move {
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen_page_tokens = HashSet::new();
         loop {
             let mut req = ListTablesRequest::new();
             req.id = Some(namespace_parts.clone());
@@ -629,7 +630,15 @@ fn list_tables_inner(
             })?;
             out.extend(resp.tables);
             match resp.page_token {
-                Some(token) if !token.is_empty() => page_token = Some(token),
+                Some(token) if !token.is_empty() => {
+                    if !seen_page_tokens.insert(token.clone()) {
+                        return Err(FfiError::new(
+                            ErrorCode::NamespaceListTables,
+                            "namespace list_tables: repeated page token",
+                        ));
+                    }
+                    page_token = Some(token);
+                }
                 _ => break,
             }
         }
@@ -2463,6 +2472,111 @@ mod tests {
             }
         });
         (endpoint, stop, requests)
+    }
+
+    /// Replay `list_tables` pages in request order; a request beyond the
+    /// sequence gets a 500 so an unguarded pagination loop fails loudly.
+    fn spawn_paged_server(responses: Vec<&'static str>) -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(Mutex::new(false));
+        let stop_flag = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_log = requests.clone();
+        std::thread::spawn(move || {
+            let mut index = 0;
+            for stream in listener.incoming() {
+                if *stop_flag.lock().unwrap() {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                requests_log
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let response = match responses.get(index) {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    ),
+                    None => {
+                        let body = "{\"code\": 500, \"error\": \"no more pages\"}";
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                index += 1;
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (endpoint, stop, requests)
+    }
+
+    fn list_tables_with_mock(endpoint: &str) -> FfiResult<Vec<String>> {
+        let endpoint = CString::new(endpoint).unwrap();
+        let namespace_id = CString::new("ns").unwrap();
+        list_tables_inner(
+            endpoint.as_ptr(),
+            namespace_id.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    }
+
+    #[test]
+    fn list_tables_rejects_repeated_page_token() {
+        let (endpoint, stop, requests) = spawn_paged_server(vec![
+            r#"{"tables":["t1"],"page_token":"a"}"#,
+            r#"{"tables":["t2"],"page_token":"a"}"#,
+        ]);
+        let err = list_tables_with_mock(&endpoint).unwrap_err();
+        assert_eq!(err.code as i32, ErrorCode::NamespaceListTables as i32);
+        assert!(
+            err.message.contains("repeated page token"),
+            "{}",
+            err.message
+        );
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[1].contains("page_token=a"), "{}", log[1]);
+        drop(log);
+        *stop.lock().unwrap() = true;
+    }
+
+    #[test]
+    fn list_tables_accepts_distinct_page_tokens() {
+        let (endpoint, stop, requests) = spawn_paged_server(vec![
+            r#"{"tables":["t1"],"page_token":"a"}"#,
+            r#"{"tables":["t2"],"page_token":"b"}"#,
+            r#"{"tables":["t3"],"page_token":""}"#,
+        ]);
+        assert_eq!(
+            list_tables_with_mock(&endpoint).unwrap(),
+            vec!["t1", "t2", "t3"]
+        );
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        *stop.lock().unwrap() = true;
     }
 
     #[test]
