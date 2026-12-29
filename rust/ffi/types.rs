@@ -12,6 +12,7 @@ use crate::scanner::{LanceStream, LanceTakeStream};
 use super::namespace_tags::ManagedTags;
 use super::projection;
 use super::source_resolver::SourceResolutionState;
+use super::take::StartedTake;
 
 pub(crate) type SchemaHandle = Arc<Schema>;
 
@@ -62,6 +63,7 @@ pub(crate) enum StreamHandle {
     DataFusion(DataFusionStream),
     HybridBlob(super::search::HybridBlobStream),
     Batches(std::vec::IntoIter<RecordBatch>),
+    Started(StartedTake),
 }
 
 impl StreamHandle {
@@ -72,6 +74,7 @@ impl StreamHandle {
             StreamHandle::DataFusion(stream) => stream.next().map_err(anyhow::Error::new),
             StreamHandle::HybridBlob(stream) => stream.next_batch(),
             StreamHandle::Batches(iter) => Ok(iter.next()),
+            StreamHandle::Started(take) => take.next_batch(),
         }
     }
 }

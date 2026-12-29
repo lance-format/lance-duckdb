@@ -1,0 +1,199 @@
+# name: test/sql/conditional_take.test
+# description: Read wide columns only for the rows whose condition holds
+# group: [sql]
+
+require lance
+
+statement ok
+PRAGMA enable_verification;
+
+# Incompressible text in a few rows, so that the average size is above the limit.
+statement ok
+CREATE TEMP TABLE source AS
+SELECT i AS id,
+       CASE WHEN i % 11 = 0 THEN NULL ELSE i % 7 END AS grp,
+       CASE WHEN i % 13 = 0 THEN NULL ELSE i % 5 = 0 END AS flag,
+       CASE i % 4 WHEN 0 THEN 'ok' WHEN 1 THEN 'failed' WHEN 2 THEN NULL ELSE '' END AS status,
+       CASE WHEN i % 3 = 0 THEN NULL WHEN i % 17 = 0 THEN ''
+            ELSE (SELECT string_agg(md5((i * 100 + j)::VARCHAR), '') FROM range(40) t(j)) END AS body,
+       CASE WHEN i % 2 = 0 THEN NULL
+            ELSE (SELECT string_agg(sha256((i * 100 + j)::VARCHAR), '') FROM range(20) t(j)) END AS note,
+       CASE WHEN i % 5 = 1 THEN NULL
+            ELSE [md5(i::VARCHAR), NULL, repeat(sha256(i::VARCHAR), 2), sha256((i + 1)::VARCHAR), sha256((i + 2)::VARCHAR), sha256((i + 3)::VARCHAR)] END AS tags
+FROM range(12000) r(i);
+
+statement ok
+ATTACH '{TEST_DIR}/conditional_take' AS ct (TYPE LANCE);
+
+statement ok
+CREATE TABLE ct.main.wide AS SELECT * FROM source WHERE id < 5000;
+
+statement ok
+INSERT INTO ct.main.wide SELECT * FROM source WHERE id >= 5000;
+
+statement ok
+DELETE FROM ct.main.wide WHERE id % 19 = 0;
+
+statement ok
+CREATE TEMP TABLE copy AS SELECT * FROM ct.main.wide;
+
+# A FILTER decides which rows need the wide column.
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL) FROM ct.main.wide;
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
+
+# So do narrow filters beside a filter on the wide column.
+query II
+EXPLAIN SELECT count(*) FROM ct.main.wide WHERE grp = 3 AND body IS NOT NULL;
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
+
+# Every row needs the value.
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE flag), max(body) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE flag OR body IS NOT NULL) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+query II
+EXPLAIN SELECT count(*) FROM ct.main.wide WHERE body IS NOT NULL;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+# A cast that can fail must see the same rows as before.
+query II
+EXPLAIN SELECT sum(body::INTEGER) FILTER (WHERE id < 0) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+# An aggregate that depends on the order of its input.
+query II
+EXPLAIN SELECT string_agg(body, '') FILTER (WHERE flag) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+# Narrow columns stay in the scan.
+query II
+EXPLAIN SELECT count(status) FILTER (WHERE flag) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+statement ok
+SET lance_deferred_materialization = false;
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+statement ok
+RESET lance_deferred_materialization;
+
+# Each label is seeded by the materialized copy and checked against Lance.
+foreach table copy ct.main.wide
+
+query IIII nosort filters
+SELECT count(*), count(*) FILTER (WHERE flag AND body IS NOT NULL),
+       count(*) FILTER (WHERE status = 'ok' AND (body IS NULL OR body = '')),
+       count(*) FILTER (WHERE status = 'ok' OR (flag AND body IS NOT NULL))
+FROM {table};
+
+query IIIII rowsort values
+SELECT grp, count(*), max(body) FILTER (WHERE flag AND status = 'ok'),
+       min(note) FILTER (WHERE NOT flag), count(DISTINCT length(body)) FILTER (WHERE flag)
+FROM {table} GROUP BY grp;
+
+query II nosort lists
+SELECT sum(len(tags)) FILTER (WHERE flag), max(tags) FILTER (WHERE status = 'ok') FROM {table};
+
+query II nosort through_projection
+SELECT count(*) FILTER (WHERE good AND has_body), count(*) FILTER (WHERE good AND NOT has_body)
+FROM (SELECT coalesce(flag, false) AND status IS NOT NULL AS good, body IS NOT NULL AND body <> '' AS has_body
+      FROM {table} WHERE id % 2 = 0);
+
+query II nosort where_wide
+SELECT count(*), sum(id) FROM {table} WHERE grp = 3 AND body IS NOT NULL;
+
+query II nosort where_two_wide
+SELECT count(*), sum(id) FROM {table} WHERE flag AND (body IS NULL OR note IS NOT NULL) AND note > 'a';
+
+query III rowsort where_wide_used
+SELECT grp, count(*), max(body) FROM {table} WHERE status = 'ok' AND body <> '' GROUP BY grp;
+
+query II nosort no_rows
+SELECT count(*) FILTER (WHERE id < 0 AND body IS NOT NULL), max(body) FILTER (WHERE id < 0) FROM {table};
+
+query II nosort all_rows
+SELECT count(*) FILTER (WHERE id >= 0 AND body IS NOT NULL), max(body) FILTER (WHERE id >= 0) FROM {table};
+
+query I nosort null_condition
+SELECT count(*) FILTER (WHERE NULL AND body IS NOT NULL) FROM {table};
+
+# Two scans of one CTE need the wide column for different rows.
+query II rowsort shared_cte
+WITH c AS (SELECT * FROM {table})
+SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL), max(length(note)) FILTER (WHERE flag) FROM c
+UNION ALL
+SELECT count(*) FILTER (WHERE NOT flag AND body IS NOT NULL), max(length(note)) FILTER (WHERE id = 1) FROM c;
+
+query II rowsort materialized_cte
+WITH c AS MATERIALIZED (SELECT * FROM {table})
+SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL), max(length(note)) FILTER (WHERE flag) FROM c
+UNION ALL
+SELECT count(*) FILTER (WHERE NOT flag AND body IS NOT NULL), max(length(note)) FILTER (WHERE id = 1) FROM c;
+
+query I rowsort union_distinct
+SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL) FROM {table}
+UNION
+SELECT count(*) FILTER (WHERE flag AND body IS NOT NULL) FROM {table};
+
+query II rowsort join_of_aggregates
+SELECT a.n, b.n FROM (SELECT grp, count(*) FILTER (WHERE flag AND body IS NOT NULL) AS n FROM {table} GROUP BY grp) a
+JOIN (SELECT grp, count(*) FILTER (WHERE status = 'ok' AND body IS NULL) AS n FROM {table} GROUP BY grp) b USING (grp);
+
+endloop
+
+# Values so wide that a take holds fewer rows than a chunk has.
+statement ok
+CREATE TABLE ct.main.huge AS
+SELECT i AS id, (SELECT string_agg(md5((i * 1000 + j)::VARCHAR), '') FROM range(800) t(j)) AS body
+FROM range(3000) r(i);
+
+statement ok
+CREATE TEMP TABLE huge_copy AS SELECT * FROM ct.main.huge;
+
+query II
+EXPLAIN SELECT max(body) FILTER (WHERE id < 2500) FROM ct.main.huge;
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
+
+foreach table huge_copy ct.main.huge
+
+query III nosort huge
+SELECT count(*), sum(hash(body)) FILTER (WHERE id < 2500), max(body) FILTER (WHERE id < 2500) FROM {table};
+
+endloop
+
+statement ok
+PREPARE q AS SELECT count(*) FILTER (WHERE grp = $1 AND body IS NOT NULL) FROM ct.main.wide;
+
+foreach grp 1 2 3
+
+query I
+SELECT (SELECT count(*) FROM copy WHERE grp = {grp} AND body IS NOT NULL) =
+       (SELECT count(*) FILTER (WHERE grp = {grp} AND body IS NOT NULL) FROM ct.main.wide);
+----
+true
+
+statement ok
+EXECUTE q({grp});
+
+endloop
+
+statement ok
+DETACH ct;

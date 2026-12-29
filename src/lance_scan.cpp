@@ -44,12 +44,14 @@
 
 #include "lance_arrow_compat.hpp"
 #include "lance_common.hpp"
+#include "lance_conditional_take.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_exec_ir.hpp"
 #include "lance_ffi.hpp"
 #include "lance_filter_ir.hpp"
 #include "lance_logical_exec.hpp"
 #include "lance_scan_bind_data.hpp"
+#include "lance_scan_columns.hpp"
 #include "lance_table_entry.hpp"
 
 #include <algorithm>
@@ -530,12 +532,46 @@ static bool IsLikelyHeavyColumnType(const LogicalType &type) {
   }
 }
 
-static bool LanceDeferredMaterializationEnabled(ClientContext &context) {
+bool LanceDeferredMaterializationEnabled(ClientContext &context) {
   Value val;
   if (context.TryGetCurrentSetting(LANCE_DEFERRED_SETTING, val)) {
     return val.GetValue<bool>();
   }
   return true; // default on
+}
+
+bool LanceAverageFieldBytes(void *dataset, const vector<string> &paths,
+                            unordered_map<string, uint64_t> &sizes) {
+  auto total_rows = lance_dataset_count_rows(dataset);
+  if (total_rows < 0) {
+    LanceTakeCheckedError("Failed to count Lance rows for field sizes");
+  }
+  if (total_rows <= 0) {
+    return false;
+  }
+  vector<const char *> path_ptrs;
+  for (auto &path : paths) {
+    path_ptrs.push_back(path.c_str());
+  }
+  size_t stats_len = 0;
+  auto stats = lance_dataset_list_named_field_stats(
+      dataset, path_ptrs.data(), path_ptrs.size(), &stats_len);
+  if (!stats) {
+    LanceTakeCheckedError("Failed to read Lance field statistics");
+    return true;
+  }
+  auto free_stats = [stats_len](LanceNamedFieldStats *ptr) {
+    lance_free_named_field_stats_list(ptr, stats_len);
+  };
+  std::unique_ptr<LanceNamedFieldStats, decltype(free_stats)> owner(stats,
+                                                                    free_stats);
+  for (size_t i = 0; i < stats_len; i++) {
+    if (stats[i].name) {
+      sizes[stats[i].name] =
+          stats[i].bytes_on_disk / static_cast<uint64_t>(total_rows);
+    }
+  }
+  return true;
 }
 
 static virtual_column_map_t LanceBuildVirtualColumns() {
@@ -1853,39 +1889,11 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 
     // Detect heavy columns: stats-based with type-based fallback.
     unordered_set<string> heavy_columns;
-    auto total_rows = lance_dataset_count_rows(dataset);
-    if (total_rows < 0) {
-      LanceTakeCheckedError(
-          "Failed to count Lance rows for deferred materialization");
-    }
-    if (total_rows > 0) {
-      size_t stats_len = 0;
-      vector<const char *> paths;
-      for (auto &path : scan_state.nested_projection) {
-        paths.push_back(path.c_str());
-      }
-      auto stats = lance_dataset_list_named_field_stats(
-          dataset, paths.data(), paths.size(), &stats_len);
-      unordered_set<string> stats_covered;
-      if (!stats) {
-        LanceTakeCheckedError("Failed to read Lance field statistics");
-      } else {
-        auto free_stats = [stats_len](LanceNamedFieldStats *ptr) {
-          lance_free_named_field_stats_list(ptr, stats_len);
-        };
-        std::unique_ptr<LanceNamedFieldStats, decltype(free_stats)> owner(
-            stats, free_stats);
-        for (size_t i = 0; i < stats_len; i++) {
-          if (!stats[i].name) {
-            continue;
-          }
-          string col_name = stats[i].name;
-          stats_covered.insert(col_name);
-          auto avg_bytes =
-              stats[i].bytes_on_disk / static_cast<uint64_t>(total_rows);
-          if (avg_bytes > DEFERRED_AVG_BYTES_THRESHOLD) {
-            heavy_columns.insert(col_name);
-          }
+    unordered_map<string, uint64_t> sizes;
+    if (LanceAverageFieldBytes(dataset, scan_state.nested_projection, sizes)) {
+      for (auto &entry : sizes) {
+        if (entry.second > DEFERRED_AVG_BYTES_THRESHOLD) {
+          heavy_columns.insert(entry.first);
         }
       }
       for (idx_t ci = 0; ci < scan_state.scan_column_names.size(); ci++) {
@@ -1895,7 +1903,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
             scan_state.scan_column_ids[ci] < bind_data.blob_columns.size() &&
             bind_data.blob_columns[scan_state.scan_column_ids[ci]];
         if (source_blob_column ||
-            (stats_covered.count(name) == 0 &&
+            (sizes.count(name) == 0 &&
              IsLikelyHeavyColumnType(scan_state.scan_converted_types[ci]))) {
           heavy_columns.insert(name);
         }
@@ -3030,7 +3038,7 @@ static bool TryParseConstantLimitOffset(const LogicalLimit &limit_op,
   return true;
 }
 
-static bool IsLanceScanTableFunction(const BoundTableFunction &fn) {
+bool IsLanceScanTableFunction(const BoundTableFunction &fn) {
   return fn.GetName() == "__lance_scan" ||
          fn.GetName() == "__lance_table_scan" ||
          fn.GetName() == "__lance_namespace_scan";
@@ -3997,6 +4005,11 @@ static void LanceSetLateMaterialization(LogicalOperator &op, bool enabled) {
 }
 
 void RegisterLanceScanOptimizer(DBConfig &config) {
+  // Before the aggregate pushdown, which would read wide columns for every row.
+  OptimizerExtension take_ext;
+  take_ext.optimize_function = LanceConditionalTakeOptimizer;
+  OptimizerExtension::Register(config, std::move(take_ext));
+
   OptimizerExtension exec_ext;
   // Preserve native AVG before DuckDB rewrites it into SUM/COUNT. Retain
   // the later pass for plans that first need DuckDB's filter/projection

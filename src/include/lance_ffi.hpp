@@ -384,6 +384,9 @@ void *lance_create_dataset_take_stream_unfiltered(void *dataset,
                                                   size_t row_ids_len,
                                                   const char **columns,
                                                   size_t columns_len);
+void *lance_start_dataset_take(void *dataset, const uint64_t *row_ids,
+                               size_t row_ids_len, const char **columns,
+                               size_t columns_len);
 
 struct LanceNamespaceCreateTarget {
   const char *endpoint;

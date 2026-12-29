@@ -1039,8 +1039,8 @@ pub unsafe extern "C" fn lance_dataset_list_field_stats(
 }
 
 macro_rules! fetch_data_stats {
-    ($handle:expr) => {
-        match runtime::block_on($handle.dataset.calculate_data_stats()) {
+    ($dataset:expr) => {
+        match runtime::block_on($dataset.calculate_data_stats()) {
             Ok(Ok(stats)) => stats,
             Ok(Err(err)) => {
                 return Err(FfiError::new(
@@ -1056,7 +1056,7 @@ macro_rules! fetch_data_stats {
 fn dataset_list_field_stats_inner(dataset: *mut c_void) -> FfiResult<Vec<LanceFieldStats>> {
     // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let stats = fetch_data_stats!(handle);
+    let stats = fetch_data_stats!(handle.dataset);
 
     let out: Vec<LanceFieldStats> = stats
         .fields
@@ -1115,6 +1115,31 @@ pub unsafe extern "C" fn lance_dataset_list_named_field_stats(
     }
 }
 
+// Lance reads the metadata of every data file for its statistics. A sample of
+// the fragments is enough to tell wide columns from narrow ones.
+const STATS_SAMPLE_FRAGMENTS: usize = 16;
+
+/// The dataset reduced to evenly spaced fragments, and the factor from its size
+/// to the size of the whole dataset.
+fn sample_fragments(dataset: &Arc<lance::Dataset>) -> (Arc<lance::Dataset>, f64) {
+    let fragments = dataset.fragments();
+    let whole = || (dataset.clone(), 1.0);
+    if fragments.len() <= STATS_SAMPLE_FRAGMENTS {
+        return whole();
+    }
+    let sampled: Vec<_> = (0..STATS_SAMPLE_FRAGMENTS)
+        .map(|i| fragments[i * fragments.len() / STATS_SAMPLE_FRAGMENTS].clone())
+        .collect();
+    let total: Option<usize> = fragments.iter().map(|f| f.physical_rows).sum();
+    let part: Option<usize> = sampled.iter().map(|f| f.physical_rows).sum();
+    let (Some(total), Some(part @ 1..)) = (total, part) else {
+        return whole();
+    };
+    let mut reduced = dataset.as_ref().clone();
+    Arc::make_mut(&mut reduced.manifest).fragments = Arc::new(sampled);
+    (Arc::new(reduced), total as f64 / part as f64)
+}
+
 fn dataset_list_named_field_stats_inner(
     dataset: *mut c_void,
     paths: *const *const c_char,
@@ -1122,7 +1147,8 @@ fn dataset_list_named_field_stats_inner(
 ) -> FfiResult<Vec<LanceNamedFieldStats>> {
     // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let stats = fetch_data_stats!(handle);
+    let (sample, scale) = sample_fragments(&handle.dataset);
+    let stats = fetch_data_stats!(sample);
 
     // Lance accounts bytes by field ID. Sum only the requested descendants
     // of each root, even when unrelated roots have identically named children.
@@ -1141,7 +1167,10 @@ fn dataset_list_named_field_stats_inner(
     let bytes: HashMap<_, _> = stats
         .fields
         .into_iter()
-        .map(|field| (field.id as i32, field.bytes_on_disk))
+        .map(|field| {
+            let bytes = field.bytes_on_disk as f64 * scale;
+            (field.id as i32, bytes as u64)
+        })
         .collect();
     fn field_bytes(field: &lance_core::datatypes::Field, bytes: &HashMap<i32, u64>) -> u64 {
         field.children.iter().fold(

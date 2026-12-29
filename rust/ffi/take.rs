@@ -6,6 +6,7 @@ use arrow::array::RecordBatch;
 use futures::{stream, StreamExt, TryStreamExt};
 use lance::dataset::TakeBuilder;
 use lance::dataset::{fragment::FileFragment, Dataset};
+use tokio::task::JoinSet;
 
 use crate::error::{clear_last_error, set_last_error, ErrorCode};
 use crate::runtime;
@@ -117,6 +118,77 @@ pub unsafe extern "C" fn lance_create_dataset_take_stream_unfiltered(
             ptr::null_mut()
         }
     }
+}
+
+/// A take that runs on the runtime while its caller does other work. Dropping
+/// it aborts the take.
+pub(crate) struct StartedTake(JoinSet<Result<RecordBatch, String>>);
+
+impl StartedTake {
+    pub(crate) fn next_batch(&mut self) -> Result<Option<RecordBatch>, anyhow::Error> {
+        match runtime::block_on(self.0.join_next())? {
+            Some(batch) => batch?.map(Some).map_err(anyhow::Error::msg),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Starts to read `columns` of the rows `row_ids` and returns without waiting.
+/// The stream returns the rows as one batch in the order of `row_ids`, or an
+/// error from the read. Blob columns are not supported.
+#[no_mangle]
+#[ffi_guard_macros::ffi_guard]
+pub unsafe extern "C" fn lance_start_dataset_take(
+    dataset: *mut c_void,
+    row_ids: *const u64,
+    row_ids_len: usize,
+    columns: *const *const c_char,
+    columns_len: usize,
+) -> *mut c_void {
+    match start_dataset_take_inner(dataset, row_ids, row_ids_len, columns, columns_len) {
+        Ok(stream) => {
+            clear_last_error();
+            Box::into_raw(Box::new(stream)) as *mut c_void
+        }
+        Err(err) => {
+            set_last_error(err.code, err.message);
+            ptr::null_mut()
+        }
+    }
+}
+
+fn start_dataset_take_inner(
+    dataset: *mut c_void,
+    row_ids: *const u64,
+    row_ids_len: usize,
+    columns: *const *const c_char,
+    columns_len: usize,
+) -> FfiResult<StreamHandle> {
+    // SAFETY: the caller passes a live dataset handle and readable arrays.
+    let handle = unsafe { super::util::dataset_handle(dataset)? };
+    let row_ids = unsafe { slice_from_ptr(row_ids, row_ids_len, "row_ids")? }.to_vec();
+    let columns = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
+    let dataset = handle.dataset.clone();
+    let plan = Arc::new(
+        projection::binary_projection_plan(dataset.clone(), &columns)
+            .map_err(|err| FfiError::new(ErrorCode::DatasetTake, err))?,
+    );
+    let runtime = runtime::handle()
+        .map_err(|err| FfiError::new(ErrorCode::Runtime, format!("runtime: {err}")))?;
+    let mut take = JoinSet::new();
+    take.spawn_on(
+        async move {
+            let row_addrs = projection::row_ids_to_addresses(&dataset, &row_ids).await?;
+            let take = async {
+                TakeBuilder::try_new_from_addresses(dataset, row_addrs, plan)?
+                    .execute()
+                    .await
+            };
+            take.await.map_err(|err| format!("dataset take: {err}"))
+        },
+        &runtime,
+    );
+    Ok(StreamHandle::Started(StartedTake(take)))
 }
 
 fn create_dataset_take_stream_inner(
