@@ -3077,6 +3077,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[tokio::test]
+    async fn source_sessions_reuse_cached_fts_postings_after_reopen() {
+        use arrow_array::record_batch;
+        use lance::index::DatasetIndexExt;
+        use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+        use lance_index::scalar::FullTextSearchQuery;
+        use lance_index::IndexType;
+
+        let uri = "shared-memory://source-session-cache/docs.lance";
+        let batch = record_batch!(("text", Utf8, ["alpha", "beta"])).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let mut writer = Dataset::write(reader, uri, None).await.unwrap();
+        writer
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let parent = create_parent_session();
+        for warm in [false, true] {
+            let (source, calls) = create_test_source_session(&parent, vec![]);
+            let dataset = DatasetBuilder::from_uri(uri)
+                .with_session(source.session.clone())
+                .load()
+                .await
+                .unwrap();
+            crate::ffi::source_resolver::activate_source_resolution(&source, &dataset);
+            // The FFI handle closes immediately after opening the dataset.
+            drop(source);
+
+            // Each reopen must still use its own resolver for external objects.
+            let external = "shared-memory://external/blob";
+            dataset
+                .session()
+                .store_registry()
+                .get_provider("shared-memory")
+                .unwrap()
+                .calculate_object_store_prefix(&url::Url::parse(external).unwrap(), None)
+                .unwrap();
+            assert_eq!(calls.lock().unwrap().as_slice(), [external]);
+
+            let stats = Arc::new(Mutex::new(None));
+            let captured = stats.clone();
+            let mut scan = dataset.scan();
+            scan.full_text_search(FullTextSearchQuery::new("alpha".into()))
+                .unwrap()
+                .scan_stats_callback(Arc::new(move |summary| {
+                    *captured.lock().unwrap() = Some(summary.clone());
+                }));
+            let result = scan.try_into_batch().await.unwrap();
+            assert_eq!(result.num_rows(), 1);
+            let summary = stats.lock().unwrap().take().unwrap();
+            if warm {
+                assert!(summary.index_cache_hits() > 0);
+                assert_eq!(summary.index_cache_misses(), 0);
+                assert_eq!(summary.parts_loaded, 0);
+            } else {
+                assert!(summary.parts_loaded > 0);
+            }
+        }
+    }
+
     #[test]
     fn namespace_repoint_uses_the_replacement_source_session() {
         let _counter_guard = crate::ffi::session::debug_counter_test_lock();

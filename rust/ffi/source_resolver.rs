@@ -415,11 +415,9 @@ pub(crate) fn create_source_session(
     let resolver = SourceResolver::new(callbacks)?;
     let state = Arc::new(SourceResolutionState::new(resolver));
     let registry = build_source_registry(state.clone());
-    let session = Arc::new(lance::session::Session::with_cache_backends(
-        lance::session::CacheSpec::Backend(parent.index_cache.clone()),
-        lance::session::CacheSpec::Backend(parent.metadata_cache.clone()),
-        registry,
-    ));
+    // Cached indices hold weak references to the cache state. Rewrapping
+    // the backends here would tie those references to the first dataset.
+    let session = Arc::new(parent.session.with_store_registry(registry));
     Ok(SessionHandle {
         session,
         index_cache: parent.index_cache.clone(),
