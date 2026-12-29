@@ -44,10 +44,6 @@ fn project_scan(
     Ok(())
 }
 
-/// Fragments a scan task opens ahead. Lance's default is sized for one scan of
-/// the whole dataset, and every thread runs a task of its own.
-pub(super) const FRAGMENT_READAHEAD: usize = 4;
-
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_fragment_stream_ir(
@@ -118,7 +114,6 @@ fn create_fragment_stream_ir_inner(
 
     let mut scan = handle.dataset.scan();
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
-    scan.fragment_readahead(FRAGMENT_READAHEAD);
     scan.with_fragments(fragments);
 
     if slice_rows >= 0 {

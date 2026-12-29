@@ -2154,19 +2154,24 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     const auto &fragment = fragments_ptr[fragment_idx];
     if (slice_rows == 0 || fragment.physical_rows <= 0 ||
         uint64_t(fragment.physical_rows) <= slice_rows) {
-      // The undeleted row count bounds the fragment's ID range.
+      // Physical rows size a task, so that deletions do not collapse many
+      // fragments into a few tasks. Undeleted rows bound its ID range.
       auto first = fragment_idx;
-      auto rows = fragment.num_rows;
-      while (rows >= 0 && slice_rows == 0 &&
+      auto live_rows = fragment.num_rows;
+      auto task_rows = fragment.physical_rows;
+      while (task_rows >= 0 && slice_rows == 0 &&
              fragment_idx + 1 < fragment_count) {
-        auto next = fragments_ptr[fragment_idx + 1].num_rows;
-        if (next < 0 || uint64_t(rows) + uint64_t(next) > group_rows) {
+        auto &next = fragments_ptr[fragment_idx + 1];
+        if (next.physical_rows < 0 ||
+            uint64_t(task_rows) + uint64_t(next.physical_rows) > group_rows) {
           break;
         }
-        rows += next;
+        task_rows += next.physical_rows;
+        live_rows =
+            live_rows < 0 || next.num_rows < 0 ? -1 : live_rows + next.num_rows;
         fragment_idx++;
       }
-      add_morsel(first, fragment_idx - first + 1, 0, -1, rows);
+      add_morsel(first, fragment_idx - first + 1, 0, -1, live_rows);
       continue;
     }
     auto physical_rows = uint64_t(fragment.physical_rows);

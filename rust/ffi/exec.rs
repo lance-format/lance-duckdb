@@ -74,7 +74,6 @@ async fn scan_into(
         scan.filter_expr(filter.clone());
     }
     if let Some(unit) = unit {
-        scan.fragment_readahead(super::scan::FRAGMENT_READAHEAD);
         scan.with_fragments(unit.fragments.clone());
         if let Some(slice) = &unit.slice {
             scan.with_fragment_slices(std::slice::from_ref(slice))

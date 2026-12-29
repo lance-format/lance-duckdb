@@ -69,19 +69,19 @@ FROM group_deleted a FULL JOIN (SELECT row_number() OVER (ORDER BY id) - 1 AS rn
 
 # A pushed aggregate groups fragments the same way.
 query II
-EXPLAIN (FORMAT JSON) SELECT g, sum(id), count(*) FROM group_ns.main.t GROUP BY g;
+EXPLAIN (FORMAT JSON) SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id >= 15000 AND id < 385000 GROUP BY g;
 ----
 physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
 
 query I
 SELECT count(*) FROM (
-  (SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id % 3 = 1 GROUP BY g
+  (SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id >= 15000 AND id < 385000 GROUP BY g
    EXCEPT
-   SELECT g, sum(id), count(*) FROM group_deleted WHERE id % 3 = 1 GROUP BY g)
+   SELECT g, sum(id), count(*) FROM group_deleted WHERE id >= 15000 AND id < 385000 GROUP BY g)
   UNION ALL
-  (SELECT g, sum(id), count(*) FROM group_deleted WHERE id % 3 = 1 GROUP BY g
+  (SELECT g, sum(id), count(*) FROM group_deleted WHERE id >= 15000 AND id < 385000 GROUP BY g
    EXCEPT
-   SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id % 3 = 1 GROUP BY g)
+   SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id >= 15000 AND id < 385000 GROUP BY g)
 );
 ----
 0
@@ -106,3 +106,40 @@ query II
 EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM '{TEST_DIR}/group_false/t.lance';
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Scan Tasks": "37"[\s\S]*
+
+# Deletions do not shrink the number of tasks: 80 fragments of 1,000 rows, 2 a
+# task, before and after all but one row of each is deleted.
+statement ok
+SET threads = 1;
+
+statement ok
+COPY (SELECT i::BIGINT AS id, NULL::VARCHAR AS label FROM range(80000) r(i))
+TO '{TEST_DIR}/group_sparse/t.lance'
+  (FORMAT lance, max_rows_per_file 1000, enable_stable_row_ids true);
+
+statement ok
+ATTACH '{TEST_DIR}/group_sparse' AS sparse_ns (TYPE LANCE);
+
+statement ok
+SET threads = 16;
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM sparse_ns.main.t;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Fragments": "80"[\s\S]*"Lance Scan Tasks": "40"[\s\S]*"Lance Max Threads": "16"[\s\S]*
+
+statement ok
+DELETE FROM sparse_ns.main.t WHERE id % 1000 != 0;
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM sparse_ns.main.t;
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Fragments": "80"[\s\S]*"Lance Scan Tasks": "40"[\s\S]*"Lance Max Threads": "16"[\s\S]*
+
+query III
+SELECT count(*), sum(id), count(*) FILTER (WHERE id % 1000 = 0) FROM sparse_ns.main.t;
+----
+80	3160000	80
+
+statement ok
+DETACH sparse_ns;
