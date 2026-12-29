@@ -33,11 +33,11 @@ use super::memory_pool::LanceMemoryPoolCallbacks;
 use super::types::{DatasetHandle, SchemaHandle, StreamHandle};
 use super::util::{dataset_handle, slice_from_ptr, FfiError, FfiResult};
 
-/// A fragment, or one physical row range of it, that a partition scans.
+/// Whole fragments, or one physical row range of a fragment, that a partition scans.
 #[derive(Debug)]
 struct WorkUnit {
-    fragment: Fragment,
-    /// `None` scans the whole fragment.
+    fragments: Vec<Fragment>,
+    /// `None` scans the whole fragments.
     slice: Option<FragmentSlice>,
 }
 
@@ -74,7 +74,7 @@ async fn scan_into(
         scan.filter_expr(filter.clone());
     }
     if let Some(unit) = unit {
-        scan.with_fragments(vec![unit.fragment.clone()]);
+        scan.with_fragments(unit.fragments.clone());
         if let Some(slice) = &unit.slice {
             scan.with_fragment_slices(std::slice::from_ref(slice))
                 .await
@@ -270,11 +270,12 @@ fn split_fragments(
         .collect()
 }
 
-/// The work units for `target_partitions` partitions: whole fragments, except
-/// that a fragment larger than a slice is split into physical row ranges (see
-/// `slice_fragments`) when the storage supports them (`sliceable`). Without
-/// the split, fewer fragments than partitions, or one fragment much larger than
-/// the rest, would leave partitions idle.
+/// The work units for `target_partitions` partitions: whole fragments, small
+/// ones joined (see `group_fragments`), except that a fragment larger than a
+/// slice is split into physical row ranges (see `slice_fragments`) when the
+/// storage supports them (`sliceable`). Without the split, fewer fragments than
+/// partitions, or one fragment much larger than the rest, would leave
+/// partitions idle.
 fn work_units(fragments: &[Fragment], target_partitions: usize, sliceable: bool) -> Vec<WorkUnit> {
     let slices = if sliceable {
         slice_fragments(fragments, target_partitions)
@@ -282,13 +283,7 @@ fn work_units(fragments: &[Fragment], target_partitions: usize, sliceable: bool)
         None
     };
     let Some(slices) = slices else {
-        return fragments
-            .iter()
-            .map(|fragment| WorkUnit {
-                fragment: fragment.clone(),
-                slice: None,
-            })
-            .collect();
+        return group_fragments(fragments, target_partitions);
     };
     // `slice_fragments` lists each fragment's slices in fragment order.
     let mut fragments = fragments.iter().peekable();
@@ -305,11 +300,44 @@ fn work_units(fragments: &[Fragment], target_partitions: usize, sliceable: bool)
             let whole = slice.row_offset == 0
                 && fragment.physical_rows.map(|rows| rows as u64) == Some(slice.row_count);
             WorkUnit {
-                fragment,
+                fragments: vec![fragment],
                 slice: (!whole).then_some(slice),
             }
         })
         .collect()
+}
+
+/// Joins neighbouring small fragments into units of up to a slice's rows, as
+/// DuckDB's own scan of the dataset does: one scan reads ahead across its
+/// fragments, while a partition waits for each round trip of a scan of a
+/// single one. Fragments of unknown size stay on their own.
+fn group_fragments(fragments: &[Fragment], target_partitions: usize) -> Vec<WorkUnit> {
+    let rows = |fragment: &Fragment| fragment.physical_rows.map(|rows| rows as u64);
+    let total: u64 = fragments.iter().filter_map(rows).sum();
+    let target_units = (target_partitions as u64 * SLICES_PER_PARTITION).max(1);
+    let group_rows = MIN_SLICE_ROWS.min(total / target_units);
+    let mut units: Vec<WorkUnit> = Vec::new();
+    let mut unit_rows = None;
+    for fragment in fragments {
+        let joined = unit_rows
+            .zip(rows(fragment))
+            .map(|(unit, rows)| unit + rows)
+            .filter(|joined| *joined <= group_rows);
+        match units.last_mut() {
+            Some(unit) if joined.is_some() => {
+                unit.fragments.push(fragment.clone());
+                unit_rows = joined;
+            }
+            _ => {
+                units.push(WorkUnit {
+                    fragments: vec![fragment.clone()],
+                    slice: None,
+                });
+                unit_rows = rows(fragment);
+            }
+        }
+    }
+    units
 }
 
 /// Smallest slice, and slices per partition, as DuckDB's own scan of the
@@ -964,7 +992,7 @@ mod tests {
             fragment(8, Some(50_000)),
         ];
         let units = work_units(&fragments, 4, true);
-        let ids: Vec<u64> = units.iter().map(|u| u.fragment.id).collect();
+        let ids: Vec<u64> = units.iter().map(|u| u.fragments[0].id).collect();
         // 3,150,000 rows over 8 slices: slices of 393,750 rows.
         assert_eq!(ids, [4, 5, 5, 5, 5, 5, 5, 5, 5, 8]);
         assert!(units[0].slice.is_none() && units[9].slice.is_none());
@@ -977,6 +1005,37 @@ mod tests {
         assert!(work_units(&fragments, 4, false)
             .iter()
             .all(|u| u.slice.is_none()));
+    }
+
+    #[test]
+    fn work_units_join_small_neighbours() {
+        let ids = |units: Vec<WorkUnit>| -> Vec<Vec<u64>> {
+            units
+                .iter()
+                .map(|u| u.fragments.iter().map(|f| f.id).collect())
+                .collect()
+        };
+        // 1,000,000 rows over 2 partitions: up to 131,072 rows a unit.
+        let small: Vec<_> = (0..100).map(|id| fragment(id, Some(10_000))).collect();
+        let units = ids(work_units(&small, 2, true));
+        assert_eq!(units.len(), 8);
+        assert_eq!(units[0], (0..13).collect::<Vec<u64>>());
+        assert_eq!(units.concat(), (0..100).collect::<Vec<u64>>());
+        // More partitions than that need smaller units, down to one fragment.
+        assert_eq!(ids(work_units(&small, 25, true)).len(), 50);
+        assert_eq!(ids(work_units(&small, 64, true)).len(), 100);
+        // Large fragments and fragments of unknown size stay on their own.
+        let mixed = [
+            fragment(0, Some(60_000)),
+            fragment(1, Some(60_000)),
+            fragment(2, Some(130_000)),
+            fragment(3, None),
+            fragment(4, Some(1_000)),
+        ];
+        assert_eq!(
+            ids(work_units(&mixed, 1, true)),
+            [vec![0, 1], vec![2], vec![3], vec![4]]
+        );
     }
 
     /// Lance rejects physical row ranges on legacy (V1) storage, so a large V1

@@ -358,15 +358,14 @@ LanceNamedFieldStats *lance_dataset_list_named_field_stats(void *dataset,
                                                            size_t paths_len,
                                                            size_t *out_len);
 void lance_free_named_field_stats_list(LanceNamedFieldStats *ptr, size_t len);
-// `slice_rows` < 0 scans the whole fragment; otherwise only the physical rows
-// [slice_offset, slice_offset + slice_rows) of it.
-void *lance_create_fragment_stream_ir(void *dataset, uint64_t fragment_id,
-                                      int64_t slice_offset, int64_t slice_rows,
-                                      const char **columns, size_t columns_len,
-                                      uint8_t nested_projection,
-                                      const uint8_t *filter_ir,
-                                      size_t filter_ir_len,
-                                      uint8_t scan_in_order);
+// Scans the listed fragments, in their order. `slice_rows` < 0 scans them
+// whole; otherwise there is one fragment and only its physical rows
+// [slice_offset, slice_offset + slice_rows) are read.
+void *lance_create_fragment_stream_ir(
+    void *dataset, const uint64_t *fragment_ids, size_t fragment_ids_len,
+    int64_t slice_offset, int64_t slice_rows, const char **columns,
+    size_t columns_len, uint8_t nested_projection, const uint8_t *filter_ir,
+    size_t filter_ir_len, uint8_t scan_in_order);
 void *lance_create_dataset_stream_ir(void *dataset, const char **columns,
                                      size_t columns_len,
                                      uint8_t nested_projection,
