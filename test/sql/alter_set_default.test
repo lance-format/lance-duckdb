@@ -1,0 +1,272 @@
+# name: test/sql/alter_set_default.test
+# description: ALTER COLUMN SET/DROP DEFAULT publishes one native metadata commit and rebinds later DML
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/alter_default' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t (
+  id BIGINT,
+  v INTEGER DEFAULT 1,
+  w INTEGER DEFAULT 5,
+  c VARCHAR,
+  s STRUCT(child INTEGER),
+  b BLOB DEFAULT X'00'
+);
+
+statement ok
+INSERT INTO ns.t (id) VALUES (1);
+
+statement ok
+COMMENT ON COLUMN ns.t.v IS 'keep';
+
+statement ok
+SET VARIABLE before_default = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+# A stored default is field metadata: one commit, no row rewrite, no second commit.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT (1 + 2);
+
+query I
+SELECT max(version) - getvariable('before_default') FROM lance_versions('ns.main.t');
+----
+1
+
+query III
+SELECT id, v, w FROM ns.t ORDER BY id;
+----
+1	1	5
+
+statement ok
+INSERT INTO ns.t (id) VALUES (2);
+
+query III
+SELECT id, v, w FROM ns.t ORDER BY id;
+----
+1	1	5
+2	3	5
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'v'
+  AND column_default IS NOT NULL AND comment = 'keep';
+----
+1
+
+# Quoted and multibyte default text must round-trip through reparsing.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN c SET DEFAULT 'it''s ü';
+
+statement ok
+INSERT INTO ns.t (id) VALUES (3);
+
+query T
+SELECT c FROM ns.t WHERE id = 3;
+----
+it's ü
+
+# An unbindable default is rejected before any publication.
+statement error
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT w;
+----
+cannot contain column names
+
+statement ok
+INSERT INTO ns.t (id) VALUES (4);
+
+query I
+SELECT v FROM ns.t WHERE id = 4;
+----
+3
+
+# URI constructors are a DML value contract, never a stored default. Rejecting
+# them must publish no metadata commit and leave the previous default intact.
+statement ok
+SET VARIABLE before_uri_default = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT lance_blob_ref('file:///data/a.jpg');
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT lance_blob_ingest('file:///data/a.jpg');
+----
+DML value contract
+
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
+# Lambda bodies live in the function's bind data rather than in the expression
+# tree, so they must be walked explicitly.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT invoke(lambda x: lance_blob_ref('file:///data/a.jpg')::BLOB, 1);
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT invoke(lambda x: lance_blob_ingest('file:///data/a.jpg')::BLOB, 1);
+----
+DML value contract
+
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
+# Reparsed defaults can rebuild the write input as an unaliased UNION, either
+# as the single union_value() member or the full member contract. Neither may
+# reach metadata: both break later INSERT once the default is reparsed as BLOB.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT), ingest STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT));
+----
+DML value contract
+
+# union_value() infers member types too: untyped NULLs are not UBIGINT, so the
+# guard must key on the descriptor shape rather than exact types.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL,'size':NULL});
+----
+DML value contract
+
+# DuckDB identifiers are case-insensitive, so a mixed-case member name still
+# denotes the canonical ingest tag in both the single-member and full contracts.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(InGeSt := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///dummy.jpg','position':NULL::UBIGINT,'size':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT), InGeSt STRUCT(uri VARCHAR, position UBIGINT, size UBIGINT));
+----
+DML value contract
+
+# DuckDB can coerce a URI struct into the ingest member of LANCE_BLOB_INPUT:
+# struct fields match by case-insensitive name in any order, absent range
+# fields become NULL, and integral offsets widen to UBIGINT. Reject every such
+# shape rather than only the exact descriptor contract.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(InGeSt := {'uri':'file:///data/a.jpg'});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'size':NULL::UBIGINT,'uri':'file:///data/a.jpg','position':NULL::UBIGINT})::UNION(bytes BLOB, reference STRUCT(size UBIGINT, uri VARCHAR, position UBIGINT), ingest STRUCT(size UBIGINT, uri VARCHAR, position UBIGINT));
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///data/a.jpg','position':0::UINTEGER,'size':0::UINTEGER});
+----
+DML value contract
+
+# The member cast also accepts VARCHAR range fields, a string-typed ingest
+# member and an ENUM member (via its VARCHAR fallback). DuckDB's cast set is
+# wider than any structural mimic, so the guard fails closed on the tag name
+# rather than on the member type.
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := {'uri':'file:///data/a.jpg','position':'0','size':'4'});
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := '{''uri'':''file:///data/a.jpg''}');
+----
+DML value contract
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN b SET DEFAULT union_value(ingest := '{''uri'':''file:///data/a.jpg''}'::ENUM('{''uri'':''file:///data/a.jpg''}'));
+----
+DML value contract
+
+# Rejection publishes no metadata commit and leaves the previous default so
+# both insert forms (omitted column and explicit DEFAULT) still use it.
+query I
+SELECT max(version) - getvariable('before_uri_default') FROM lance_versions('ns.main.t');
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'b'
+  AND column_default = 'X''00''';
+----
+1
+
+statement ok
+INSERT INTO ns.t (id) VALUES (7);
+
+statement ok
+INSERT INTO ns.t (id, b) VALUES (8, DEFAULT);
+
+query IT
+SELECT id, hex(b) FROM ns.t WHERE id IN (7, 8) ORDER BY id;
+----
+7	00
+8	00
+
+# A generic UNION sharing a member name with the write contract is not a blob
+# input. ValidateLanceStoredDefault is shared by ALTER COLUMN SET DEFAULT and
+# ADD COLUMN ... DEFAULT, so neither path may reject legal scalar defaults.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v SET DEFAULT (union_extract(union_value(bytes := 42), 'bytes'));
+
+statement ok
+INSERT INTO ns.t (id) VALUES (6);
+
+query I
+SELECT v FROM ns.t WHERE id = 6;
+----
+42
+
+# Nested targets cannot receive a default that metadata restore never reads.
+statement error
+ALTER TABLE ns.t ALTER COLUMN "s.child" SET DEFAULT 1;
+----
+does not exist
+
+statement error
+ALTER TABLE ns.t ALTER COLUMN s.child SET DEFAULT 1;
+----
+Lance ALTER COLUMN does not support nested field paths
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN v DROP DEFAULT;
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN id DROP DEFAULT;
+
+# A fresh catalog read proves the key was removed, not just hidden.
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/alter_default' AS ns (TYPE LANCE);
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'v'
+  AND column_default IS NULL;
+----
+1
+
+statement ok
+INSERT INTO ns.t (id) VALUES (5);
+
+query TII
+SELECT c, v, w FROM ns.t WHERE id = 5;
+----
+it's ü	NULL	5
+
+statement ok
+DETACH ns;

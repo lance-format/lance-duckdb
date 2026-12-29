@@ -38,10 +38,16 @@ struct LanceBlobInput {
 //        ingest STRUCT(uri, position, size))
 LogicalType LanceBlobInputType();
 
-// True when `type` is the Blob write input type. The alias is preferred, but
-// DuckDB expression composition may drop it, so the member names and types are
-// also matched structurally.
+// True when `type` is the Blob write input type. DuckDB expression composition
+// may drop the alias, so the member contract is matched structurally with the
+// exact physical names the Arrow/Rust boundary decodes.
 bool LanceIsBlobInput(const LogicalType &type);
+
+// True for a UNION with a reference/ingest member, the shape DuckDB can bind
+// into the Blob write input contract, including the unaliased single-member
+// union_value() form. Used only to keep such expressions out of stored
+// defaults, not to admit them at write time.
+bool LanceIsBlobInputVariant(const LogicalType &type);
 
 // Validate and normalize a SQL value into the shared write input
 // representation. Returns false and fills `error` for values that are not a

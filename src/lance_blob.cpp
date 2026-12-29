@@ -55,37 +55,63 @@ LogicalType LanceBlobInputType() {
       .WithAlias(LANCE_BLOB_INPUT_TYPE_NAME);
 }
 
-static bool IsBlobDescriptorType(const LogicalType &type) {
+// DuckDB's Identifier equality is case-insensitive (SQL identifier semantics),
+// but Arrow preserves the physical spelling of struct fields and the Rust blob
+// decoder looks up "uri"/"position"/"size" verbatim. Write admission therefore
+// has to compare raw names: admitting a mixed-case descriptor would silently
+// lose the requested byte range.
+static bool IsExactName(const Identifier &name, const char *expected) {
+  return name.GetIdentifierName() == expected;
+}
+
+static bool IsStrictBlobDescriptorType(const LogicalType &type) {
   if (type.id() != LogicalTypeId::STRUCT ||
       StructType::GetChildCount(type) != 3) {
     return false;
   }
-  return StructType::GetChildName(type, 0).GetIdentifierName() == "uri" &&
+  return IsExactName(StructType::GetChildName(type, 0), "uri") &&
          StructType::GetChildType(type, 0) == LogicalType::VARCHAR &&
-         StructType::GetChildName(type, 1).GetIdentifierName() == "position" &&
+         IsExactName(StructType::GetChildName(type, 1), "position") &&
          StructType::GetChildType(type, 1) == LogicalType::UBIGINT &&
-         StructType::GetChildName(type, 2).GetIdentifierName() == "size" &&
+         IsExactName(StructType::GetChildName(type, 2), "size") &&
          StructType::GetChildType(type, 2) == LogicalType::UBIGINT;
 }
 
 bool LanceIsBlobInput(const LogicalType &type) {
+  // DuckDB expression composition (UNION ALL, COALESCE, temporary tables, ...)
+  // can drop the type alias. The member contract is the durable identity, and
+  // it must match the physical names the Arrow/Rust boundary decodes.
+  if (type.id() != LogicalTypeId::UNION ||
+      UnionType::GetMemberCount(type) != 3) {
+    return false;
+  }
+  return IsExactName(UnionType::GetMemberName(type, 0), "bytes") &&
+         UnionType::GetMemberType(type, 0) == LogicalType::BLOB &&
+         IsExactName(UnionType::GetMemberName(type, 1), "reference") &&
+         IsStrictBlobDescriptorType(UnionType::GetMemberType(type, 1)) &&
+         IsExactName(UnionType::GetMemberName(type, 2), "ingest") &&
+         IsStrictBlobDescriptorType(UnionType::GetMemberType(type, 2));
+}
+
+// A reparsed default is bound against LanceBlobInputType(): DuckDB's
+// UNION-to-UNION cast pairs a source member with the target's reference or
+// ingest tag by (case-insensitive) Identifier name and then applies an
+// ordinary member cast. That cast set is wider than any structural mimic
+// (VARCHAR and STRUCT, but also ENUM through its VARCHAR fallback), and a
+// member DuckDB cannot cast only fails later at INSERT. Fail closed on the
+// tag spelling instead, independently of strict write admission, so no
+// URI-shaped default can reach table metadata.
+bool LanceIsBlobInputVariant(const LogicalType &type) {
   if (type.id() != LogicalTypeId::UNION) {
     return false;
   }
-  if (type == LanceBlobInputType()) {
-    return true;
+  for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+    const auto &name = UnionType::GetMemberName(type, i);
+    if (name == "reference" || name == "ingest") {
+      return true;
+    }
   }
-  // DuckDB expression composition (UNION ALL, COALESCE, temporary tables, ...)
-  // can drop the type alias. The member contract is the durable identity.
-  if (UnionType::GetMemberCount(type) != 3) {
-    return false;
-  }
-  return UnionType::GetMemberName(type, 0).GetIdentifierName() == "bytes" &&
-         UnionType::GetMemberType(type, 0) == LogicalType::BLOB &&
-         UnionType::GetMemberName(type, 1).GetIdentifierName() == "reference" &&
-         IsBlobDescriptorType(UnionType::GetMemberType(type, 1)) &&
-         UnionType::GetMemberName(type, 2).GetIdentifierName() == "ingest" &&
-         IsBlobDescriptorType(UnionType::GetMemberType(type, 2));
+  return false;
 }
 
 // Require an absolute URI. Relative paths would otherwise be resolved against
