@@ -266,8 +266,18 @@ void LanceFillStorageOptionsFromSecrets(ClientContext &context,
     return;
   }
 
+  // Resolve the alias when reading so persisted secrets follow the same rule.
+  const bool has_timeout = !kv_secret->TryGetValue("timeout").IsNull();
+
   for (auto &kv : kv_secret->secret_map) {
     if (kv.second.IsNull()) {
+      continue;
+    }
+    if (kv.first == "request_timeout") {
+      if (!has_timeout) {
+        out_keys.emplace_back("timeout");
+        out_values.push_back(kv.second.ToString());
+      }
       continue;
     }
     out_keys.push_back(kv.first.GetIdentifierName());
