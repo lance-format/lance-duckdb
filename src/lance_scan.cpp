@@ -627,7 +627,10 @@ static constexpr uint64_t LANCE_MIN_SLICE_ROWS = 131072;
 static constexpr uint64_t LANCE_SLICES_PER_THREAD = 2;
 
 struct LanceScanMorsel {
-  uint64_t fragment_id = 0;
+  // Fragments [first_fragment, first_fragment + fragment_count) of the
+  // snapshot, by position.
+  idx_t first_fragment = 0;
+  idx_t fragment_count = 1;
   // Physical rows [slice_offset, slice_offset + slice_rows) of the fragment.
   // A negative slice_rows scans the whole fragment.
   int64_t slice_offset = 0;
@@ -669,9 +672,10 @@ struct LanceScanGlobalState : public GlobalTableFunctionState {
   idx_t pushed_offset = 0;
 
   vector<uint64_t> take_row_ids;
-  // Scan tasks. A task is a whole fragment or, when there are fewer fragments
-  // than scan threads, a slice of one so that every thread has work.
+  // Scan tasks. A task is a run of whole fragments or, when there are fewer
+  // fragments than scan threads, a slice of one so that every thread has work.
   vector<LanceScanMorsel> morsels;
+  vector<uint64_t> fragment_ids;
   vector<idx_t> morsel_batch_offsets;
   idx_t fragment_count = 0;
   idx_t max_threads = 1;
@@ -2101,19 +2105,28 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto threads = context.db->NumberOfThreads();
 
   // A fragment is one scan task, so fewer fragments than threads leaves threads
-  // idle. Split fragments into physical row slices to give every thread work;
-  // with enough fragments the scan keeps one task per fragment.
+  // idle. Split fragments into physical row slices to give every thread work.
+  // With enough fragments, join small neighbours up to the size of a slice.
   uint64_t slice_rows = 0;
-  if (fragment_count < threads) {
-    uint64_t total_rows = 0;
-    for (idx_t i = 0; i < fragment_count; i++) {
-      if (fragments_ptr[i].physical_rows > 0) {
-        total_rows += uint64_t(fragments_ptr[i].physical_rows);
-      }
+  uint64_t group_rows = 0;
+  uint64_t total_rows = 0;
+  scan_state.fragment_ids.reserve(fragment_count);
+  for (idx_t i = 0; i < fragment_count; i++) {
+    scan_state.fragment_ids.push_back(fragments_ptr[i].fragment_id);
+    if (fragments_ptr[i].physical_rows > 0) {
+      total_rows += uint64_t(fragments_ptr[i].physical_rows);
     }
-    auto target_tasks = uint64_t(threads) * LANCE_SLICES_PER_THREAD;
+  }
+  auto target_tasks = uint64_t(threads) * LANCE_SLICES_PER_THREAD;
+  if (fragment_count < threads) {
     slice_rows = MaxValue<uint64_t>(
         LANCE_MIN_SLICE_ROWS, (total_rows + target_tasks - 1) / target_tasks);
+  } else if (!scan_state.deferred_materialization) {
+    // A stream reads ahead across its fragments, but a thread waits for every
+    // round trip of a stream over a single one. The thread that owns a task
+    // also fetches its deferred columns, so those scans keep small tasks.
+    group_rows =
+        MinValue<uint64_t>(LANCE_MIN_SLICE_ROWS, total_rows / target_tasks);
   }
 
   scan_state.morsels.reserve(fragment_count);
@@ -2123,9 +2136,11 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   bool known_row_counts = true;
   // Each nonempty output chunk consumes one ID, so the row count of a task
   // bounds its ID range even after filter pushdown.
-  auto add_morsel = [&](uint64_t fragment_id, int64_t slice_offset,
-                        int64_t task_slice_rows, int64_t reserved_rows) {
-    scan_state.morsels.push_back({fragment_id, slice_offset, task_slice_rows});
+  auto add_morsel = [&](idx_t first_fragment, idx_t fragments_in_task,
+                        int64_t slice_offset, int64_t task_slice_rows,
+                        int64_t reserved_rows) {
+    scan_state.morsels.push_back(
+        {first_fragment, fragments_in_task, slice_offset, task_slice_rows});
     if (reserved_rows < 0 ||
         uint64_t(reserved_rows) >=
             PipelineBuildState::BATCH_INCREMENT - 2 - batch_end) {
@@ -2140,13 +2155,24 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
     if (slice_rows == 0 || fragment.physical_rows <= 0 ||
         uint64_t(fragment.physical_rows) <= slice_rows) {
       // The undeleted row count bounds the fragment's ID range.
-      add_morsel(fragment.fragment_id, 0, -1, fragment.num_rows);
+      auto first = fragment_idx;
+      auto rows = fragment.num_rows;
+      while (rows >= 0 && slice_rows == 0 &&
+             fragment_idx + 1 < fragment_count) {
+        auto next = fragments_ptr[fragment_idx + 1].num_rows;
+        if (next < 0 || uint64_t(rows) + uint64_t(next) > group_rows) {
+          break;
+        }
+        rows += next;
+        fragment_idx++;
+      }
+      add_morsel(first, fragment_idx - first + 1, 0, -1, rows);
       continue;
     }
     auto physical_rows = uint64_t(fragment.physical_rows);
     for (uint64_t offset = 0; offset < physical_rows; offset += slice_rows) {
       auto rows = MinValue<uint64_t>(slice_rows, physical_rows - offset);
-      add_morsel(fragment.fragment_id, int64_t(offset), int64_t(rows),
+      add_morsel(fragment_idx, 1, int64_t(offset), int64_t(rows),
                  int64_t(rows));
     }
   }
@@ -2332,7 +2358,8 @@ static bool LanceScanOpenStream(ClientContext &context,
     const auto &morsel = global_state.morsels[local_state.morsel_pos];
 
     stream = lance_create_fragment_stream_ir(
-        dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
+        dataset, &global_state.fragment_ids[morsel.first_fragment],
+        morsel.fragment_count, morsel.slice_offset, morsel.slice_rows,
         columns.data(), columns.size(), nested_projection, filter_ir,
         filter_ir_len, local_state.scan_in_order ? 1 : 0);
     if (!stream && filter_ir) {
@@ -2343,7 +2370,8 @@ static bool LanceScanOpenStream(ClientContext &context,
       global_state.filter_pushdown_fallbacks.fetch_add(1);
       local_state.filter_pushed_down = false;
       stream = lance_create_fragment_stream_ir(
-          dataset, morsel.fragment_id, morsel.slice_offset, morsel.slice_rows,
+          dataset, &global_state.fragment_ids[morsel.first_fragment],
+          morsel.fragment_count, morsel.slice_offset, morsel.slice_rows,
           columns.data(), columns.size(), nested_projection, nullptr, 0,
           local_state.scan_in_order ? 1 : 0);
     }

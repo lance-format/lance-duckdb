@@ -8,7 +8,8 @@ use crate::scanner::{LanceStream, LanceTakeStream};
 
 use super::types::StreamHandle;
 use super::util::{
-    optional_cstr_array, parse_optional_filter_ir, to_c_string, u64_to_usize, FfiError, FfiResult,
+    optional_cstr_array, parse_optional_filter_ir, slice_from_ptr, to_c_string, u64_to_usize,
+    FfiError, FfiResult,
 };
 
 use lance::dataset::scanner::{FragmentSlice, Scanner};
@@ -43,11 +44,16 @@ fn project_scan(
     Ok(())
 }
 
+/// Fragments a scan task opens ahead. Lance's default is sized for one scan of
+/// the whole dataset, and every thread runs a task of its own.
+pub(super) const FRAGMENT_READAHEAD: usize = 4;
+
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard]
 pub unsafe extern "C" fn lance_create_fragment_stream_ir(
     dataset: *mut c_void,
-    fragment_id: u64,
+    fragment_ids: *const u64,
+    fragment_ids_len: usize,
     slice_offset: i64,
     slice_rows: i64,
     columns: *const *const c_char,
@@ -59,7 +65,8 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
 ) -> *mut c_void {
     match create_fragment_stream_ir_inner(
         dataset,
-        fragment_id,
+        fragment_ids,
+        fragment_ids_len,
         slice_offset,
         slice_rows,
         columns,
@@ -83,7 +90,8 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
 #[allow(clippy::too_many_arguments)]
 fn create_fragment_stream_ir_inner(
     dataset: *mut c_void,
-    fragment_id: u64,
+    fragment_ids: *const u64,
+    fragment_ids_len: usize,
     slice_offset: i64,
     slice_rows: i64,
     columns: *const *const c_char,
@@ -94,22 +102,32 @@ fn create_fragment_stream_ir_inner(
     scan_in_order: bool,
 ) -> FfiResult<StreamHandle> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let fragment_id_usize = u64_to_usize(fragment_id, "fragment_id")?;
+    let fragment_ids = unsafe { slice_from_ptr(fragment_ids, fragment_ids_len, "fragment_ids")? };
+    let fragments = fragment_ids
+        .iter()
+        .map(|&id| {
+            handle
+                .dataset
+                .get_fragment(u64_to_usize(id, "fragment_id")?)
+                .map(|fragment| fragment.metadata().clone())
+                .ok_or_else(|| {
+                    FfiError::new(ErrorCode::FragmentScan, format!("fragment not found: {id}"))
+                })
+        })
+        .collect::<FfiResult<Vec<_>>>()?;
 
-    let fragment = handle
-        .dataset
-        .get_fragment(fragment_id_usize)
-        .ok_or_else(|| {
-            FfiError::new(
-                ErrorCode::FragmentScan,
-                format!("fragment not found: {fragment_id}"),
-            )
-        })?;
-
-    let mut scan = fragment.scan();
+    let mut scan = handle.dataset.scan();
     scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+    scan.fragment_readahead(FRAGMENT_READAHEAD);
+    scan.with_fragments(fragments);
 
     if slice_rows >= 0 {
+        let &[fragment_id] = fragment_ids else {
+            return Err(FfiError::new(
+                ErrorCode::FragmentScan,
+                "a slice needs exactly one fragment",
+            ));
+        };
         let slice = FragmentSlice {
             fragment_id: u32::try_from(fragment_id).map_err(|_| {
                 FfiError::new(
@@ -490,10 +508,11 @@ mod tests {
     use super::*;
     use crate::ffi::types::DatasetHandle;
 
-    fn ids(handle: *mut c_void, fragment_id: u64, offset: i64, rows: i64) -> Vec<i64> {
+    fn ids(handle: *mut c_void, fragment_ids: &[u64], offset: i64, rows: i64) -> Vec<i64> {
         let mut stream = create_fragment_stream_ir_inner(
             handle,
-            fragment_id,
+            fragment_ids.as_ptr(),
+            fragment_ids.len(),
             offset,
             rows,
             ptr::null(),
@@ -540,10 +559,10 @@ mod tests {
         let ptr = handle.as_mut() as *mut DatasetHandle as *mut c_void;
 
         // Deleted rows keep their physical slots, so [0, 4) holds only 0 and 1.
-        assert_eq!(ids(ptr, 0, 0, 4), vec![0, 1]);
-        assert_eq!(ids(ptr, 0, 4, 3), vec![4, 5, 6]);
-        assert_eq!(ids(ptr, 0, 7, 3), vec![8, 9]);
+        assert_eq!(ids(ptr, &[0], 0, 4), vec![0, 1]);
+        assert_eq!(ids(ptr, &[0], 4, 3), vec![4, 5, 6]);
+        assert_eq!(ids(ptr, &[0], 7, 3), vec![8, 9]);
         // A negative row count scans the whole fragment.
-        assert_eq!(ids(ptr, 0, 0, -1), vec![0, 1, 4, 5, 6, 8, 9]);
+        assert_eq!(ids(ptr, &[0], 0, -1), vec![0, 1, 4, 5, 6, 8, 9]);
     }
 }

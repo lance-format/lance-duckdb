@@ -1,0 +1,108 @@
+# name: test/sql/scan_fragment_groups.test
+# description: A scan of many small fragments reads neighbouring ones as one task without changing rows, order or deletions
+# group: [sql]
+
+require lance
+
+statement ok
+SET preserve_insertion_order = true;
+
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE group_reference AS
+SELECT i::BIGINT AS id,
+       (i % 7)::BIGINT AS g,
+       CASE WHEN i % 17 = 0 THEN NULL ELSE 'row-' || i::VARCHAR END AS label,
+       {'value': i * 3, 'items': [i, NULL, i + 1]} AS payload
+FROM range(400000) r(i);
+
+foreach stable false true
+
+# 40 fragments of 10,000 rows.
+statement ok
+COPY group_reference TO '{TEST_DIR}/group_{stable}/t.lance'
+  (FORMAT lance, max_rows_per_file 10000, enable_stable_row_ids {stable});
+
+statement ok
+SET threads = 4;
+
+# 400,000 rows / (4 threads * 2 tasks) = 50,000 rows a task: 5 fragments.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM '{TEST_DIR}/group_{stable}/t.lance';
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Fragments": "40"[\s\S]*"Lance Scan Tasks": "8"[\s\S]*"Lance Max Threads": "4"[\s\S]*
+
+# Ordered sinks keep source order across the fragments of a task.
+statement ok
+CREATE TABLE group_actual AS SELECT * FROM '{TEST_DIR}/group_{stable}/t.lance';
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a.id IS DISTINCT FROM e.id OR a.label IS DISTINCT FROM e.label OR a.payload IS DISTINCT FROM e.payload)
+FROM group_actual a FULL JOIN group_reference e ON a.rowid = e.rowid;
+----
+400000	0
+
+# Pushed-down filters apply to every fragment of a task.
+query I
+SELECT (SELECT (count(*), sum(id)) FROM '{TEST_DIR}/group_{stable}/t.lance' WHERE id >= 15000 AND id < 385000 AND id % 3 = 0)
+     = (SELECT (count(*), sum(id)) FROM group_reference WHERE id >= 15000 AND id < 385000 AND id % 3 = 0);
+----
+true
+
+# Deletions inside fragments, and of whole fragments.
+statement ok
+ATTACH '{TEST_DIR}/group_{stable}' AS group_ns (TYPE LANCE);
+
+statement ok
+DELETE FROM group_ns.main.t WHERE id % 5 = 0 OR id BETWEEN 95000 AND 135000;
+
+statement ok
+CREATE TABLE group_deleted AS SELECT * FROM group_ns.main.t;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a.id IS DISTINCT FROM e.id OR a.label IS DISTINCT FROM e.label OR a.payload IS DISTINCT FROM e.payload)
+FROM group_deleted a FULL JOIN (SELECT row_number() OVER (ORDER BY id) - 1 AS rn, * FROM group_reference WHERE NOT (id % 5 = 0 OR id BETWEEN 95000 AND 135000)) e ON a.rowid = e.rn;
+----
+288000	0
+
+# A pushed aggregate groups fragments the same way.
+query II
+EXPLAIN (FORMAT JSON) SELECT g, sum(id), count(*) FROM group_ns.main.t GROUP BY g;
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Exec IR Bytes": "[1-9][0-9]*"[\s\S]*
+
+query I
+SELECT count(*) FROM (
+  (SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id % 3 = 1 GROUP BY g
+   EXCEPT
+   SELECT g, sum(id), count(*) FROM group_deleted WHERE id % 3 = 1 GROUP BY g)
+  UNION ALL
+  (SELECT g, sum(id), count(*) FROM group_deleted WHERE id % 3 = 1 GROUP BY g
+   EXCEPT
+   SELECT g, sum(id), count(*) FROM group_ns.main.t WHERE id % 3 = 1 GROUP BY g)
+);
+----
+0
+
+statement ok
+DETACH group_ns;
+
+statement ok
+DROP TABLE group_actual;
+
+statement ok
+DROP TABLE group_deleted;
+
+endloop
+
+# With too few rows for groups on every thread, a task is one of the 37
+# fragments that kept rows.
+statement ok
+SET threads = 32;
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM '{TEST_DIR}/group_false/t.lance';
+----
+analyzed_plan	<REGEX>:[\s\S]*"Lance Scan Tasks": "37"[\s\S]*
