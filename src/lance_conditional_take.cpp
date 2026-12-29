@@ -340,12 +340,12 @@ struct AggregatedScan {
 
 class ConditionalTakeRewriter {
 public:
-  static void Visit(LogicalOperator &op) {
+  static void Visit(ClientContext &context, LogicalOperator &op) {
     for (auto &child : op.children) {
-      Visit(*child);
+      Visit(context, *child);
     }
     if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-      Rewrite(op.Cast<LogicalAggregate>());
+      Rewrite(context, op.Cast<LogicalAggregate>());
     }
   }
 
@@ -388,8 +388,17 @@ private:
     return valid;
   }
 
+  // The take emits rows in another order, which a volatile expression such as
+  // nextval can observe even if it reads no wide column.
+  static bool AnyVolatile(const vector<unique_ptr<Expression>> &exprs) {
+    return std::any_of(
+        exprs.begin(), exprs.end(),
+        [](const unique_ptr<Expression> &expr) { return expr->IsVolatile(); });
+  }
+
   static bool Collect(LogicalAggregate &aggregate, AggregatedScan &result) {
-    if (aggregate.children.size() != 1) {
+    if (aggregate.children.size() != 1 || AnyVolatile(aggregate.groups) ||
+        AnyVolatile(aggregate.expressions)) {
       return false;
     }
     for (auto &group : aggregate.groups) {
@@ -424,7 +433,7 @@ private:
     auto *slot = &aggregate.children[0];
     while ((*slot)->type != LogicalOperatorType::LOGICAL_GET) {
       auto &op = **slot;
-      if (op.children.size() != 1) {
+      if (op.children.size() != 1 || AnyVolatile(op.expressions)) {
         return false;
       }
       if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -501,8 +510,7 @@ private:
     LogicalFilter::SplitPredicates(conjuncts);
     vector<unique_ptr<Expression>> result;
     for (auto &conjunct : conjuncts) {
-      if (!References(*conjunct, wide) && !conjunct->IsVolatile() &&
-          !conjunct->CanThrow()) {
+      if (!References(*conjunct, wide) && !conjunct->CanThrow()) {
         result.push_back(std::move(conjunct));
       }
     }
@@ -558,10 +566,9 @@ private:
         result.erase(entry.GetIndex());
       }
     }
-    // A wide value that an expression can throw on, or that a volatile
-    // expression reads, stays in the scan.
+    // A wide value that an expression can throw on stays in the scan.
     auto check = [&](const unique_ptr<Expression> &expr) {
-      if (expr->IsVolatile() || expr->CanThrow()) {
+      if (expr->CanThrow()) {
         RemoveReferenced(*expr, result);
       }
     };
@@ -685,7 +692,7 @@ private:
                                               std::move(narrow));
   }
 
-  static void Rewrite(LogicalAggregate &aggregate) {
+  static void Rewrite(ClientContext &context, LogicalAggregate &aggregate) {
     AggregatedScan scan;
     if (!Collect(aggregate, scan)) {
       return;
@@ -728,7 +735,12 @@ private:
       names.push_back(bind.names[get.GetColumnIds()[column].GetPrimaryIndex()]);
     }
     unordered_map<string, uint64_t> sizes;
-    if (!LanceAverageFieldBytes(bind.dataset, names, sizes)) {
+    {
+      LanceInterruptScope interrupt_scope(context);
+      LanceAverageFieldBytes(bind.dataset, names, sizes);
+    }
+    if (sizes.empty()) {
+      LanceThrowIfInterrupted(context, "Failed to read Lance field sizes");
       return;
     }
     idx_t row_bytes = 0;
@@ -763,7 +775,7 @@ private:
       for (auto &filter : scan.filters) {
         string ir;
         if (!References(*filter, wide) && !filter->HasParameter() &&
-            !filter->IsVolatile() && !filter->CanThrow() &&
+            !filter->CanThrow() &&
             TryBuildLanceExprFilterIR(get, bind.names, bind.types,
                                       bind.json_columns,
                                       {LanceFilterLayout::Scan}, *filter, ir)) {
@@ -827,7 +839,7 @@ void LanceConditionalTakeOptimizer(OptimizerExtensionInput &input,
     return;
   }
   plan->ResolveOperatorTypes();
-  ConditionalTakeRewriter::Visit(*plan);
+  ConditionalTakeRewriter::Visit(input.context, *plan);
   plan->ResolveOperatorTypes();
 }
 

@@ -179,6 +179,55 @@ SELECT count(*), sum(hash(body)) FILTER (WHERE id < 2500), max(body) FILTER (WHE
 
 endloop
 
+# A volatile expression sees the order of the rows, even one that reads no wide
+# column. Verification would advance the sequence more than once.
+statement ok
+PRAGMA disable_verification;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET preserve_insertion_order = true;
+
+foreach deferred false true
+
+statement ok
+SET lance_deferred_materialization = {deferred};
+
+statement ok
+CREATE OR REPLACE TEMP SEQUENCE s START 1;
+
+query II nosort row_order
+SELECT max(nextval('s') - id), count(*) FILTER (WHERE id = 0 AND body IS NOT NULL)
+FROM ct.main.huge;
+
+statement ok
+CREATE OR REPLACE TEMP SEQUENCE s START 1;
+
+query II nosort row_order
+SELECT max(n - id), count(*) FILTER (WHERE id = 0 AND body IS NOT NULL)
+FROM (SELECT nextval('s') AS n, id, body FROM ct.main.huge);
+
+endloop
+
+query II
+EXPLAIN SELECT max(random()), count(*) FILTER (WHERE id = 0 AND body IS NOT NULL) FROM ct.main.huge;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+statement ok
+RESET lance_deferred_materialization;
+
+statement ok
+RESET threads;
+
+statement ok
+RESET preserve_insertion_order;
+
+statement ok
+PRAGMA enable_verification;
+
 statement ok
 PREPARE q AS SELECT count(*) FILTER (WHERE grp = $1 AND body IS NOT NULL) FROM ct.main.wide;
 
