@@ -9,6 +9,9 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 project(${TARGET_NAME})
 include_directories(src/include)
 
+set(LANCE_PARSER_SOURCES src/lance_parser.cpp src/lance_index_parser.cpp
+                         src/lance_maintenance_parser.cpp)
+
 set(EXTENSION_SOURCES
     src/lance_extension.cpp
     src/lance_blob.cpp
@@ -38,6 +41,7 @@ set(EXTENSION_SOURCES
     src/lance_expr_ir.cpp
     src/lance_write.cpp
     src/lance_index.cpp
+    ${LANCE_PARSER_SOURCES}
     src/lance_range_read.cpp
     src/lance_arrow_compat.cpp
     src/lance_resolver.cpp)
@@ -257,3 +261,4 @@ install(
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+
