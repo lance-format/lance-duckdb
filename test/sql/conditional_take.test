@@ -158,6 +158,66 @@ JOIN (SELECT grp, count(*) FILTER (WHERE status = 'ok' AND body IS NULL) AS n FR
 
 endloop
 
+# The take finds rows by row id, also after deletes, updates and a compaction,
+# which moves the rows: stable row ids then differ from the row addresses.
+foreach stable false true
+
+statement ok
+CREATE TABLE ct.main.moved_{stable} WITH (enable_stable_row_ids = {stable}) AS SELECT * FROM source WHERE id < 5000;
+
+statement ok
+INSERT INTO ct.main.moved_{stable} SELECT * FROM source WHERE id >= 5000;
+
+statement ok
+CREATE TEMP TABLE moved_copy_{stable} AS SELECT * FROM source;
+
+foreach table moved_copy ct.main.moved
+
+statement ok
+DELETE FROM {table}_{stable} WHERE id % 19 = 0 OR id BETWEEN 1000 AND 2500;
+
+statement ok
+UPDATE {table}_{stable} SET flag = true, body = concat(note, id) WHERE id % 7 = 1;
+
+endloop
+
+query II
+EXPLAIN SELECT sum(hash(id, body)) FILTER (WHERE flag) FROM ct.main.moved_{stable};
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
+
+foreach table moved_copy ct.main.moved
+
+query IIII rowsort updated_{stable}
+SELECT grp, count(*), sum(hash(id, body)) FILTER (WHERE flag), count(*) FILTER (WHERE status = 'ok' AND note IS NULL)
+FROM {table}_{stable} GROUP BY grp;
+
+query II nosort updated_where_{stable}
+SELECT count(*), sum(id) FROM {table}_{stable} WHERE grp = 3 AND body IS NOT NULL;
+
+endloop
+
+statement ok
+OPTIMIZE ct.main.moved_{stable};
+
+query II
+SELECT count(DISTINCT _rowaddr >> 32), bool_or(_rowid <> _rowaddr) = {stable} FROM ct.main.moved_{stable};
+----
+1	true
+
+foreach table moved_copy ct.main.moved
+
+query IIII rowsort compacted_{stable}
+SELECT grp, count(*), sum(hash(id, body)) FILTER (WHERE flag), count(*) FILTER (WHERE status = 'ok' AND note IS NULL)
+FROM {table}_{stable} GROUP BY grp;
+
+query II nosort compacted_where_{stable}
+SELECT count(*), sum(id) FROM {table}_{stable} WHERE grp = 3 AND body IS NOT NULL;
+
+endloop
+
+endloop
+
 # Values so wide that a take holds fewer rows than a chunk has.
 statement ok
 CREATE TABLE ct.main.huge AS
@@ -215,6 +275,34 @@ query II
 EXPLAIN SELECT max(random()), count(*) FILTER (WHERE id = 0 AND body IS NOT NULL) FROM ct.main.huge;
 ----
 physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+statement ok
+CREATE TABLE ct.main.one AS SELECT 0::BIGINT AS id, repeat('x', 4096) AS body;
+
+# The filter on the wide column drops the row before the cast sees it, although
+# the row needs no take.
+query I
+SELECT count(*) FROM ct.main.one
+WHERE body IS NULL AND CAST(concat('bad', id) AS BOOLEAN) AND id <> _rowid;
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CAST(concat('bad', id) AS BOOLEAN) AS b, id, _rowid AS r FROM ct.main.one WHERE body IS NULL)
+WHERE b AND id <> r;
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM ct.main.wide WHERE grp = 3 AND body IS NOT NULL AND CAST(status AS BOOLEAN);
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+# Above the filters, an expression that can throw sees the same rows as before.
+query II
+EXPLAIN SELECT sum(CAST(concat('1', id) AS BIGINT)) FROM ct.main.wide WHERE grp = 3 AND body IS NOT NULL;
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
 
 statement ok
 RESET lance_deferred_materialization;

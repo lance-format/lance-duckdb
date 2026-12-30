@@ -336,6 +336,8 @@ struct AggregatedScan {
   vector<unique_ptr<Expression>> values;
   // Values it needs only where a FILTER holds: (filter, arguments).
   vector<pair<unique_ptr<Expression>, vector<unique_ptr<Expression>>>> filtered;
+  // Whether an expression can throw on a row that a filter later drops.
+  bool filter_can_throw = false;
 };
 
 class ConditionalTakeRewriter {
@@ -396,6 +398,12 @@ private:
         [](const unique_ptr<Expression> &expr) { return expr->IsVolatile(); });
   }
 
+  static bool AnyCanThrow(const vector<unique_ptr<Expression>> &exprs) {
+    return std::any_of(
+        exprs.begin(), exprs.end(),
+        [](const unique_ptr<Expression> &expr) { return expr->CanThrow(); });
+  }
+
   static bool Collect(LogicalAggregate &aggregate, AggregatedScan &result) {
     if (aggregate.children.size() != 1 || AnyVolatile(aggregate.groups) ||
         AnyVolatile(aggregate.expressions)) {
@@ -435,6 +443,11 @@ private:
       auto &op = **slot;
       if (op.children.size() != 1 || AnyVolatile(op.expressions)) {
         return false;
+      }
+      // A projection above every filter sees only the rows that pass them all.
+      if (op.type == LogicalOperatorType::LOGICAL_FILTER ||
+          !result.filters.empty()) {
+        result.filter_can_throw |= AnyCanThrow(op.expressions);
       }
       if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
         for (auto &expr : op.expressions) {
@@ -660,6 +673,12 @@ private:
       wide.clear();
       return nullptr;
     };
+    // Rows without a take pass or fail the filters on wide columns by their
+    // placeholder NULL. The narrow filters drop them, but an expression that
+    // can throw could see them first.
+    if (scan.filter_can_throw) {
+      return leave();
+    }
     bool narrow_scan_filter = scan.get->table_filters.HasMultiColumnFilters();
     WideColumns filtered;
     for (auto &entry : scan.scan_filters) {
@@ -713,7 +732,14 @@ private:
       BoundColumnRefExpression ref(
           get.GetColumnType(get.GetColumnIds()[column]),
           ColumnBinding(get.table_index, column));
-      scan.scan_filters[column] = entry.Filter().ToExpression(ref);
+      auto filter = entry.Filter().ToExpression(ref);
+      scan.filter_can_throw |= filter->CanThrow();
+      scan.scan_filters[column] = std::move(filter);
+    }
+    for (auto &filter : get.table_filters.GetMultiColumnFilters()) {
+      scan.filter_can_throw |= ExpressionFilter::GetExpressionFilter(
+                                   *filter, "Lance conditional take")
+                                   .expr->CanThrow();
     }
     LogicalFilter::SplitPredicates(scan.filters);
 
@@ -775,7 +801,6 @@ private:
       for (auto &filter : scan.filters) {
         string ir;
         if (!References(*filter, wide) && !filter->HasParameter() &&
-            !filter->CanThrow() &&
             TryBuildLanceExprFilterIR(get, bind.names, bind.types,
                                       bind.json_columns,
                                       {LanceFilterLayout::Scan}, *filter, ir)) {
