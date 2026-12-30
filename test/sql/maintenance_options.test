@@ -165,3 +165,87 @@ OPTIMIZE '{TEST_DIR}/maintenance_options.lance' WITH (
 );
 ----
 compact	{TEST_DIR}/maintenance_options.lance	<REGEX>:\{.*"fragments_removed".*"files_added".*\}
+
+# Internal JSON maintenance helpers must reject positional JSON arrays,
+# non-object JSON scalars, and embedded NUL bytes without mutating history.
+query I
+SELECT version FROM lance_versions('{TEST_DIR}/maintenance_options.lance') ORDER BY version;
+----
+1
+2
+
+statement error
+SELECT * FROM __lance_compact_files('{TEST_DIR}/maintenance_options.lance', '[true]');
+----
+compact_files options must be a JSON object
+
+statement error
+SELECT * FROM __lance_compact_files('{TEST_DIR}/maintenance_options.lance', '[]');
+----
+compact_files options must be a JSON object
+
+statement error
+SELECT * FROM __lance_compact_files('{TEST_DIR}/maintenance_options.lance', 'true');
+----
+compact_files options must be a JSON object
+
+statement error
+SELECT * FROM __lance_compact_files('{TEST_DIR}/maintenance_options.lance', 'null');
+----
+compact_files options must be a JSON object
+
+statement error
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/maintenance_options.lance', '[0, true]');
+----
+cleanup_old_versions options must be a JSON object
+
+statement error
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/maintenance_options.lance', '[]');
+----
+cleanup_old_versions options must be a JSON object
+
+statement error
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/maintenance_options.lance', 'false');
+----
+cleanup_old_versions options must be a JSON object
+
+statement error
+SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/maintenance_options.lance', 'null');
+----
+cleanup_old_versions options must be a JSON object
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt', '["append"]');
+----
+optimize_index options must be a JSON object
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt', '[]');
+----
+optimize_index options must be a JSON object
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt', 'true');
+----
+optimize_index options must be a JSON object
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt', 'null');
+----
+optimize_index options must be a JSON object
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt' || chr(0) || 'x', '{}');
+----
+Binder Error: Lance identifiers cannot contain NUL bytes
+
+statement error
+SELECT * FROM __lance_optimize_index('{TEST_DIR}/maintenance_options.lance', 'id_idx_opt', '{}' || chr(0));
+----
+Binder Error: Lance maintenance options cannot contain a NUL byte
+
+query I
+SELECT version FROM lance_versions('{TEST_DIR}/maintenance_options.lance') ORDER BY version;
+----
+1
+2

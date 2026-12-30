@@ -285,6 +285,14 @@ fn parse_compaction_options_json(
     if text.trim().is_empty() {
         return Ok((CompactionOptions::default(), false));
     }
+    // serde also fills a struct from a JSON array by field position, so only
+    // an object names its options.
+    if !text.trim_start().starts_with('{') {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "compact_files options must be a JSON object",
+        ));
+    }
 
     let input: CompactFilesOptionsInput = serde_json::from_str(text).map_err(|err| {
         FfiError::new(
@@ -392,6 +400,12 @@ fn parse_cleanup_options_json(
         .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("options_json utf8: {err}")))?;
     if text.trim().is_empty() {
         return Ok(CleanupOldVersionsOptionsInput::default());
+    }
+    if !text.trim_start().starts_with('{') {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            "cleanup_old_versions options must be a JSON object",
+        ));
     }
     serde_json::from_str(text).map_err(|err| {
         FfiError::new(
@@ -877,6 +891,18 @@ pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
         let enabled = !options_json.is_null();
         if enabled {
             let json = unsafe { cstr_to_str(options_json, "AUTO_CLEANUP options")? };
+            if json.trim().is_empty() {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "AUTO_CLEANUP requires interval and older_than",
+                ));
+            }
+            if !json.trim_start().starts_with('{') {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "AUTO_CLEANUP options must be a JSON object",
+                ));
+            }
             config = serde_json::from_str(json).map_err(|e| {
                 FfiError::new(
                     ErrorCode::InvalidArgument,
@@ -904,6 +930,16 @@ pub unsafe extern "C" fn lance_dataset_set_auto_cleanup(
             let invalid = |e: lance::Error| {
                 FfiError::new(ErrorCode::InvalidArgument, format!("AUTO_CLEANUP: {e}"))
             };
+            if config
+                .older_than
+                .bytes()
+                .any(|b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+            {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "invalid control character in AUTO_CLEANUP older_than",
+                ));
+            }
             let age = humantime::parse_duration(&config.older_than).map_err(|e| {
                 FfiError::new(
                     ErrorCode::InvalidArgument,
@@ -1791,6 +1827,71 @@ mod tests {
     }
 
     #[test]
+    fn sql_auto_cleanup_rejects_non_object_json() {
+        use crate::ffi::types::DatasetHandle;
+        use arrow_array::{Int32Array, RecordBatchIterator};
+
+        let dir = lance_core::utils::tempfile::TempDir::default();
+        let uri = dir.path_str();
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1])) as _)]).unwrap();
+        let schema = batch.schema();
+        let batches = RecordBatchIterator::new([Ok(batch)].into_iter(), schema);
+        let ds = runtime::block_on(Dataset::write(batches, uri.as_str(), None))
+            .unwrap()
+            .unwrap();
+        let version = ds.version_id();
+        let config = ds.config().clone();
+        let mut handle = DatasetHandle::new(Arc::new(ds));
+        let ptr = (&mut handle as *mut DatasetHandle).cast();
+        for (json, expected) in [
+            ("", "AUTO_CLEANUP requires interval and older_than"),
+            ("   ", "AUTO_CLEANUP requires interval and older_than"),
+            (r#"[1, "0s"]"#, "AUTO_CLEANUP options must be a JSON object"),
+            (
+                r#"[1, "0s\u000c"]"#,
+                "AUTO_CLEANUP options must be a JSON object",
+            ),
+            ("[]", "AUTO_CLEANUP options must be a JSON object"),
+            ("123", "AUTO_CLEANUP options must be a JSON object"),
+            ("null", "AUTO_CLEANUP options must be a JSON object"),
+            (r#""text""#, "AUTO_CLEANUP options must be a JSON object"),
+            (
+                r#"{"interval":1,"older_than":"0s\u000c"}"#,
+                "invalid control character in AUTO_CLEANUP older_than",
+            ),
+            (
+                r#"{"interval":1,"older_than":"0s\u000b"}"#,
+                "invalid control character in AUTO_CLEANUP older_than",
+            ),
+            (
+                r#"{"interval":1,"older_than":"0s\u0000"}"#,
+                "invalid control character in AUTO_CLEANUP older_than",
+            ),
+        ] {
+            let settings = CString::new(json).unwrap();
+            let mut metrics = settings.as_ptr();
+            // SAFETY: the dataset and options stay live, and the slot is writable.
+            assert_eq!(
+                unsafe { lance_dataset_set_auto_cleanup(ptr, settings.as_ptr(), &mut metrics) },
+                -1
+            );
+            assert!(metrics.is_null());
+            assert_eq!(lance_last_error_code(), ErrorCode::InvalidArgument as i32);
+            let msg_ptr = crate::error::lance_last_error_message();
+            assert!(!msg_ptr.is_null());
+            // SAFETY: lance_last_error_message transfers ownership of a CString.
+            let msg = unsafe { CString::from_raw(msg_ptr as *mut c_char) }
+                .into_string()
+                .unwrap();
+            assert!(msg.contains(expected), "{json}: {msg}");
+        }
+        let reopened = runtime::block_on(Dataset::open(&uri)).unwrap().unwrap();
+        assert_eq!(reopened.version_id(), version);
+        assert_eq!(reopened.config(), &config);
+    }
+
+    #[test]
     fn cleanup_cutoff_defaults_to_fourteen_days_only_without_selectors() {
         let now = Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap();
         let cutoff = |json| {
@@ -1805,6 +1906,35 @@ mod tests {
         );
         assert_eq!(cutoff(r#"{"older_than_seconds":0}"#), now);
         assert_eq!(cutoff(r#"{"retain_n_versions":2}"#), now);
+    }
+
+    #[test]
+    fn maintenance_option_parsers_reject_non_object_json() {
+        for json in [
+            "[]",
+            "[true]",
+            "[0, true]",
+            r#"[1, "0s"]"#,
+            "123",
+            "null",
+            r#""text""#,
+        ] {
+            let err = try_compaction_options_from_json(json).unwrap_err();
+            assert!(
+                err.message
+                    .contains("compact_files options must be a JSON object"),
+                "compact {json}: {}",
+                err.message
+            );
+            let owned = CString::new(json).unwrap();
+            let err = parse_cleanup_options_json(owned.as_ptr()).unwrap_err();
+            assert!(
+                err.message
+                    .contains("cleanup_old_versions options must be a JSON object"),
+                "cleanup {json}: {}",
+                err.message
+            );
+        }
     }
 
     fn try_compaction_options_from_json(json: &str) -> FfiResult<CompactionOptions> {

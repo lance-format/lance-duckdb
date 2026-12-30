@@ -914,6 +914,11 @@ fn parse_optimize_index_options_json(
             .map_err(|err| FfiError::new(ErrorCode::Utf8, format!("options_json utf8: {err}")))?;
         if text.trim().is_empty() {
             OptimizeIndexOptionsInput::default()
+        } else if !text.trim_start().starts_with('{') {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "optimize_index options must be a JSON object",
+            ));
         } else {
             serde_json::from_str(text).map_err(|err| {
                 FfiError::new(
@@ -1796,6 +1801,14 @@ mod tests {
                 r#"{"mode":"retrain","retrain":false}"#,
                 "retrain=false conflicts with mode='retrain'",
             ),
+            ("[]", "optimize_index options must be a JSON object"),
+            (
+                r#"["append"]"#,
+                "optimize_index options must be a JSON object",
+            ),
+            ("123", "optimize_index options must be a JSON object"),
+            ("null", "optimize_index options must be a JSON object"),
+            (r#""text""#, "optimize_index options must be a JSON object"),
         ] {
             let err = parse_optimize(json).unwrap_err();
             assert!(err.message.contains(expected), "{json}: {}", err.message);
