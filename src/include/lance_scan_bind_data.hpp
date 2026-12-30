@@ -34,6 +34,12 @@ struct LanceScanBindData : public TableFunctionData {
   // Internal scan columns whose values are known to be irrelevant to the
   // consumer. Emit typed NULLs without adding them to the Lance read.
   unordered_set<column_t> forced_null_columns;
+  // Wide columns that matter only for some rows, by name. The scan reads them
+  // for the rows on which `lance_condition_ir` is true and may emit NULL for
+  // the others. Without a condition, they matter for the rows that pass the
+  // scan's filters, and a filter above the scan reads them.
+  vector<string> conditional_columns;
+  string lance_condition_ir;
   vector<string> lance_pushed_filter_ir_parts;
   vector<string> duckdb_pushed_filter_sql_parts;
   optional_ptr<TableCatalogEntry> table_entry = nullptr;

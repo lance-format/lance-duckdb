@@ -477,16 +477,6 @@ void CheckReadSql(const char *root) {
   Check(fail("lance_stream_next", deferred, INNER, 3) == Names{"3"},
         "deferred take returned wrong IDs on retry");
 
-  auto wide = std::string("'") + root + "/aux/wide.lance'";
-  run("COPY (SELECT i AS id, (SELECT string_agg(md5((i * 100 + j)::VARCHAR), "
-      "'') FROM range(40) t(j)) AS payload FROM range(8) r(i)) TO " +
-      wide + " (FORMAT lance)");
-  auto conditional =
-      "SELECT count(*) FILTER (WHERE id < 3 AND payload IS NOT NULL) FROM " +
-      wide;
-  Check(fail("lance_start_dataset_take", conditional) == Names{"3"},
-        "conditional take returned a wrong count on retry");
-
   // A protocol violation raises an internal error, invalidating that database.
   duckdb::DuckDB isolated(nullptr);
   duckdb::Connection other(isolated);

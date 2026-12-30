@@ -131,6 +131,17 @@ SELECT count(*) FILTER (WHERE id < 0 AND body IS NOT NULL), max(body) FILTER (WH
 query II nosort all_rows
 SELECT count(*) FILTER (WHERE id >= 0 AND body IS NOT NULL), max(body) FILTER (WHERE id >= 0) FROM {table};
 
+# A condition that is always true, or never, leaves no column for the scan.
+query III nosort always_true
+SELECT count(body || note) FILTER (WHERE true), max(body) FILTER (WHERE id IS NULL OR true),
+       count(tags) FILTER (WHERE NOT false) FROM {table};
+
+query I nosort always_true_alone
+SELECT count(body || note) FILTER (WHERE true) FROM {table};
+
+query II nosort always_false
+SELECT count(body || note) FILTER (WHERE false), max(body || note) FILTER (WHERE id = 1 AND false) FROM {table};
+
 query I nosort null_condition
 SELECT count(*) FILTER (WHERE NULL AND body IS NOT NULL) FROM {table};
 
@@ -158,7 +169,7 @@ JOIN (SELECT grp, count(*) FILTER (WHERE status = 'ok' AND body IS NULL) AS n FR
 
 endloop
 
-# The take finds rows by row id, also after deletes, updates and a compaction,
+# The same rows count after deletes, updates and a compaction,
 # which moves the rows: stable row ids then differ from the row addresses.
 foreach stable false true
 
@@ -218,7 +229,7 @@ endloop
 
 endloop
 
-# Values so wide that a take holds fewer rows than a chunk has.
+# Very wide values.
 statement ok
 CREATE TABLE ct.main.huge AS
 SELECT i AS id, (SELECT string_agg(md5((i * 1000 + j)::VARCHAR), '') FROM range(800) t(j)) AS body
@@ -280,7 +291,7 @@ statement ok
 CREATE TABLE ct.main.one AS SELECT 0::BIGINT AS id, repeat('x', 4096) AS body;
 
 # The filter on the wide column drops the row before the cast sees it, although
-# the row needs no take.
+# the row does not need the wide value.
 query I
 SELECT count(*) FROM ct.main.one
 WHERE body IS NULL AND CAST(concat('bad', id) AS BOOLEAN) AND id <> _rowid;
