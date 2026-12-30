@@ -297,8 +297,50 @@ static bool TryParseSqlStringLiteral(const string &sql, string &out_value,
   return false;
 }
 
+static bool IsDuckDBDollarTagChar(unsigned char uc, bool first) {
+  if (uc >= 0x80) {
+    return true;
+  }
+  if (uc == '_' || (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z')) {
+    return true;
+  }
+  return !first && (uc >= '0' && uc <= '9');
+}
+
+static bool IsDuckDBIdentBodyChar(unsigned char uc) {
+  return uc == '$' || IsDuckDBDollarTagChar(uc, false);
+}
+
+static bool TryMatchDollarQuoteTag(const string &s, idx_t pos,
+                                   string &out_tag) {
+  out_tag.clear();
+  if (pos >= s.size() || s[pos] != '$') {
+    return false;
+  }
+  idx_t i = pos + 1;
+  if (i < s.size() && s[i] == '$') {
+    out_tag = "$$";
+    return true;
+  }
+  if (i >= s.size() ||
+      !IsDuckDBDollarTagChar(static_cast<unsigned char>(s[i]), true)) {
+    return false;
+  }
+  i++;
+  while (i < s.size() &&
+         IsDuckDBDollarTagChar(static_cast<unsigned char>(s[i]), false)) {
+    i++;
+  }
+  if (i >= s.size() || s[i] != '$') {
+    return false;
+  }
+  out_tag = s.substr(pos, i - pos + 1);
+  return true;
+}
+
 static bool TryParseParenList(const string &sql, vector<string> &out_items,
-                              idx_t &out_consumed) {
+                              idx_t &out_consumed,
+                              bool reject_nested_option_splits = false) {
   out_items.clear();
   out_consumed = 0;
   auto s = TrimCopy(sql);
@@ -310,6 +352,9 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
   bool in_str = false;
   bool in_backtick = false;
   bool in_double_quote = false;
+  idx_t bracket_depth = 0;
+  idx_t brace_depth = 0;
+  idx_t paren_depth = 0;
   for (; i < s.size(); i++) {
     auto c = s[i];
     if (in_str) {
@@ -342,6 +387,61 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
       }
       continue;
     }
+    if (reject_nested_option_splits && c == '$' &&
+        (i == start ||
+         !IsDuckDBIdentBodyChar(static_cast<unsigned char>(s[i - 1])))) {
+      string tag;
+      if (TryMatchDollarQuoteTag(s, i, tag)) {
+        auto content_start = i + tag.size();
+        auto close_pos = s.find(tag, content_start);
+        if (close_pos == string::npos) {
+          return false;
+        }
+        for (idx_t j = content_start; j < close_pos; j++) {
+          char inner = s[j];
+          if (inner == ',' || inner == ')' || inner == '\'' || inner == '"' ||
+              inner == '`') {
+            return false;
+          }
+        }
+        i = close_pos + tag.size() - 1;
+        continue;
+      }
+    }
+    if (reject_nested_option_splits && (c == 'E' || c == 'e') &&
+        i + 1 < s.size() && s[i + 1] == '\'' &&
+        (i == start ||
+         !IsDuckDBIdentBodyChar(static_cast<unsigned char>(s[i - 1])))) {
+      idx_t j = i + 2;
+      bool closed = false;
+      bool saw_escaped_quote = false;
+      while (j < s.size()) {
+        if (s[j] == '\\') {
+          if (j + 1 >= s.size()) {
+            return false;
+          }
+          if (s[j + 1] == '\'') {
+            saw_escaped_quote = true;
+          }
+          j += 2;
+          continue;
+        }
+        if (s[j] == '\'') {
+          if (j + 1 < s.size() && s[j + 1] == '\'') {
+            j += 2;
+            continue;
+          }
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (!closed || saw_escaped_quote) {
+        return false;
+      }
+      i = j;
+      continue;
+    }
     if (c == '\'') {
       in_str = true;
       continue;
@@ -354,7 +454,33 @@ static bool TryParseParenList(const string &sql, vector<string> &out_items,
       in_double_quote = true;
       continue;
     }
+    if (reject_nested_option_splits) {
+      if (c == '(') {
+        paren_depth++;
+        continue;
+      }
+      if (c == '[') {
+        bracket_depth++;
+        continue;
+      }
+      if (c == ']' && bracket_depth > 0) {
+        bracket_depth--;
+        continue;
+      }
+      if (c == '{') {
+        brace_depth++;
+        continue;
+      }
+      if (c == '}' && brace_depth > 0) {
+        brace_depth--;
+        continue;
+      }
+    }
     if (c == ',') {
+      if (reject_nested_option_splits &&
+          (bracket_depth > 0 || brace_depth > 0 || paren_depth > 0)) {
+        return false;
+      }
       auto part = TrimCopy(s.substr(start, i - start));
       if (!part.empty()) {
         out_items.push_back(part);
@@ -488,7 +614,7 @@ static bool TryBuildParamsJsonFromWithClause(const string &with_clause_sql,
 
   vector<string> kvs;
   idx_t consumed = 0;
-  if (!TryParseParenList(rest, kvs, consumed)) {
+  if (!TryParseParenList(rest, kvs, consumed, true)) {
     out_error = "WITH clause must be a parenthesized key=value list";
     return false;
   }

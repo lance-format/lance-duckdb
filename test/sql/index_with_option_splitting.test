@@ -1,0 +1,80 @@
+# name: test/sql/index_with_option_splitting.test
+# description: Prevent embedded option splitting inside CREATE INDEX WITH clauses from replacing existing indexes
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT i AS id FROM range(16) r(i)) TO '{TEST_DIR}/split_guard.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX idx ON '{TEST_DIR}/split_guard.lance' (id) USING BTREE;
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/split_guard.lance');
+----
+2
+
+# Dollar-quoted strings (including non-ASCII tags and embedded quote chars),
+# escape strings with escaped quotes, and nested paren/bracket/brace delimiters
+# must never split on inner commas or turn previously rejected inputs into writes.
+foreach bad_with foo=$$a,replace=true,b=1$$ foo=$q$a,replace=true,b=1$q$ foo=$中文$a,replace=true,b=1$中文$ foo=$q中文$a,replace=true,b=1$q中文$ foo=$$'$$,replace=true foo=$$"$$,replace=true foo=$$`$$,replace=true foo=E'a\',replace=true,b=\'c' foo=E'a\\\',replace=true,b=\'c' foo=a[1,replace=true,b=1] foo[x=1,replace=true,y=1] foo={a=1,replace=true,b=1} foo={a=1,train=false,b=1},replace=true foo=f(1,replace=true,b=1 foo=(1,replace=true foo=f(1,train=false,b=1),replace=true replace=true,foo=[1,2] replace=true,foo=$$a,b$$
+
+statement error
+CREATE INDEX idx ON '{TEST_DIR}/split_guard.lance' (id) USING BITMAP WITH ({bad_with});
+----
+WITH clause must be a parenthesized key=value list
+
+endloop
+
+# Mid-identifier `$` and escape strings without `\'` preserve existing behavior.
+statement ok
+CREATE INDEX compat_fresh ON '{TEST_DIR}/split_guard.lance' (id) USING BTREE
+WITH (a=abc$q$, b=E'a,b', c=E'a)b', d=E'a\nb', e=E'a\\b');
+
+statement ok
+DROP INDEX compat_fresh ON '{TEST_DIR}/split_guard.lance';
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/split_guard.lance');
+----
+4
+
+# Single-quoted strings containing control text stay atomic and do not enable replace.
+statement error
+CREATE INDEX idx ON '{TEST_DIR}/split_guard.lance' (id) USING BITMAP WITH (foo='a,replace=true,b=1');
+----
+already exists
+
+# Dataset version and original trained BTree index remain completely unchanged.
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/split_guard.lance');
+----
+4
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/split_guard.lance';
+----
+idx	BTree	id	16	{}
+
+# Positive controls: IF NOT EXISTS stays a no-op and explicit replace=true works.
+statement ok
+CREATE INDEX IF NOT EXISTS idx ON '{TEST_DIR}/split_guard.lance' (id) USING BITMAP WITH (replace=true);
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/split_guard.lance');
+----
+4
+
+statement ok
+CREATE INDEX idx ON '{TEST_DIR}/split_guard.lance' (id) USING BITMAP WITH (replace=true);
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/split_guard.lance');
+----
+5
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/split_guard.lance';
+----
+idx	Bitmap	id	16	{}
