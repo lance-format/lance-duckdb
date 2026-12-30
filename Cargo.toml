@@ -74,3 +74,7 @@ filepath = "0.2"
 [dev-dependencies]
 lance-file = "15.0.0"
 lance-io = { version = "15.0.0", features = ["test-util"] }
+
+# Temporary until https://github.com/lance-format/lance-namespace/pull/379 ships.
+[patch.crates-io]
+lance-namespace-reqwest-client = { git = "https://github.com/lance-format/lance-namespace.git", rev = "5cc8675d020312ff39343312dd2944475e2e550a" }

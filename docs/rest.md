@@ -204,6 +204,14 @@ secret by the resolved dataset location. Replacing that secret changes the
 dataset cache identity, so subsequent statements open with the new
 credentials.
 
+For direct reads of the latest snapshot, the first cache hit per table in a
+statement still calls `DescribeTable`. A namespace can save a separate
+manifest lookup by returning `version`, `naming_scheme` and `e_tag` for the
+same latest committed manifest. The extension reuses the snapshot only when
+the table binding and all three fields match. Otherwise Lance checks the
+latest manifest. Servers that omit these fields require no configuration
+changes.
+
 ```sql
 -- Select all rows
 SELECT * FROM users;
