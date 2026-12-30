@@ -9,6 +9,14 @@ namespace duckdb {
 
 namespace {
 
+string NormalizeLanceIndexType(string index_type) {
+  StringUtil::Trim(index_type);
+  index_type = StringUtil::Upper(index_type);
+  index_type = StringUtil::Replace(index_type, "-", "_");
+  index_type = StringUtil::Replace(index_type, " ", "_");
+  return index_type;
+}
+
 bool TryParseIndexBoolOption(const LanceWithValue &val, const char *key,
                              bool &out_value, string &out_error) {
   if (val.kind == LanceWithValueKind::BOOLEAN ||
@@ -302,14 +310,6 @@ StripMatchingColumnQualifier(const vector<string> &column_names,
     }
   }
   return column_names;
-}
-
-string NormalizeLanceIndexType(string index_type) {
-  StringUtil::Trim(index_type);
-  index_type = StringUtil::Upper(index_type);
-  index_type = StringUtil::Replace(index_type, "-", "_");
-  index_type = StringUtil::Replace(index_type, " ", "_");
-  return index_type;
 }
 
 unique_ptr<ParserExtensionParseData> LanceIndexParseData::Copy() const {

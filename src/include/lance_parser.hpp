@@ -191,13 +191,11 @@ DispatchLanceStatementRules(const vector<SimpleToken> &tokens,
 // Field-path and option validation helpers shared across Lance DDL.
 string FormatLanceFieldPath(const vector<string> &segments);
 bool HasInvalidLanceOptionControl(const string &text);
-string EscapeLegacyLanceJsonString(const string &text);
 
-// Index field-path and index-type helpers defined in lance_index_parser.cpp.
+// Index field-path helper defined in lance_index_parser.cpp.
 vector<string>
 StripMatchingColumnQualifier(const vector<string> &column_names,
                              const vector<string> &table_qualifier);
-string NormalizeLanceIndexType(string index_type);
 
 // Shared WITH option JSON encoder helpers backed by DuckDB JSONWriter.
 class JSONWriter;

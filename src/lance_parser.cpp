@@ -1125,7 +1125,7 @@ bool HasInvalidLanceOptionControl(const string &text) {
   });
 }
 
-string EscapeLegacyLanceJsonString(const string &text) {
+static string EscapeLegacyLanceJsonString(const string &text) {
   string out;
   out.reserve(text.size() + 8);
   for (auto c : text) {

@@ -23,6 +23,7 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -2095,6 +2096,37 @@ public:
       schema_generator = generator.get();
       GetSchemaCatalogSet().SetDefaultGenerator(std::move(generator));
     }
+  }
+
+  // The native index binder casts scan data to TableScanBindData before the
+  // physical planner checks IsDuckTable(). Only DuckDB tables produce
+  // TableScanBindData; Lance tables produce LanceScanBindData.
+  unique_ptr<LogicalOperator>
+  BindCreateIndex(Binder &binder, CreateStatement &stmt,
+                  TableCatalogEntry &table,
+                  unique_ptr<LogicalOperator> plan) override {
+    if (table.IsDuckTable()) {
+      return DuckCatalog::BindCreateIndex(binder, stmt, table, std::move(plan));
+    }
+    throw BinderException(
+        "Native CREATE INDEX is not supported on Lance tables. "
+        "For non-unique indexes, use CREATE INDEX name ON table (column) "
+        "USING type");
+  }
+
+  // DuckCatalog::BindAlterAddIndex enters the same native index binder.
+  unique_ptr<LogicalOperator>
+  BindAlterAddIndex(Binder &binder, TableCatalogEntry &table,
+                    unique_ptr<LogicalOperator> plan,
+                    unique_ptr<CreateIndexInfo> create_info,
+                    unique_ptr<AlterTableInfo> alter_info) override {
+    if (table.IsDuckTable()) {
+      return DuckCatalog::BindAlterAddIndex(binder, table, std::move(plan),
+                                            std::move(create_info),
+                                            std::move(alter_info));
+    }
+    throw BinderException("Adding PRIMARY KEY or UNIQUE constraints is not "
+                          "supported on Lance tables");
   }
 
   bool SupportsNestedSchemas() const override { return false; }
