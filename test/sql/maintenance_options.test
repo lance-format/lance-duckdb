@@ -104,7 +104,7 @@ ALTER INDEX id_idx_opt ON '{TEST_DIR}/maintenance_options.lance' OPTIMIZE WITH (
 num_indices_to_merge is invalid for mode='retrain'
 
 # Compare direct execution with DuckDB's SQL round trip before binding.
-foreach verification none reparse_statement
+foreach verification none copy_statement reparse_statement
 
 statement ok
 SET debug_verify_statement='{verification}';

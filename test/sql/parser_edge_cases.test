@@ -1,0 +1,683 @@
+# name: test/sql/parser_edge_cases.test
+# description: Unified SimpleToken parser edge cases for index and maintenance DDL
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (
+  SELECT
+    i::BIGINT AS id,
+    i * 10 AS "select",
+    {'literal.dot': i + 1, 'a,b': i + 2, 'a)b': i + 3, 'a"b': i + 4, 'a`b': i + 5} AS meta
+  FROM range(8) r(i)
+) TO '{TEST_DIR}/parser_edge.lance' (FORMAT lance, mode 'overwrite');
+
+# Index names and types keep their existing bare-name grammar.
+statement error
+CREATE INDEX "my-idx" ON '{TEST_DIR}/parser_edge.lance' (id) USING BTREE;
+----
+requires an index name
+
+statement error
+CREATE INDEX i ON '{TEST_DIR}/parser_edge.lance' (id) USING "BTREE";
+----
+requires USING
+
+# Double-quoted column names (reserved keyword, comma, paren, quote, dot, mixed backtick).
+statement ok
+CREATE INDEX /* inline comment */ my_idx ON '{TEST_DIR}/parser_edge.lance' ("select")
+USING BTREE;
+
+statement ok
+CREATE INDEX select ON '{TEST_DIR}/parser_edge.lance' (meta."a,b")
+USING BTREE;
+
+statement ok
+CREATE INDEX idx_quote ON '{TEST_DIR}/parser_edge.lance' (meta."a)b")
+USING BTREE;
+
+statement ok
+CREATE INDEX mixed_idx ON '{TEST_DIR}/parser_edge.lance' (meta.`a``b`)
+USING BTREE;
+
+statement ok
+CREATE INDEX dq_quote_col ON '{TEST_DIR}/parser_edge.lance' (meta."a""b")
+USING BTREE;
+
+statement ok
+CREATE INDEX dot_col ON '{TEST_DIR}/parser_edge.lance' (meta."literal.dot")
+USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/parser_edge.lance';
+----
+dot_col	BTree	meta.`literal.dot`	8	<REGEX>:.*|NULL
+dq_quote_col	BTree	meta.`a"b`	8	<REGEX>:.*|NULL
+idx_quote	BTree	meta.`a)b`	8	<REGEX>:.*|NULL
+mixed_idx	BTree	meta.`a``b`	8	<REGEX>:.*|NULL
+my_idx	BTree	select	8	<REGEX>:.*|NULL
+select	BTree	meta.`a,b`	8	<REGEX>:.*|NULL
+
+# Quoted option keys preserve their quotes so maintenance rejects them as unknown fields.
+statement error
+ALTER INDEX my_idx ON '{TEST_DIR}/parser_edge.lance' OPTIMIZE WITH ("MODE"='auto');
+----
+unknown field `"mode"`
+
+# Bare WITH keys are case-insensitive.
+query TTT
+ALTER INDEX my_idx ON '{TEST_DIR}/parser_edge.lance'
+OPTIMIZE WITH (MODE = 'auto');
+----
+optimize_index	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"index_name":"my_idx".*"mode":"auto".*\}
+
+# Case-insensitive WITH keys in OPTIMIZE and duplicate key rejection across maintenance DDL.
+query TTT
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  TARGET_ROWS_PER_FRAGMENT = 1024,
+  MAX_OVERLAYS_PER_FRAGMENT = NULL
+);
+----
+compact	{TEST_DIR}/parser_edge.lance	<REGEX>:\{.*"fragments_removed".*\}
+
+statement error
+OPTIMIZE '{TEST_DIR}/parser_edge.lance' WITH (
+  num_threads = 1,
+  NUM_THREADS = 2
+);
+----
+duplicate field `num_threads`
+
+# DROP INDEX in a multi-statement batch.
+statement ok
+DROP INDEX my_idx ON '{TEST_DIR}/parser_edge.lance';
+DROP INDEX IF EXISTS idx_quote ON '{TEST_DIR}/parser_edge.lance';
+SELECT 1;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/parser_edge.lance';
+----
+dot_col	BTree	meta.`literal.dot`	8	<REGEX>:.*|NULL
+dq_quote_col	BTree	meta.`a"b`	8	<REGEX>:.*|NULL
+mixed_idx	BTree	meta.`a``b`	8	<REGEX>:.*|NULL
+select	BTree	meta.`a,b`	8	<REGEX>:.*|NULL
+
+# Attached table with reserved post-dot schema/table name (`order`), `with`,
+# dotted table names, and ref DDL (BRANCH & TAG).
+statement ok
+ATTACH '{TEST_DIR}/parser_ns' AS pns (TYPE LANCE);
+
+statement ok
+CREATE TABLE pns.main."order" AS SELECT 1::BIGINT AS id, 'hello' AS "a,b";
+CREATE TABLE pns.main."with" AS SELECT 1 AS id;
+
+statement ok
+CREATE INDEX order_idx ON pns.main.order ("a,b") USING BTREE;
+CREATE INDEX with_idx ON pns.main.with (id) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON pns.main.order;
+----
+order_idx	BTree	`a,b`	1	<REGEX>:.*|NULL
+
+query TTTIT
+SHOW INDEXES ON pns.main."with";
+----
+with_idx	BTree	id	1	<REGEX>:.*|NULL
+
+query TTT
+ALTER INDEX order_idx ON pns.main.order OPTIMIZE WITH (mode = 'append');
+----
+optimize_index	{TEST_DIR}/parser_ns/order.lance	<REGEX>:\{.*"index_name":"order_idx".*\}
+
+statement ok
+DROP INDEX order_idx ON pns.main.order;
+
+statement ok
+ALTER TABLE pns.main.order CREATE BRANCH 'order-branch';
+
+query T
+SELECT branch FROM lance_branches('pns.main."order"') WHERE branch = 'order-branch';
+----
+order-branch
+
+statement ok
+ALTER TABLE pns.main.order CREATE TAG 'order-tag' AT VERSION 1;
+
+query TI
+SELECT tag, version FROM lance_tags('pns.main."order"') WHERE tag = 'order-tag';
+----
+order-tag	1
+
+statement ok
+ALTER TABLE pns.main.order DROP TAG 'order-tag';
+ALTER TABLE pns.main.order DROP BRANCH 'order-branch';
+
+# Quoted dotted table + table-qualified quoted special-char column + vector index JSON parameters.
+statement ok
+CREATE TABLE pns.main."sales.q1" AS
+SELECT i::BIGINT AS id, ('v' || i::VARCHAR) AS "a,b", [i::FLOAT, (i + 1)::FLOAT]::FLOAT[2] AS vec
+FROM range(8) r(i);
+
+statement ok
+CREATE INDEX sales_col_idx ON pns.main."sales.q1" ("sales.q1"."a,b") USING BTREE;
+
+statement ok
+CREATE INDEX sales_vec_idx ON pns.main."sales.q1" (vec)
+USING IVF_HNSW_SQ WITH (params='{"num_partitions":1,"hnsw_prefetch_distance":null}');
+
+query TTTIT
+SHOW INDEXES ON pns.main."sales.q1";
+----
+sales_col_idx	BTree	`a,b`	8	<REGEX>:.*|NULL
+sales_vec_idx	IVF_HNSW_SQ	vec	8	<REGEX>:.*"lance\.hnsw\.prefetch_distance":"none".*
+
+statement ok
+DETACH pns;
+
+# Unrelated native DuckDB ALTER TABLE syntax errors must NOT be hijacked.
+statement ok
+CREATE TEMP TABLE native_tbl (x INT, tag INT, branch INT);
+
+statement error
+ALTER TABLE native_tbl ADD COLUM y INT;
+----
+Parser Error: syntax error
+
+statement error
+ALTER TABLE native_tbl DROP tag CASCAD;
+----
+syntax error at or near "CASCAD"
+
+statement error
+ALTER TABLE native_tbl DROP branch, ADD COLUM y INT;
+----
+syntax error at or near "INT"
+
+statement ok
+ALTER TABLE native_tbl DROP tag;
+ALTER TABLE native_tbl DROP branch;
+
+query I
+SELECT count(*) FROM native_tbl;
+----
+0
+
+# Dotted/numeric bare index names, single trailing commas, retrain=false,
+# and INVERTED WITH (train=false) retaining empty params_json defaults.
+statement ok
+COPY (
+  SELECT i AS id, 'document ' || i::VARCHAR AS body FROM range(8) r(i)
+) TO '{TEST_DIR}/c_misc.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX a.b ON '{TEST_DIR}/c_misc.lance' (id,) USING BTREE WITH (retrain=false,);
+
+statement ok
+CREATE INDEX 123 ON '{TEST_DIR}/c_misc.lance' (id) USING BITMAP;
+
+statement ok
+CREATE INDEX fts_untrained ON '{TEST_DIR}/c_misc.lance' (body) USING INVERTED WITH (train=false);
+
+query TTTIT rowsort
+SHOW INDEXES ON '{TEST_DIR}/c_misc.lance';
+----
+123	Bitmap	id	8	{}
+a.b	BTree	id	8	{}
+fts_untrained	Inverted	body	0	<REGEX>:.*
+
+statement error
+CREATE INDEX bad_retrain ON '{TEST_DIR}/c_misc.lance' (id) USING BTREE WITH (retrain=true);
+----
+does not accept retrain
+
+query TTT
+ALTER INDEX a.b ON '{TEST_DIR}/c_misc.lance' OPTIMIZE WITH (mode='auto');
+----
+optimize_index	{TEST_DIR}/c_misc.lance	<REGEX>:.*"index_name":"a\.b".*"mode":"auto".*
+
+query TTT
+ALTER INDEX 123 ON '{TEST_DIR}/c_misc.lance' OPTIMIZE WITH (mode='auto');
+----
+optimize_index	{TEST_DIR}/c_misc.lance	<REGEX>:.*"index_name":"123".*"mode":"auto".*
+
+statement ok
+DROP INDEX a.b ON '{TEST_DIR}/c_misc.lance';
+DROP INDEX 123 ON '{TEST_DIR}/c_misc.lance';
+
+query TTT
+OPTIMIZE '{TEST_DIR}/c_misc.lance' WITH (num_threads=1,);
+----
+compact	<REGEX>:.*	<REGEX>:.*"fragments_removed".*
+
+query TTT
+OPTIMIZE '{TEST_DIR}/c_misc.lance' WITH (dry_run=true,);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*
+
+# VACUUM LANCE with older_than_seconds = -0 must be rejected as float -0.0
+# and never silently clean up versions at Utc::now().
+statement ok
+ATTACH '{TEST_DIR}/vac_guard' AS vg (TYPE LANCE);
+
+statement ok
+CREATE TABLE vg.main.t AS SELECT 1 AS id;
+INSERT INTO vg.main.t VALUES (2);
+
+statement error
+VACUUM LANCE vg.main.t WITH (older_than_seconds = -0);
+----
+invalid type: floating point `-0.0`
+
+query I
+SELECT version FROM lance_versions('vg.main.t') ORDER BY version;
+----
+1
+2
+
+query I
+SELECT id FROM vg.main.t AT (VERSION => 1);
+----
+1
+
+statement ok
+DETACH vg;
+
+# Quoted option keys preserve main behavior: first BTREE creation succeeds
+# with the quoted key treated as an unknown option (replace stays false, train
+# stays true), while repeating on an existing index fails without replacing.
+statement ok
+COPY (SELECT i AS id FROM range(32) r(i)) TO '{TEST_DIR}/c_write_guard.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BTREE WITH ("replace"=true, "train"=false);
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/c_write_guard.lance');
+----
+2
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/c_write_guard.lance';
+----
+idx	BTree	id	32	{}
+
+# Additional preserved main WITH spellings on fresh BTREE creation, including
+# overflow ints, mid-identifier '$', and escape strings without \'.
+statement ok
+CREATE INDEX idx_compat ON '{TEST_DIR}/c_write_guard.lance' (id) USING BTREE
+WITH ("replace"=true, replace=false, replace:=true, k==1, empty=, a=1e3, b=1e-1, c=1_000, d=[1], e=a[b], f={a=1}, g=$$abc$$, h=E'abc', j=E'a,b', k2=E'a)b', m=abc$q$, big=18446744073709551616, small=-9223372036854775809, , i=1,,);
+
+statement ok
+DROP INDEX idx_compat ON '{TEST_DIR}/c_write_guard.lance';
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/c_write_guard.lance');
+----
+4
+
+# IF NOT EXISTS hitting an existing scalar index preserves main's early-out
+# even when legacy non-JSON numeric spellings appear in WITH.
+foreach bad_num +1 001 .5 1.
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BITMAP WITH (foo={bad_num});
+
+endloop
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/c_write_guard.lance');
+----
+4
+
+# Malformed WITH options, quoted control keys on repeat, and embedded
+# delimiters/literals must never authorize replacement or bump dataset version.
+foreach bad_with "replace"=true "replace"=true,replace=false "replace"=true,"REPLACE"=false replace=false replace:=true replace==true replace=-0 replace=01 replace=1.0 replace=true,foo=[1,2] replace=true,foo=[1,] replace=true,foo=$$a,b$$ foo=$$a,replace=true,b=1$$ foo=$q$a,replace=true,b=1$q$ foo=$中文$a,replace=true,b=1$中文$ foo=$q中文$a,replace=true,b=1$q中文$ foo=$$'$$,replace=true foo=$$"$$,replace=true foo=$$`$$,replace=true foo=E'a\',replace=true,b=\'c' foo=E'a\\\',replace=true,b=\'c' replace=true,foo=E'it\'s' foo='a,replace=true,b=1' foo=a[1,replace=true,b=1] foo[x=1,replace=true,y=1] foo={a=1,replace=true,b=1} foo{a=1,replace=true,b=1} foo={a=1,train=false,b=1},replace=true foo=f(1,replace=true,b=1 foo=(1,replace=true foo=f(1,train=false,b=1),replace=true foo=(1),replace=true replace=true,foo=+1 replace=true,foo=001 replace=true,foo=.5 replace=true,foo=1.
+
+statement error
+CREATE INDEX idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BITMAP WITH ({bad_with});
+----
+
+endloop
+
+statement error
+CREATE INDEX idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BITMAP WITH (params='{"v":"a,replace=true,b=1"}');
+----
+already exists
+
+statement error
+CREATE INDEX idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BITMAP WITH (replace=true, params='{bad json}');
+----
+Invalid JSON params
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/c_write_guard.lance');
+----
+4
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/c_write_guard.lance';
+----
+idx	BTree	id	32	{}
+
+statement ok
+CREATE INDEX idx ON '{TEST_DIR}/c_write_guard.lance' (id) USING BTREE WITH (replace=true);
+
+query I
+SELECT max(version) FROM lance_versions('{TEST_DIR}/c_write_guard.lance');
+----
+5
+
+# Unambiguous pure-digit field paths, numeric table targets, underscore-digit
+# targets (_123), and SQL Copy/Reparse round-trip verification.
+statement ok
+COPY (SELECT 1 AS "123") TO '{TEST_DIR}/numeric.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX by_id ON '{TEST_DIR}/numeric.lance' (123) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/numeric.lance';
+----
+by_id	BTree	123	1	{}
+
+statement ok
+ATTACH '{TEST_DIR}/numeric_tables' AS digits (TYPE LANCE);
+CREATE TABLE digits.main."123" AS SELECT 1 AS id;
+CREATE TABLE digits.main._123 AS SELECT 3 AS id;
+USE digits;
+CREATE INDEX known ON "123" (id) USING BTREE;
+CREATE INDEX under_idx ON _123 (id) USING BTREE;
+
+statement ok
+ATTACH '{TEST_DIR}/numeric_pair' AS "12" (TYPE LANCE);
+CREATE TABLE "12".main."34" AS SELECT 2 AS id;
+CREATE INDEX pair_idx ON 12.34 (id) USING BTREE;
+
+foreach verify none copy_statement reparse_statement
+
+statement ok
+COPY (SELECT 1 AS "123", 2 AS "2024_sales") TO '{TEST_DIR}/quoted_{verify}.lance' (FORMAT lance);
+
+statement ok
+SET debug_verify_statement='{verify}';
+
+query TTTIT
+SHOW INDEXES ON 123;
+----
+known	BTree	id	1	{}
+
+query TTTIT
+SHOW INDEXES ON _123;
+----
+under_idx	BTree	id	1	{}
+
+query TTTIT
+SHOW INDEXES ON 12.34;
+----
+pair_idx	BTree	id	1	{}
+
+query TTTIT
+SHOW INDEXES ON 12 . 34;
+----
+pair_idx	BTree	id	1	{}
+
+statement ok
+ALTER TABLE 12.34 CREATE TAG 'pair_{verify}' AT VERSION 1;
+
+query I
+SELECT id FROM "12".main."34" AT (VERSION => 'tag:pair_{verify}');
+----
+2
+
+# Logical name a.123 retains its dot boundary across SQL replay.
+statement ok
+CREATE INDEX a . 123 ON '{TEST_DIR}/quoted_{verify}.lance' ("123") USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/quoted_{verify}.lance';
+----
+a.123	BTree	123	1	{}
+
+query TTT
+ALTER INDEX a . 123 ON '{TEST_DIR}/quoted_{verify}.lance' OPTIMIZE WITH (mode='auto');
+----
+optimize_index	<REGEX>:.*quoted_(none|copy_statement|reparse_statement)\.lance	<REGEX>:.*"index_name":"a\.123".*"mode":"auto".*
+
+statement ok
+DROP INDEX a . 123 ON '{TEST_DIR}/quoted_{verify}.lance';
+
+# Preserved main field-path compatibility including single-token numeric fields
+# (1_000, 1e3), multi-token literal columns, and main token spacing across replay.
+statement ok
+CREATE TABLE digits.main.fields_{verify} AS
+SELECT
+  {'123': 10, '0': 11, '2024_sales': 12} AS meta,
+  {'123': 20} AS "meta ",
+  30 AS "1_000",
+  40 AS "1e3",
+  45 AS "2024 _sales",
+  50 AS "2024_sales",
+  60 AS "a + b",
+  70 AS "a b",
+  80 AS "a `b`",
+  90 AS "$$abc$$",
+  91 AS "$$a,b$$",
+  92 AS "$$a)$$",
+  93 AS "$$'$$ , $$'$$",
+  94 AS "$$'$$ $$'$$",
+  95 AS "$$'$$ ) $$'$$",
+  96 AS "$$'$$";
+
+# Unparsed mid-segment backticks, splitting dollar-quoted column names, and
+# unmatched single-token quotes must fail instead of turning into a write.
+statement error
+CREATE INDEX bad_bt ON digits.main.fields_{verify} (a `b`) USING BTREE;
+----
+
+statement error
+CREATE INDEX bad_dollar_comma ON digits.main.fields_{verify} ($$a,b$$) USING BTREE;
+----
+
+statement error
+CREATE INDEX bad_dollar_rparen ON digits.main.fields_{verify} ($$a)$$) USING BTREE;
+----
+
+statement error
+CREATE INDEX bad_dollar_unclosed ON digits.main.fields_{verify} ($$'$$) USING BTREE;
+----
+
+statement ok
+CREATE INDEX by_dollar_abc ON digits.main.fields_{verify} ($$abc$$) USING BTREE;
+CREATE INDEX by_cross_quote_comma ON digits.main.fields_{verify} ($$'$$ , $$'$$) USING BTREE;
+CREATE INDEX by_cross_quote_space ON digits.main.fields_{verify} ($$'$$ $$'$$) USING BTREE;
+CREATE INDEX by_cross_quote_rparen ON digits.main.fields_{verify} ($$'$$ ) $$'$$) USING BTREE;
+
+statement ok
+CREATE INDEX by_number ON digits.main.fields_{verify} (meta . 123) USING BTREE;
+CREATE INDEX by_nospace ON digits.main.fields_{verify} (meta.123) USING BTREE;
+CREATE INDEX by_zero ON digits.main.fields_{verify} (meta."0") USING BTREE;
+CREATE INDEX by_space ON digits.main.fields_{verify} ("meta "."123") USING BTREE;
+CREATE INDEX by_nested_sales ON digits.main.fields_{verify} (meta."2024_sales") USING BTREE;
+CREATE INDEX by_thousand ON digits.main.fields_{verify} (1_000) USING BTREE;
+CREATE INDEX by_sci ON digits.main.fields_{verify} (1e3) USING BTREE;
+CREATE INDEX by_unquoted_sales ON digits.main.fields_{verify} (2024_sales) USING BTREE;
+CREATE INDEX by_sales ON digits.main.fields_{verify} ("2024_sales") USING BTREE;
+CREATE INDEX by_expr ON digits.main.fields_{verify} (a + b) USING BTREE;
+CREATE INDEX by_multi ON digits.main.fields_{verify} (a b) USING BTREE;
+CREATE INDEX by_expr_quoted ON digits.main.fields_{verify} ("a + b") USING BTREE;
+
+query TTTIT rowsort
+SHOW INDEXES ON '{TEST_DIR}/numeric_tables/fields_{verify}.lance';
+----
+by_cross_quote_comma	BTree	`$$'$$ , $$'$$`	1	{}
+by_cross_quote_rparen	BTree	`$$'$$ ) $$'$$`	1	{}
+by_cross_quote_space	BTree	`$$'$$ $$'$$`	1	{}
+by_dollar_abc	BTree	`$$abc$$`	1	{}
+by_expr	BTree	`a + b`	1	{}
+by_expr_quoted	BTree	`a + b`	1	{}
+by_multi	BTree	`a b`	1	{}
+by_nested_sales	BTree	meta.2024_sales	1	{}
+by_nospace	BTree	`meta `.123	1	{}
+by_number	BTree	meta.123	1	{}
+by_sales	BTree	2024_sales	1	{}
+by_sci	BTree	1e3	1	{}
+by_space	BTree	`meta `.123	1	{}
+by_thousand	BTree	1_000	1	{}
+by_unquoted_sales	BTree	`2024 _sales`	1	{}
+by_zero	BTree	meta.0	1	{}
+
+# Verify persisted options and flags after Copy and ToString replay.
+statement ok
+CREATE TABLE digits.main.replay_{verify} AS
+SELECT i::INT AS id, [i::FLOAT, 1::FLOAT]::FLOAT[2] AS v FROM range(64) r(i);
+
+statement ok
+CREATE INDEX i ON digits.main.replay_{verify} (id) USING BTREE WITH (train=false);
+
+statement ok
+CREATE INDEX vec ON digits.main.replay_{verify} (v) USING IVF_FLAT WITH (metric_type='cosine', num_partitions=1);
+
+query TTTIT rowsort
+SHOW INDEXES ON digits.main.replay_{verify};
+----
+i	BTree	id	0	{}
+vec	IVF_FLAT	v	64	<REGEX>:.*"metric_type":"COSINE".*
+
+statement ok
+CREATE INDEX i ON digits.main.replay_{verify} (id) USING BITMAP WITH (replace='true', params='{"v":"a'';replace=false, b=1"}');
+
+query TTTIT rowsort
+SHOW INDEXES ON digits.main.replay_{verify};
+----
+i	Bitmap	id	64	{}
+vec	IVF_FLAT	v	64	<REGEX>:.*"metric_type":"COSINE".*
+
+statement ok
+ALTER TABLE digits.main.replay_{verify} SET AUTO_CLEANUP WITH (interval=+50, older_than='1d', retain_versions=003);
+
+query TT rowsort
+SHOW MAINTENANCE ON digits.main.replay_{verify};
+----
+enabled	true
+interval	50
+older_than	1d
+retain_versions	3
+
+statement ok
+RESET debug_verify_statement;
+
+endloop
+
+statement error
+SHOW INDEXES ON digits.main.123;
+----
+syntax error
+
+query TTTIT
+SHOW INDEXES ON digits.main."123";
+----
+known	BTree	id	1	{}
+
+# DuckDB accepts dollar/escape literals in SQL; Lance WITH requires single quotes.
+statement error
+CREATE INDEX x ON '{TEST_DIR}/numeric.lance' (123) USING BTREE WITH (params=$$abc$$);
+----
+single-quoted string
+
+statement error
+CREATE INDEX x ON '{TEST_DIR}/numeric.lance' (123) USING BTREE WITH (params=E'abc');
+----
+single-quoted string
+
+# Non-list maintenance options reject array values in the parser.
+statement error
+OPTIMIZE '{TEST_DIR}/numeric.lance' WITH (num_threads = [1]);
+----
+list values are not supported for WITH option 'num_threads'
+
+statement error
+VACUUM LANCE '{TEST_DIR}/numeric.lance' WITH (dry_run = [1]);
+----
+list values are not supported for WITH option 'dry_run'
+
+statement error
+OPTIMIZE '{TEST_DIR}/numeric.lance' WITH (versions = [1]);
+----
+list values are not supported for WITH option 'versions'
+
+# Table qualifier stripping preserves existing priority when a struct shares
+# the table name: t.x indexes top-level x, while t.t.x / ns.main.t.t.x indexes
+# the nested struct field t.x.
+statement ok
+CREATE TABLE digits.main.same_name AS SELECT 1 AS x, {'x': 2} AS same_name;
+
+statement ok
+CREATE INDEX idx_top ON digits.main.same_name (same_name.x) USING BTREE;
+CREATE INDEX idx_nested ON digits.main.same_name (same_name.same_name.x) USING BTREE;
+CREATE INDEX idx_full ON digits.main.same_name (digits.main.same_name.same_name.x) USING BITMAP;
+
+query TTTIT rowsort
+SHOW INDEXES ON digits.main.same_name;
+----
+idx_full	Bitmap	same_name.x	1	{}
+idx_nested	BTree	same_name.x	1	{}
+idx_top	BTree	x	1	{}
+
+# The positional AUTO_CLEANUP helper encodes via JSONWriter; control chars must
+# still be rejected before JSON escaping so invalid durations cannot persist.
+statement ok
+CREATE TABLE digits.main.cleanup_guard AS SELECT 7 AS id;
+
+statement ok
+INSERT INTO digits.main.cleanup_guard VALUES (29);
+
+foreach code 11 12
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('digits.main.cleanup_guard', 1, '0s' || chr({code}), NULL, false);
+----
+invalid control character in AUTO_CLEANUP older_than
+
+endloop
+
+query TT
+SHOW MAINTENANCE ON digits.main.cleanup_guard;
+----
+enabled	false
+
+query I
+SELECT version FROM lance_versions('digits.main.cleanup_guard') ORDER BY version;
+----
+1
+2
+
+query I
+SELECT id FROM digits.main.cleanup_guard AT (VERSION => 1);
+----
+7
+
+# Tiny positive decimal literals that underflow IEEE-754 double still parse as
+# 0.0 (matching Rust serde_json on main), rather than failing in the parser.
+query TTT
+OPTIMIZE digits.main.cleanup_guard WITH (dry_run=true, materialize_deletions_threshold=0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*
+
+# Cross-token quote pairing on a standalone dataset path (exact main parity).
+statement ok
+COPY (SELECT 1::BIGINT AS "$$'$$ , $$'$$") TO '{TEST_DIR}/cross_quote.lance' (FORMAT lance);
+
+statement ok
+CREATE INDEX idx ON '{TEST_DIR}/cross_quote.lance' ($$'$$ , $$'$$) USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON '{TEST_DIR}/cross_quote.lance';
+----
+idx	BTree	`$$'$$ , $$'$$`	1	{}
+
+query TTTITIIIII
+SHOW INDEXES ON '{TEST_DIR}/cross_quote.lance' WITH COVERAGE;
+----
+idx	BTree	`$$'$$ , $$'$$`	1	{}	1	1	1	0	0

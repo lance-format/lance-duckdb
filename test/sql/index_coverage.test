@@ -21,17 +21,35 @@ statement ok
 COPY (SELECT i AS id, [i::FLOAT, 1]::FLOAT[2] AS v, 'violet' AS body FROM range(32, 64) t(i))
 TO '{TEST_DIR}/coverage/search.docs.lance' (FORMAT lance, mode 'append', max_rows_per_file 16);
 
+foreach verification none copy_statement reparse_statement
+
+statement ok
+SET debug_verify_statement='{verification}';
+
+foreach prep ON FROM
+
+foreach target cov.main."search.docs" '{TEST_DIR}/coverage/search.docs.lance'
+
 query TTTIT
-SHOW INDEXES ON cov."search.docs";
+SHOW INDEXES {prep} {target};
 ----
 body_idx	Inverted	body	32	<REGEX>:.*
 v_idx	IVF_FLAT	v	32	<REGEX>:.*
 
 query TTTITIIIII
-SHOW INDEXES FROM cov.main."search.docs" WITH COVERAGE;
+SHOW INDEXES {prep} {target} WITH COVERAGE;
 ----
 body_idx	Inverted	body	32	<REGEX>:.*	1	2	4	2	0
 v_idx	IVF_FLAT	v	32	<REGEX>:.*	1	2	4	2	0
+
+endloop
+
+endloop
+
+endloop
+
+statement ok
+RESET debug_verify_statement;
 
 # Compaction remaps two indexed fragments to one. The system index has no data coverage.
 statement ok

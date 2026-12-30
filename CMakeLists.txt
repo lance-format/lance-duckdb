@@ -262,3 +262,25 @@ install(
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
 
+if((BUILD_MAIN_DUCKDB_LIBRARY OR PREBUILT_BINARY) AND NOT CLANG_TIDY)
+  add_executable(lance_parser_test EXCLUDE_FROM_ALL test/lance_parser_test.cc
+                                                    ${LANCE_PARSER_SOURCES})
+  target_link_libraries(lance_parser_test PRIVATE duckdb_static
+                                                  ${DUCKDB_EXTRA_LINK_FLAGS})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES
+                                            "Clang")
+    target_link_libraries(lance_parser_test PRIVATE atomic)
+  endif()
+  target_compile_definitions(lance_parser_test PRIVATE DUCKDB_FORCE_ASSERT)
+  if(MSVC)
+    target_compile_options(lance_parser_test PRIVATE /UDUCKDB_BUILD_LIBRARY)
+    target_compile_definitions(lance_parser_test PRIVATE DUCKDB_STATIC_BUILD)
+  else()
+    target_compile_options(lance_parser_test PRIVATE -UDUCKDB_BUILD_LIBRARY)
+  endif()
+  add_custom_target(
+    lance_parser_tests
+    COMMAND $<TARGET_FILE:lance_parser_test>
+    DEPENDS lance_parser_test
+    USES_TERMINAL)
+endif()

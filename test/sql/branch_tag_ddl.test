@@ -16,6 +16,22 @@ ALTER TABLE ns.main.t CREATE BRANCH 'dev';
 statement ok
 INSERT INTO ns.main.t VALUES (2);
 
+# Only main has a second version. The failed tag must leave the name free.
+foreach verify none copy_statement reparse_statement
+
+statement ok
+SET debug_verify_statement='{verify}';
+
+statement error
+ALTER TABLE ns.main.t CREATE TAG 'pin' FROM BRANCH 'dev' AT VERSION 2;
+----
+Failed to create Lance tag
+
+endloop
+
+statement ok
+RESET debug_verify_statement;
+
 statement ok
 COPY (SELECT 99 AS id) TO '{TEST_DIR}/t.lance/tree/dev' (FORMAT lance, mode 'overwrite');
 
@@ -35,6 +51,27 @@ SELECT (SELECT sum(id) FROM ns.main.t AT (VERSION => 2)),
        (SELECT id FROM ns.main.t AT (VERSION => 'branch:dev'));
 ----
 3	99	100
+
+foreach verify none copy_statement reparse_statement
+
+statement ok
+SET debug_verify_statement='{verify}';
+
+statement ok
+ALTER TABLE ns.main.t CREATE TAG 'pin' FROM BRANCH 'dev' AT VERSION 2;
+
+query I
+SELECT id FROM ns.main.t AT (VERSION => 'tag:pin');
+----
+99
+
+statement ok
+ALTER TABLE ns.main.t DROP TAG 'pin';
+
+endloop
+
+statement ok
+RESET debug_verify_statement;
 
 query TT
 SELECT m.tags, d.tags
