@@ -433,24 +433,32 @@ void ResolveLanceDirectoryStorageOptions(ClientContext &context,
                                      out_option_values);
 }
 
-void BuildStorageOptionPointerArrays(const vector<string> &option_keys,
-                                     const vector<string> &option_values,
-                                     vector<const char *> &out_key_ptrs,
-                                     vector<const char *> &out_value_ptrs) {
+void AppendStorageOptionPointers(const vector<string> &option_keys,
+                                 const vector<string> &option_values,
+                                 vector<const char *> &out_key_ptrs,
+                                 vector<const char *> &out_value_ptrs) {
   if (option_keys.size() != option_values.size()) {
     throw InternalException(
         "Storage option keys/values size mismatch for Lance");
   }
-  out_key_ptrs.clear();
-  out_value_ptrs.clear();
-  out_key_ptrs.reserve(option_keys.size());
-  out_value_ptrs.reserve(option_values.size());
   for (idx_t i = 0; i < option_keys.size(); i++) {
     ValidateLanceFfiString(option_keys[i], "Lance storage option");
     ValidateLanceFfiString(option_values[i], "Lance storage option");
     out_key_ptrs.push_back(option_keys[i].c_str());
     out_value_ptrs.push_back(option_values[i].c_str());
   }
+}
+
+void BuildStorageOptionPointerArrays(const vector<string> &option_keys,
+                                     const vector<string> &option_values,
+                                     vector<const char *> &out_key_ptrs,
+                                     vector<const char *> &out_value_ptrs) {
+  out_key_ptrs.clear();
+  out_value_ptrs.clear();
+  out_key_ptrs.reserve(option_keys.size());
+  out_value_ptrs.reserve(option_values.size());
+  AppendStorageOptionPointers(option_keys, option_values, out_key_ptrs,
+                              out_value_ptrs);
 }
 
 bool TryLanceNamespaceListTables(

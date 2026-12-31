@@ -1,9 +1,12 @@
 // Linked to the same fault-injected Rust archive as the static DuckDB
 // extension.
 #include "duckdb.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "lance_ffi.hpp"
 #include "lance_interrupt.hpp"
 #include "lance_session_state.hpp"
+#include "lance_storage.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -169,6 +172,32 @@ void Local(const char *root) {
   }
 }
 
+// DuckDB debug builds assert on embedded NULs in native catalog entries.
+// Exercise the copy preflight directly with a later invalid table instead.
+void CheckRestCopyPreflight(duckdb::Connection &con) {
+  auto info =
+      duckdb::make_uniq<duckdb::CopyDatabaseInfo>(duckdb::Identifier("ns"));
+  for (auto &name : {std::string("valid"), std::string("bad\0suffix", 10)}) {
+    auto table = duckdb::make_uniq<duckdb::CreateTableInfo>();
+    table->SetTableName(duckdb::Identifier(name));
+    table->columns.AddColumn(duckdb::ColumnDefinition(
+        duckdb::Identifier("id"), duckdb::LogicalType::INTEGER));
+    info->entries.push_back(std::move(table));
+  }
+  duckdb::LogicalCopyDatabase plan(std::move(info));
+  try {
+    con.context->RunFunctionInTransaction(
+        [&] { duckdb::ValidateLanceCatalogDDL(*con.context, plan); });
+  } catch (const duckdb::InvalidInputException &ex) {
+    Check(std::string(ex.what()).find(
+              "Lance namespace identifier cannot contain a NUL byte") !=
+              std::string::npos,
+          ex.what());
+    return;
+  }
+  throw std::runtime_error("REST database copy accepted a NUL in a table name");
+}
+
 void Rest(const char *endpoint) {
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
@@ -181,6 +210,7 @@ void Rest(const char *endpoint) {
     ExpectSqlPanic(con, Name(Op::Tables), SHOW_TABLES, stage);
     ExpectListed(Query(con, SHOW_TABLES), Op::Tables);
     if (stage == INNER) {
+      CheckRestCopyPreflight(con);
       // Fail before any overwrite, including the second list at CTAS sink
       // startup.
       ExpectSqlPanic(con, Name(Op::Tables),

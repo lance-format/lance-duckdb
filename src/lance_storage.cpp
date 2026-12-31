@@ -1475,6 +1475,8 @@ public:
   string PrepareRestCreate(ClientContext &context, const Identifier &name,
                            const string &table_id, const string &token,
                            const string &key, bool replace) {
+    ValidateLanceRestNamespaceStrings(rest_ns->endpoint, table_id, token, key,
+                                      rest_ns->delimiter, rest_ns->headers_tsv);
     auto cache_key = LanceBuildNamespaceDatasetCacheKey(
         context, rest_ns->endpoint, table_id, token, key, rest_ns->delimiter,
         rest_ns->headers_tsv);
@@ -2551,10 +2553,6 @@ public:
                                    state->delimiter, discovered,
                                    state->table_id);
 
-          ValidateLanceRestNamespaceStrings(
-              state->endpoint, state->table_id, bearer_token, api_key,
-              state->delimiter, state->headers_tsv);
-
           state->cache_key = target_schema.PrepareRestCreate(
               context, Identifier(state->table_name), state->table_id,
               bearer_token, api_key, state->writer_mode == "overwrite");
@@ -3146,6 +3144,11 @@ void ValidateLanceCatalogDDL(ClientContext &context, LogicalOperator &plan) {
           }
           case CatalogType::TABLE_ENTRY: {
             auto &table_info = entry->Cast<CreateTableInfo>();
+            if (!IsLanceDirectoryCatalog(*catalog)) {
+              ValidateLanceFfiString(
+                  table_info.GetTableName().GetIdentifierName(),
+                  "Lance namespace identifier");
+            }
             if (!table_info.constraints.empty()) {
               throw NotImplementedException(
                   "Lance CREATE TABLE does not support constraints");
