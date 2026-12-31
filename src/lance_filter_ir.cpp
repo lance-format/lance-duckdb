@@ -242,6 +242,52 @@ static bool RegexHasUnicodeSensitiveClass(const string &pattern) {
   return false;
 }
 
+// Inside a character class, RE2 takes `[` literally unless it starts a POSIX
+// class such as `[:alpha:]`. The Rust regex engine starts a nested class. After
+// a leading `]`, RE2 reads `-` as a range and the Rust engine as a literal.
+static bool RegexHasAmbiguousClass(const string &pattern) {
+  bool in_class = false;
+  for (idx_t i = 0; i < pattern.size(); i++) {
+    if (pattern[i] == '\\') {
+      i++;
+    } else if (!in_class) {
+      if (pattern[i] != '[') {
+        continue;
+      }
+      in_class = true;
+      if (i + 1 < pattern.size() && pattern[i + 1] == '^') {
+        i++;
+      }
+      // A leading `]` is a literal.
+      if (i + 1 < pattern.size() && pattern[i + 1] == ']') {
+        i++;
+        if (i + 1 < pattern.size() && pattern[i + 1] == '-') {
+          return true;
+        }
+      }
+    } else if (pattern[i] == ']') {
+      in_class = false;
+    } else if (pattern[i] == '[') {
+      auto end = i + 1;
+      if (end >= pattern.size() || pattern[end++] != ':') {
+        return true;
+      }
+      if (end < pattern.size() && pattern[end] == '^') {
+        end++;
+      }
+      while (end < pattern.size() &&
+             StringUtil::CharacterIsAlpha(pattern[end])) {
+        end++;
+      }
+      if (pattern.compare(end, 2, ":]") != 0) {
+        return true;
+      }
+      i = end + 1;
+    }
+  }
+  return false;
+}
+
 // Arrow treats an unmatched trailing escape as a literal. DuckDB throws
 // only if matching reaches it, so leave the predicate to DuckDB in that case.
 static bool HasDanglingLikeEscape(const string &pattern, char escape) {
@@ -1111,6 +1157,7 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
       if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
                                         pattern_value) ||
           RegexHasUnicodeSensitiveClass(pattern_value) ||
+          RegexHasAmbiguousClass(pattern_value) ||
           pattern_value.find("&&") != string::npos ||
           pattern_value.find("--") != string::npos ||
           pattern_value.find("~~") != string::npos) {
