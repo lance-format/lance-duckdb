@@ -84,6 +84,7 @@ static LanceWriteBindData LanceWriteBind(ClientContext &context,
                                          const CopyInfo &info,
                                          const vector<Identifier> &names,
                                          const vector<LogicalType> &sql_types) {
+  ValidateLanceFfiString(info.file_path, "Lance dataset path");
   LanceWriteBindData bind_data;
   for (const auto &name : names) {
     bind_data.names.push_back(name.GetIdentifierName());
@@ -116,6 +117,9 @@ static LanceWriteBindData LanceWriteBind(ClientContext &context,
           value.CastAs(context, LogicalType::VARCHAR).GetValue<string>();
       if (bind_data.data_storage_version.empty()) {
         throw BinderException("data_storage_version cannot be empty");
+      }
+      if (bind_data.data_storage_version.find('\0') != string::npos) {
+        throw BinderException("data_storage_version cannot contain a NUL byte");
       }
     } else if (key == "enable_stable_row_ids") {
       bind_data.enable_stable_row_ids =

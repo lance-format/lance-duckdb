@@ -570,6 +570,8 @@ shared_ptr<LanceDatasetCacheEntry> LanceGetOrOpenDatasetEntryInNamespace(
     ClientContext &context, const string &endpoint, const string &table_id,
     const string &bearer_token, const string &api_key, const string &delimiter,
     const string &headers_tsv, string &out_display_uri, bool *out_cache_hit) {
+  ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                    delimiter, headers_tsv);
   auto cache_key = LanceBuildNamespaceDatasetCacheKey(
       context, endpoint, table_id, bearer_token, api_key, delimiter,
       headers_tsv);

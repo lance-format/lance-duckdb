@@ -220,6 +220,8 @@ static vector<string>
 ListRestNamespaceTables(const string &endpoint, const string &namespace_id,
                         const string &bearer_token, const string &api_key,
                         const string &delimiter, const string &headers_tsv) {
+  ValidateLanceRestNamespaceStrings(endpoint, namespace_id, bearer_token,
+                                    api_key, delimiter, headers_tsv);
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
   const char *api_key_ptr = api_key.empty() ? nullptr : api_key.c_str();
@@ -558,6 +560,8 @@ public:
     string bearer_token;
     string api_key;
     ResolveAuth(context, bearer_token, api_key);
+    ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                      delimiter, headers_tsv);
 
     const char *schema_ptr = nullptr;
     auto rc = lance_namespace_describe_table_with_schema(
@@ -614,6 +618,8 @@ public:
     auto table_id = AppendRestNamespaceId(namespace_id, entry_name, delimiter);
     string bearer_token, api_key;
     ResolveAuth(context, bearer_token, api_key);
+    ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                      delimiter, headers_tsv);
     std::unique_ptr<const char, decltype(&lance_free_string)> identity(
         lance_namespace_request_identity(
             endpoint.c_str(), table_id.c_str(), bearer_token.c_str(),
@@ -731,7 +737,8 @@ static bool IsSafeDatasetTableName(const string &name) {
   if (name == "." || name == "..") {
     return false;
   }
-  if (name.find('/') != string::npos || name.find('\\') != string::npos) {
+  if (name.find('/') != string::npos || name.find('\\') != string::npos ||
+      name.find('\0') != string::npos) {
     return false;
   }
   return true;
@@ -777,6 +784,10 @@ GetCreateTableDataStorageVersionOption(const CreateTableInfo &create_info) {
   StringUtil::Trim(value);
   if (value.empty()) {
     throw BinderException("data_storage_version option cannot be empty");
+  }
+  if (value.find('\0') != string::npos) {
+    throw BinderException(
+        "data_storage_version option cannot contain a NUL byte");
   }
   return value;
 }
@@ -1953,6 +1964,9 @@ public:
     string bearer_token;
     string api_key;
     ns->ResolveAuth(context, bearer_token, api_key);
+    ValidateLanceRestNamespaceStrings(ns->endpoint, ns->namespace_id,
+                                      bearer_token, api_key, ns->delimiter,
+                                      ns->headers_tsv);
     LanceStringList result = {};
     auto rc = lance_namespace_list_namespaces(
         ns->endpoint.c_str(), ns->namespace_id.c_str(), bearer_token.c_str(),
@@ -2185,6 +2199,12 @@ public:
     schema_generator->EnsureLoaded(context);
     auto child =
         schema_generator->ChildConfig(info.SchemaName().GetIdentifierName());
+    string bearer_token;
+    string api_key;
+    child->ResolveAuth(context, bearer_token, api_key);
+    ValidateLanceRestNamespaceStrings(child->endpoint, child->namespace_id,
+                                      bearer_token, api_key, child->delimiter,
+                                      child->headers_tsv);
     auto entry = make_uniq<LanceSchemaEntry>(*this, info, nullptr, child);
     auto *created = entry.get();
     LogicalDependencyList dependencies;
@@ -2193,9 +2213,6 @@ public:
       (void)info.ShouldReplaceOnConflict();
       return nullptr;
     }
-    string bearer_token;
-    string api_key;
-    child->ResolveAuth(context, bearer_token, api_key);
     auto rc = lance_namespace_create_namespace(
         child->endpoint.c_str(), child->namespace_id.c_str(),
         bearer_token.c_str(), api_key.c_str(), child->delimiter.c_str(),
@@ -2255,6 +2272,12 @@ public:
     }
     const auto name = schema->name;
     auto child = schema_generator->ChildConfig(name.GetIdentifierName());
+    string bearer_token;
+    string api_key;
+    child->ResolveAuth(context, bearer_token, api_key);
+    ValidateLanceRestNamespaceStrings(child->endpoint, child->namespace_id,
+                                      bearer_token, api_key, child->delimiter,
+                                      child->headers_tsv);
     auto keys = lance_schema->CachedDatasetKeys(context);
     if (!GetSchemaCatalogSet().DropEntry(transaction, name, info.cascade,
                                          info.allow_drop_internal)) {
@@ -2263,9 +2286,6 @@ public:
       }
       return;
     }
-    string bearer_token;
-    string api_key;
-    child->ResolveAuth(context, bearer_token, api_key);
     auto rc = lance_namespace_drop_namespace(
         child->endpoint.c_str(), child->namespace_id.c_str(),
         bearer_token.c_str(), api_key.c_str(), child->delimiter.c_str(),
@@ -2514,6 +2534,10 @@ public:
           FindRestNamespaceTableId(state->namespace_id, state->table_name,
                                    state->delimiter, discovered,
                                    state->table_id);
+
+          ValidateLanceRestNamespaceStrings(
+              state->endpoint, state->table_id, bearer_token, api_key,
+              state->delimiter, state->headers_tsv);
 
           state->cache_key = target_schema.PrepareRestCreate(
               context, Identifier(state->table_name), state->table_id,
@@ -2872,6 +2896,9 @@ LanceStorageAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
     }
     ResolveLanceNamespaceAuthOverrides(info.options, bearer_token_override,
                                        api_key_override);
+    ValidateLanceRestNamespaceStrings(endpoint, namespace_id,
+                                      bearer_token_override, api_key_override,
+                                      delimiter, headers_tsv);
     rest_ns = make_shared_ptr<LanceRestNamespaceConfig>();
     rest_ns->endpoint = endpoint;
     rest_ns->namespace_id = namespace_id;

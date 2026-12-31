@@ -1,0 +1,231 @@
+# name: test/sql/path_embedded_nul.test
+# description: Reject embedded NUL bytes in dataset paths, resolver targets, and storage/namespace options
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT 1 AS id, 'original'::VARCHAR AS note)
+TO '{TEST_DIR}/victim.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+ATTACH '{TEST_DIR}' AS nul_ns (TYPE LANCE);
+
+# Direct scan and replacement scan reject embedded NUL bytes before C-string FFI.
+statement error
+SELECT * FROM __lance_scan('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+Lance dataset path cannot contain a NUL byte
+
+statement error
+SELECT * FROM query('SELECT * FROM ''{TEST_DIR}/victim.lance' || chr(0) || '/ignored.lance''');
+----
+Lance dataset path cannot contain a NUL byte
+
+# Resolver-backed table functions reject embedded NUL bytes for both path and table spellings.
+statement error
+SELECT * FROM lance_versions('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_versions('nul_ns.main.victim' || chr(0) || 'extra');
+----
+cannot contain a NUL byte
+
+# Preserve existing branch-specific dataset validation message.
+statement error
+SELECT * FROM lance_versions('{TEST_DIR}/victim.lance' || chr(0) || '/ignored', branch := 'main');
+----
+Invalid dataset name
+
+statement error
+SELECT * FROM lance_tags('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_tags('nul_ns.main.victim' || chr(0) || 'extra');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_branches('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_branches('nul_ns.main.victim' || chr(0) || 'extra');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_config('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM lance_config('nul_ns.main.victim' || chr(0) || 'extra');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('{TEST_DIR}/victim.lance' || chr(0) || '/ignored');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup(
+  '{TEST_DIR}/victim.lance' || chr(0) || '/ignored',
+  '{"interval":7,"older_than":"1d"}'
+);
+----
+cannot contain a NUL byte
+
+# COPY TO must reject embedded NUL in path or data_storage_version at bind time
+# and never overwrite the prefix dataset or create a new one.
+statement error
+COPY (SELECT 999 AS id, 'pwned'::VARCHAR AS note)
+TO ('{TEST_DIR}/victim.lance' || chr(0) || '/ignored') (FORMAT lance, mode 'overwrite');
+----
+Lance dataset path cannot contain a NUL byte
+
+statement error
+COPY (SELECT 999 AS id, 'pwned'::VARCHAR AS note WHERE false)
+TO ('{TEST_DIR}/victim.lance' || chr(0) || '/ignored') (FORMAT lance, mode 'overwrite');
+----
+Lance dataset path cannot contain a NUL byte
+
+statement error
+COPY (SELECT 999 AS id, 'pwned'::VARCHAR AS note)
+TO '{TEST_DIR}/ver_nul.lance' (FORMAT lance, mode 'overwrite', data_storage_version ('2.2' || chr(0) || 'garbage'));
+----
+data_storage_version cannot contain a NUL byte
+
+statement error
+SELECT * FROM '{TEST_DIR}/ver_nul.lance';
+----
+Failed to open Lance dataset
+
+# Directory and REST ATTACH reject embedded NUL bytes eagerly without attaching.
+statement error
+ATTACH ('{TEST_DIR}' || chr(0) || '/ignored') AS bad_dir_ns (TYPE LANCE);
+----
+Lance directory path cannot contain a NUL byte
+
+statement error
+ATTACH ('ns' || chr(0) || 'x') AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1');
+----
+Lance namespace identifier cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT ('http://127.0.0.1:1' || chr(0) || '/evil'));
+----
+Lance namespace endpoint cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1', DELIMITER ('$' || chr(0)));
+----
+Lance namespace delimiter cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1', BEARER_TOKEN ('tok' || chr(0) || 'x'));
+----
+Lance namespace bearer_token cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1', API_KEY ('key' || chr(0) || 'x'));
+----
+Lance namespace api_key cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1', HEADER ('X-Test=val' || chr(0) || 'x'));
+----
+Lance namespace header cannot contain a NUL byte
+
+statement error
+ATTACH 'ns' AS bad_rest_ns (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1', HEADER ('X-Test' || chr(0) || 'k=val'));
+----
+Lance namespace header cannot contain a NUL byte
+
+query I
+SELECT count(*) FROM duckdb_databases()
+WHERE database_name IN ('bad_dir_ns', 'bad_rest_ns');
+----
+0
+
+# Secret-supplied storage options (both value and map key) with embedded NUL
+# bytes are rejected before crossing the C-string FFI boundary.
+statement ok
+CREATE SECRET nul_storage_val_secret (
+  TYPE LANCE,
+  PROVIDER config,
+  SCOPE 's3://nul-secret-val-bucket/',
+  ACCESS_KEY_ID ('ak' || chr(0) || 'extra'),
+  SECRET_ACCESS_KEY 'sk',
+  REGION 'us-east-1',
+  ENDPOINT 'http://127.0.0.1:1',
+  ALLOW_HTTP true,
+  CLIENT_MAX_RETRIES '0'
+);
+
+statement error
+SELECT * FROM __lance_scan('s3://nul-secret-val-bucket/docs.lance');
+----
+Lance storage option cannot contain a NUL byte
+
+statement ok
+DROP SECRET nul_storage_val_secret;
+
+statement ok
+CREATE SECRET nul_storage_key_secret (
+  TYPE LANCE,
+  PROVIDER config,
+  SCOPE 's3://nul-secret-key-bucket/',
+  STORAGE_OPTIONS MAP {('opt' || chr(0) || 'key'): 'val'}
+);
+
+statement error
+SELECT * FROM __lance_scan('s3://nul-secret-key-bucket/docs.lance');
+----
+Lance storage option cannot contain a NUL byte
+
+statement ok
+DROP SECRET nul_storage_key_secret;
+
+# REST namespace table lookups reject embedded NUL bytes in table identifiers
+# before issuing any remote request.
+statement ok
+ATTACH 'ns' AS nul_rest_tbl (TYPE LANCE, ENDPOINT 'http://127.0.0.1:1');
+
+statement error
+SELECT * FROM query('SELECT * FROM nul_rest_tbl.main."t' || chr(0) || 'evil"');
+----
+Lance namespace identifier cannot contain a NUL byte
+
+statement error
+SELECT * FROM query('SELECT * FROM nul_rest_tbl.main."t' || chr(0) || 'evil" AT (VERSION => 1)');
+----
+Lance namespace identifier cannot contain a NUL byte
+
+statement ok
+DETACH nul_rest_tbl;
+
+# Confirm the existing dataset, its version history, and its config are untouched.
+query IT
+SELECT id, note FROM '{TEST_DIR}/victim.lance';
+----
+1	original
+
+query I
+SELECT version FROM lance_versions('{TEST_DIR}/victim.lance') ORDER BY version;
+----
+1
+
+query TT
+SHOW MAINTENANCE ON '{TEST_DIR}/victim.lance';
+----
+enabled	false
+
+statement ok
+DETACH nul_ns;

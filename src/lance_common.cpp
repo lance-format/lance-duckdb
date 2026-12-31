@@ -146,11 +146,31 @@ vector<string> LanceConsumeStringList(LanceStringList &list) {
   return result;
 }
 
+void ValidateLanceFfiString(const string &value, const char *label) {
+  if (value.find('\0') != string::npos) {
+    throw InvalidInputException("%s cannot contain a NUL byte", label);
+  }
+}
+
+void ValidateLanceRestNamespaceStrings(
+    const string &endpoint, const string &identifier,
+    const string &bearer_token, const string &api_key, const string &delimiter,
+    const string &headers_tsv, const string &expected_managed_uri) {
+  ValidateLanceFfiString(endpoint, "Lance namespace endpoint");
+  ValidateLanceFfiString(identifier, "Lance namespace identifier");
+  ValidateLanceFfiString(bearer_token, "Lance namespace bearer_token");
+  ValidateLanceFfiString(api_key, "Lance namespace api_key");
+  ValidateLanceFfiString(delimiter, "Lance namespace delimiter");
+  ValidateLanceFfiString(headers_tsv, "Lance namespace header");
+  ValidateLanceFfiString(expected_managed_uri, "Lance namespace URI");
+}
+
 static void BuildStringPointerArray(const vector<string> &values,
                                     vector<const char *> &out_ptrs) {
   out_ptrs.clear();
   out_ptrs.reserve(values.size());
   for (auto &value : values) {
+    ValidateLanceFfiString(value, "Lance column name");
     out_ptrs.push_back(value.c_str());
   }
 }
@@ -166,6 +186,7 @@ void FillLanceNamespaceQueryConfig(
   static constexpr uint8_t NAMESPACE_KIND_REST = 1;
 
   out_config = {};
+  ValidateLanceFfiString(cfg.table_id, "Lance table name");
   out_config.table_id = cfg.table_id.c_str();
   out_config.k = k;
   out_config.prefilter = prefilter ? 1 : 0;
@@ -178,6 +199,7 @@ void FillLanceNamespaceQueryConfig(
   out_config.columns_len = column_ptrs.size();
 
   if (cfg.IsDirectory()) {
+    ValidateLanceFfiString(cfg.root, "Lance directory path");
     out_config.namespace_kind = NAMESPACE_KIND_DIRECTORY;
     out_config.root = cfg.root.c_str();
     BuildStorageOptionPointerArrays(cfg.option_keys, cfg.option_values,
@@ -191,12 +213,6 @@ void FillLanceNamespaceQueryConfig(
   }
 
   out_config.namespace_kind = NAMESPACE_KIND_REST;
-  out_config.endpoint = cfg.endpoint.c_str();
-  out_config.delimiter =
-      cfg.delimiter.empty() ? nullptr : cfg.delimiter.c_str();
-  out_config.headers_tsv =
-      cfg.headers_tsv.empty() ? nullptr : cfg.headers_tsv.c_str();
-
   unordered_map<string, Value> overrides;
   if (!cfg.bearer_token_override.empty()) {
     overrides["bearer_token"] = Value(cfg.bearer_token_override);
@@ -206,6 +222,13 @@ void FillLanceNamespaceQueryConfig(
   }
   ResolveLanceNamespaceAuth(context, cfg.endpoint, overrides, bearer_token,
                             api_key);
+  ValidateLanceRestNamespaceStrings(cfg.endpoint, cfg.table_id, bearer_token,
+                                    api_key, cfg.delimiter, cfg.headers_tsv);
+  out_config.endpoint = cfg.endpoint.c_str();
+  out_config.delimiter =
+      cfg.delimiter.empty() ? nullptr : cfg.delimiter.c_str();
+  out_config.headers_tsv =
+      cfg.headers_tsv.empty() ? nullptr : cfg.headers_tsv.c_str();
   out_config.bearer_token =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
   out_config.api_key = api_key.empty() ? nullptr : api_key.c_str();
@@ -331,6 +354,8 @@ void ResolveLanceNamespaceAuth(ClientContext &context, const string &endpoint,
   FillLanceNamespaceAuthFromSecrets(context, endpoint, out_bearer_token,
                                     out_api_key);
   ResolveLanceNamespaceAuthOverrides(options, out_bearer_token, out_api_key);
+  ValidateLanceFfiString(out_bearer_token, "Lance namespace bearer_token");
+  ValidateLanceFfiString(out_api_key, "Lance namespace api_key");
 }
 
 void ResolveLanceNamespaceAuth(ClientContext &context, const string &endpoint,
@@ -350,6 +375,8 @@ void ResolveLanceNamespaceAuth(ClientContext &context, const string &endpoint,
   if (key_it != options.end()) {
     ApplyAuthOverrideValue(key_it->second, out_api_key);
   }
+  ValidateLanceFfiString(out_bearer_token, "Lance namespace bearer_token");
+  ValidateLanceFfiString(out_api_key, "Lance namespace api_key");
 }
 
 void ResolveLanceNamespaceAuthOverrides(
@@ -374,6 +401,7 @@ void ResolveLanceNamespaceAuthOverrides(
 void ResolveLanceStorageOptions(ClientContext &context, const string &path,
                                 string &out_open_path, vector<string> &out_keys,
                                 vector<string> &out_values) {
+  ValidateLanceFfiString(path, "Lance dataset path");
   out_open_path = path;
   out_keys.clear();
   out_values.clear();
@@ -388,6 +416,7 @@ void ResolveLanceDirectoryStorageOptions(ClientContext &context,
                                          string &out_open_path,
                                          vector<string> &out_option_keys,
                                          vector<string> &out_option_values) {
+  ValidateLanceFfiString(path, "Lance directory path");
   out_open_path = LanceNormalizeS3Scheme(path);
   out_option_keys.clear();
   out_option_values.clear();
@@ -417,6 +446,8 @@ void BuildStorageOptionPointerArrays(const vector<string> &option_keys,
   out_key_ptrs.reserve(option_keys.size());
   out_value_ptrs.reserve(option_values.size());
   for (idx_t i = 0; i < option_keys.size(); i++) {
+    ValidateLanceFfiString(option_keys[i], "Lance storage option");
+    ValidateLanceFfiString(option_values[i], "Lance storage option");
     out_key_ptrs.push_back(option_keys[i].c_str());
     out_value_ptrs.push_back(option_values[i].c_str());
   }
@@ -428,6 +459,8 @@ bool TryLanceNamespaceListTables(
     const string &headers_tsv, vector<string> &out_tables, string &out_error) {
   out_tables.clear();
   out_error.clear();
+  ValidateLanceRestNamespaceStrings(endpoint, namespace_id, bearer_token,
+                                    api_key, delimiter, headers_tsv);
 
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -481,6 +514,9 @@ bool TryLanceNamespaceDescribeTable(
   out_option_keys.clear();
   out_option_values.clear();
   out_error.clear();
+  ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                    delimiter, headers_tsv,
+                                    expected_managed_uri);
 
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -519,6 +555,8 @@ bool TryLanceNamespaceDropTable(ClientContext &context, const string &endpoint,
                                 string &out_error) {
   (void)context;
   out_error.clear();
+  ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                    delimiter, headers_tsv);
 
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
@@ -589,6 +627,8 @@ LanceOpenDatasetInNamespace(ClientContext &context, const string &endpoint,
                             const string &headers_tsv, string &out_table_uri,
                             optional_idx version, const char *tag) {
   out_table_uri.clear();
+  ValidateLanceRestNamespaceStrings(endpoint, table_id, bearer_token, api_key,
+                                    delimiter, headers_tsv);
   const char *bearer_ptr =
       bearer_token.empty() ? nullptr : bearer_token.c_str();
   const char *api_key_ptr = api_key.empty() ? nullptr : api_key.c_str();
@@ -701,6 +741,8 @@ bool TryLanceListManagedTableTags(ClientContext &context,
       config.bearer_token_override, config.api_key_override);
   string token, key;
   ResolveLanceNamespaceAuth(context, config.endpoint, overrides, token, key);
+  ValidateLanceRestNamespaceStrings(config.endpoint, config.table_id, token,
+                                    key, config.delimiter, config.headers_tsv);
   std::unique_ptr<void, decltype(&lance_close_session)> session(
       LanceCreateSourceSession(context, LanceCreateSourceResolver(context)),
       lance_close_session);
@@ -723,6 +765,8 @@ void *LanceOpenDirectoryDataset(void *session, const string &root,
                                 const vector<string> &option_values,
                                 string &out_table_uri, uint64_t version) {
   out_table_uri.clear();
+  ValidateLanceFfiString(root, "Lance directory path");
+  ValidateLanceFfiString(table_id, "Lance table name");
 
   vector<const char *> key_ptrs;
   vector<const char *> value_ptrs;

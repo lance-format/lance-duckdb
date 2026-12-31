@@ -71,6 +71,12 @@ idx_t LanceParseNumericVersion(const Value &value, const char *selector);
 void *LanceOpenDatasetAtVersion(ClientContext &context, const string &path,
                                 const optional_idx &version);
 
+void ValidateLanceFfiString(const string &value, const char *label);
+void ValidateLanceRestNamespaceStrings(
+    const string &endpoint, const string &identifier,
+    const string &bearer_token, const string &api_key, const string &delimiter,
+    const string &headers_tsv, const string &expected_managed_uri = {});
+
 string LanceNormalizeS3Scheme(const string &path);
 void LanceFillStorageOptionsFromSecrets(ClientContext &context,
                                         const string &path,
