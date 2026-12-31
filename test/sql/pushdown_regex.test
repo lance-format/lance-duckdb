@@ -51,12 +51,45 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM '{TEST_DIR}/regex_pushdown.l
 ----
 analyzed_plan	<REGEX>:[\s\S]*"Lance Filter Pushdown Fallbacks": "[1-9][0-9]*"[\s\S]*
 
+# Rust regex starts a nested class at a `[` in a character class. RE2 reads it as
+# a literal, so '[o[k]]k' matches ']k' after one of o, [ and k.
+statement ok
+CREATE TEMP TABLE nested AS SELECT * FROM (VALUES ('ok'), ('kk'), ('o]k'), ('[]k'), ('[k'), ('o'), (NULL)) t(s);
+
+statement ok
+COPY nested TO '{TEST_DIR}/regex_nested_class.lance' (FORMAT lance, mode 'overwrite');
+
+foreach table nested '{TEST_DIR}/regex_nested_class.lance'
+
+query IIII nosort nested_class
+SELECT (SELECT count(*) FROM {table} WHERE regexp_full_match(s, '[o[k]]k')),
+       (SELECT count(*) FROM {table} WHERE NOT regexp_full_match(s, '[o[k]]k')),
+       (SELECT count(*) FROM {table} WHERE NOT regexp_matches(s, '^[^a[k]]')),
+       (SELECT count(*) FROM {table} WHERE NOT regexp_matches(s, '[]o[k]]k'));
+
+endloop
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/regex_nested_class.lance' WHERE NOT regexp_full_match(s, '[o[k]]k');
+----
+4
+
+# Patterns without a nested class are still pushed.
+foreach pattern [[:alpha:]]k [[:^alpha:]_]k [ok][k] [\[o]k \[[ok]
+
+query II
+EXPLAIN (FORMAT JSON) SELECT count(*) FROM '{TEST_DIR}/regex_nested_class.lance' WHERE regexp_matches(s, '{pattern}');
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Filter IR Bytes \(Bind\)": "[1-9][0-9]*"[\s\S]*
+
+endloop
+
 # Rust regex recognizes set operations in character classes that RE2 does not.
 # Each pattern matches a, b and the third value in DuckDB.
 statement ok
 ATTACH '{TEST_DIR}/regex_pushdown_update' AS ns (TYPE LANCE);
 
-foreach pattern,third [a&&b],& [[:alpha:]&&b],& []a&&b],& [a-z--b],- [ab~~bc],~
+foreach pattern,third [a&&b],& [[:alpha:]&&b],& []a&&b],& [a-z--b],- [ab~~bc],~ [a[b],[ [[:alpha:][],[
 
 statement ok
 CREATE TABLE ns.main.regex_values AS SELECT * FROM (VALUES
