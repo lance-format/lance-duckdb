@@ -104,6 +104,128 @@ vec_cosine_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
 statement ok
 ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
 
+# Native syntax must stop before the DuckDB-specific index scan binder.
+query I
+SELECT max(version) FROM lance_versions('ns.main.index_ddl_base');
+----
+2
+
+statement error
+CREATE INDEX native_idx ON ns.main.index_ddl_base USING BTREE (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables. For non-unique indexes, use CREATE INDEX name ON table (column) USING type
+
+statement error
+CREATE INDEX native_default ON ns.main.index_ddl_base (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement error
+CREATE UNIQUE INDEX native_unique ON ns.main.index_ddl_base (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables. For non-unique indexes, use CREATE INDEX name ON table (column) USING type
+
+statement error
+CREATE INDEX IF NOT EXISTS native_art ON ns.main.index_ddl_base USING ART (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement error
+CREATE INDEX native_expr ON ns.main.index_ddl_base ((id + 1));
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement error
+ALTER TABLE ns.main.index_ddl_base ADD PRIMARY KEY (label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement error
+ALTER TABLE ns.main.index_ddl_base ADD PRIMARY KEY (id, label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement error
+ALTER TABLE ns.main.index_ddl_base ADD UNIQUE (label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement error
+ALTER TABLE ns.main.index_ddl_base ADD CONSTRAINT uq UNIQUE (label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement error
+EXPLAIN CREATE INDEX native_explain ON ns.main.index_ddl_base USING BTREE (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement error
+EXPLAIN ALTER TABLE ns.main.index_ddl_base ADD PRIMARY KEY (label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+CREATE INDEX native_readonly ON ns.main.index_ddl_base (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement ok
+ROLLBACK;
+
+statement ok
+USE ns;
+
+statement error
+CREATE INDEX native_unqual ON index_ddl_base (label);
+----
+Binder Error: Native CREATE INDEX is not supported on Lance tables
+
+statement error
+ALTER TABLE index_ddl_base ADD UNIQUE (label);
+----
+Binder Error: Adding PRIMARY KEY or UNIQUE constraints is not supported on Lance tables
+
+statement ok
+USE memory;
+
+query I
+SELECT max(version) FROM lance_versions('ns.main.index_ddl_base');
+----
+2
+
+query TTTIT
+SHOW INDEXES ON ns.main.index_ddl_base;
+----
+vec_idx	<REGEX>:.*	vec	2048	<REGEX>:.*
+
+# Check the native table path and the Lance table after the failed binds.
+statement ok
+CREATE TEMP TABLE local_index_table (id INTEGER);
+
+statement ok
+CREATE INDEX local_idx ON local_index_table USING ART (id);
+
+# Lance no longer registers a global BTREE index type on native DuckDB tables.
+statement error
+CREATE INDEX local_btree_idx ON local_index_table USING BTREE (id);
+----
+Binder Error: Unknown index type: BTREE
+
+statement ok
+CREATE TEMP TABLE local_key_table (id INTEGER);
+
+statement ok
+ALTER TABLE local_key_table ADD PRIMARY KEY (id);
+
+query I
+SELECT count(*) FROM ns.main.index_ddl_base;
+----
+2048
+
 # Same rule when the target is an attached-namespace table name, not a path.
 statement error
 CREATE INDEX bad_params_combo_native_idx ON ns.main.index_ddl_base (label)

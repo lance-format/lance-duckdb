@@ -2,21 +2,15 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
-#include "duckdb/common/enums/on_create_conflict.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/execution/index/index_type.hpp"
-#include "duckdb/execution/physical_operator.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/operator/logical_create_index.hpp"
 
 #include "lance_arrow_compat.hpp"
 #include "lance_common.hpp"
@@ -471,257 +465,6 @@ static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
                        });
 }
 
-// --- DuckDB CREATE INDEX integration (ON attached Lance tables) ---
-
-static bool ValueToBoolOrThrow(const Value &value, const string &key) {
-  if (value.IsNull()) {
-    throw BinderException("WITH " + key + " cannot be NULL");
-  }
-  switch (value.type().id()) {
-  case LogicalTypeId::BOOLEAN:
-    return value.GetValue<bool>();
-  case LogicalTypeId::TINYINT:
-    return value.GetValue<int8_t>() != 0;
-  case LogicalTypeId::SMALLINT:
-    return value.GetValue<int16_t>() != 0;
-  case LogicalTypeId::INTEGER:
-    return value.GetValue<int32_t>() != 0;
-  case LogicalTypeId::BIGINT:
-    return value.GetValue<int64_t>() != 0;
-  case LogicalTypeId::UTINYINT:
-    return value.GetValue<uint8_t>() != 0;
-  case LogicalTypeId::USMALLINT:
-    return value.GetValue<uint16_t>() != 0;
-  case LogicalTypeId::UINTEGER:
-    return value.GetValue<uint32_t>() != 0;
-  case LogicalTypeId::UBIGINT:
-    return value.GetValue<uint64_t>() != 0;
-  case LogicalTypeId::VARCHAR: {
-    auto v = StringUtil::Lower(value.GetValue<string>());
-    if (v == "true" || v == "1") {
-      return true;
-    }
-    if (v == "false" || v == "0") {
-      return false;
-    }
-    throw BinderException("WITH " + key + " must be a boolean");
-  }
-  default:
-    throw BinderException("WITH " + key + " must be a boolean");
-  }
-}
-
-static string ValueToStringOrThrow(const Value &value, const string &key) {
-  if (value.IsNull()) {
-    throw BinderException("WITH " + key + " cannot be NULL");
-  }
-  if (value.type().id() != LogicalTypeId::VARCHAR) {
-    throw BinderException("WITH " + key + " must be a string");
-  }
-  return value.GetValue<string>();
-}
-
-static void AppendJsonValue(string &json, const Value &value) {
-  if (value.IsNull()) {
-    json += "null";
-    return;
-  }
-  switch (value.type().id()) {
-  case LogicalTypeId::BOOLEAN:
-    json += value.GetValue<bool>() ? "true" : "false";
-    return;
-  case LogicalTypeId::TINYINT:
-  case LogicalTypeId::SMALLINT:
-  case LogicalTypeId::INTEGER:
-  case LogicalTypeId::BIGINT:
-  case LogicalTypeId::UTINYINT:
-  case LogicalTypeId::USMALLINT:
-  case LogicalTypeId::UINTEGER:
-  case LogicalTypeId::UBIGINT:
-  case LogicalTypeId::FLOAT:
-  case LogicalTypeId::DOUBLE:
-  case LogicalTypeId::DECIMAL:
-    json += value.ToString();
-    return;
-  case LogicalTypeId::VARCHAR: {
-    json += "\"";
-    json += EscapeLegacyLanceJsonString(value.GetValue<string>());
-    json += "\"";
-    return;
-  }
-  default:
-    json += "\"";
-    json += EscapeLegacyLanceJsonString(value.ToString());
-    json += "\"";
-    return;
-  }
-}
-
-static void BuildLanceParamsJsonFromDuckdbWithOptions(
-    const case_insensitive_map_t<Value> &options, bool &out_replace,
-    bool &out_train, string &out_params_json) {
-  out_replace = false;
-  out_train = true;
-  out_params_json.clear();
-
-  bool has_raw_params_json = false;
-  string raw_params_json;
-  vector<pair<string, Value>> passthrough;
-  passthrough.reserve(options.size());
-
-  for (auto &kv : options) {
-    auto key_lower = StringUtil::Lower(kv.first);
-    if (key_lower == "replace") {
-      out_replace = ValueToBoolOrThrow(kv.second, "replace");
-      continue;
-    }
-    if (key_lower == "train") {
-      out_train = ValueToBoolOrThrow(kv.second, "train");
-      continue;
-    }
-    if (key_lower == "retrain") {
-      throw BinderException("CREATE INDEX does not accept retrain");
-    }
-    if (key_lower == "params") {
-      raw_params_json = ValueToStringOrThrow(kv.second, "params");
-      has_raw_params_json = true;
-      continue;
-    }
-    passthrough.emplace_back(key_lower, kv.second);
-  }
-
-  if (has_raw_params_json) {
-    // Mirror the SQL-string path: a raw `params` JSON is authoritative, so a
-    // sibling option would be silently dropped. Reject rather than mislead.
-    if (!passthrough.empty()) {
-      throw BinderException(
-          "WITH params cannot be combined with other index options");
-    }
-    out_params_json = raw_params_json;
-    return;
-  }
-
-  if (passthrough.empty()) {
-    out_params_json.clear();
-    return;
-  }
-
-  string json = "{";
-  bool first = true;
-  for (auto &kv : passthrough) {
-    if (!first) {
-      json += ",";
-    }
-    first = false;
-    json += "\"";
-    json += EscapeLegacyLanceJsonString(kv.first);
-    json += "\":";
-    AppendJsonValue(json, kv.second);
-  }
-  json += "}";
-  if (json == "{}") {
-    out_params_json.clear();
-  } else {
-    out_params_json = std::move(json);
-  }
-}
-
-class PhysicalLanceCreateIndex final : public PhysicalOperator {
-public:
-  static constexpr const PhysicalOperatorType TYPE =
-      PhysicalOperatorType::EXTENSION;
-
-  PhysicalLanceCreateIndex(PhysicalPlan &physical_plan,
-                           vector<LogicalType> types, LanceTableEntry &table_p,
-                           string index_name_p, string column_p,
-                           string index_type_p, string params_json_p,
-                           bool replace_p, bool train_p, bool if_clause_p,
-                           idx_t estimated_cardinality)
-      : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION,
-                         std::move(types), estimated_cardinality),
-        table(table_p), index_name(std::move(index_name_p)),
-        column(std::move(column_p)), index_type(std::move(index_type_p)),
-        params_json(std::move(params_json_p)), replace(replace_p),
-        train(train_p), if_clause(if_clause_p) {}
-
-  SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &,
-                                   OperatorSourceInput &input) const override {
-    (void)input;
-    CreateLanceIndex(context.client, &table, string(), index_name, column,
-                     index_type, params_json, replace, train, if_clause);
-    return SourceResultType::FINISHED;
-  }
-
-  bool IsSource() const override { return true; }
-
-private:
-  LanceTableEntry &table;
-  string index_name;
-  string column;
-  string index_type;
-  string params_json;
-  bool replace;
-  bool train;
-  bool if_clause;
-};
-
-static string GetSingleColumnNameOrThrow(const CreateIndexInfo &info,
-                                         const TableCatalogEntry &table) {
-  if (info.parsed_expressions.size() != 1) {
-    throw NotImplementedException(
-        "Lance CREATE INDEX currently supports a single column");
-  }
-  auto &expr = *info.parsed_expressions[0];
-  if (expr.GetExpressionType() != ExpressionType::COLUMN_REF) {
-    throw NotImplementedException(
-        "Lance CREATE INDEX currently supports a single column");
-  }
-  auto &col_ref = expr.Cast<ColumnRefExpression>();
-  if (col_ref.ColumnNames().empty()) {
-    throw InternalException("column ref has no column names");
-  }
-  vector<string> table_qualifier = {
-      table.catalog.GetName().GetIdentifierName(),
-      table.ParentSchema().name.GetIdentifierName(),
-      table.name.GetIdentifierName()};
-  vector<string> column_names;
-  column_names.reserve(col_ref.ColumnNames().size());
-  for (const auto &ident : col_ref.ColumnNames()) {
-    column_names.push_back(ident.GetIdentifierName());
-  }
-  auto field_path_segments =
-      StripMatchingColumnQualifier(column_names, table_qualifier);
-  return FormatLanceFieldPath(field_path_segments);
-}
-
-static PhysicalOperator &LanceBtreeCreatePlan(PlanIndexInput &input) {
-  auto &op = input.op;
-  auto &planner = input.planner;
-
-  auto *lance_table = dynamic_cast<LanceTableEntry *>(&op.table);
-  if (!lance_table) {
-    throw NotImplementedException(
-        "BTREE index type is only supported for Lance tables");
-  }
-
-  auto column = GetSingleColumnNameOrThrow(*op.info, *lance_table);
-  auto index_type = NormalizeLanceIndexType(op.info->index_type);
-
-  bool replace = false;
-  bool train = true;
-  string params_json;
-  BuildLanceParamsJsonFromDuckdbWithOptions(op.info->options, replace, train,
-                                            params_json);
-  // DuckDB's own IF NOT EXISTS early-out only sees INDEX_ENTRYs in its catalog,
-  // and Lance indexes are not registered there, so the clause must reach Rust.
-  auto if_clause = op.info->on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT;
-
-  return planner.Make<PhysicalLanceCreateIndex>(
-      op.types, *lance_table, op.info->GetIndexName().GetIdentifierName(),
-      std::move(column), std::move(index_type), std::move(params_json), replace,
-      train, if_clause, op.estimated_cardinality);
-}
-
 // --- Parser extension ---
 
 static ParserExtensionPlanResult
@@ -822,15 +565,6 @@ void RegisterLanceIndex(DBConfig &config, ExtensionLoader &loader) {
   extension.plan_function = LanceIndexPlan;
   extension.parser_info = make_shared_ptr<ParserExtensionInfo>();
   ParserExtension::Register(config, std::move(extension));
-
-  // Register DuckDB index types that should route to Lance index DDL when used
-  // on tables in ATTACH TYPE LANCE namespaces.
-  if (!config.GetIndexTypes().FindByName("BTREE")) {
-    IndexType btree;
-    btree.name = "BTREE";
-    btree.create_plan = LanceBtreeCreatePlan;
-    config.GetIndexTypes().RegisterIndexType(btree);
-  }
 }
 
 } // namespace duckdb
