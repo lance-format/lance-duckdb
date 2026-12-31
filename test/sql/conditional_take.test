@@ -322,6 +322,12 @@ EXPLAIN SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[o[k]]k'
 ----
 physical_plan	<!REGEX>:.*Lance Conditional Take.*
 
+# Nor must a pattern that the filter IR takes.
+query II
+EXPLAIN SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[fo]k')) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
 # The other conjunct still can.
 query II
 EXPLAIN SELECT count(body) FILTER (WHERE flag AND NOT regexp_full_match(status, '[o[k]]k')) FROM ct.main.wide;
@@ -353,20 +359,29 @@ SET lance_deferred_materialization = {pass};
 
 foreach table copy ct.main.wide
 
-query III nosort regex
-SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[o[k]]k')),
-       count(body) FILTER (WHERE flag AND NOT regexp_full_match(status, '[o[k]]k')),
-       count(body) FILTER (WHERE regexp_matches(status, '[o[k]]k') OR grp = 3)
-FROM {table};
+# One aggregate a query: the scan keeps the values that any of them needs, so
+# one could hide a wrong condition of another.
+query I nosort regex
+SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[o[k]]k')) FROM {table};
+
+query I nosort regex_and
+SELECT count(body) FILTER (WHERE flag AND NOT regexp_full_match(status, '[o[k]]k')) FROM {table};
+
+query I nosort regex_or
+SELECT count(body) FILTER (WHERE regexp_matches(status, '[o[k]]k') OR grp = 3) FROM {table};
 
 endloop
 
 foreach table nested_guard_copy ct.main.nested_guard
 
-query III nosort nested_guard
-SELECT count(body) FILTER (WHERE meta.a IS NOT NULL), count(body) FILTER (WHERE id < 9 AND meta.a IS NOT NULL),
-       count(body) FILTER (WHERE meta.a.a IS NULL)
-FROM {table};
+query I nosort nested_guard
+SELECT count(body) FILTER (WHERE meta.a IS NOT NULL) FROM {table};
+
+query I nosort nested_guard_and
+SELECT count(body) FILTER (WHERE id < 9 AND meta.a IS NOT NULL) FROM {table};
+
+query I nosort nested_guard_leaf
+SELECT count(body) FILTER (WHERE meta.a.a IS NULL) FROM {table};
 
 query I nosort nested_guard_where
 SELECT count(*) FROM {table} WHERE id < 9 AND meta.a IS NOT NULL AND body IS NOT NULL;
