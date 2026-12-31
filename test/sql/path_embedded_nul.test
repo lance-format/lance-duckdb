@@ -159,11 +159,17 @@ COPY (SELECT 'source'::BLOB) TO '{TEST_DIR}/source.bin' (FORMAT BLOB);
 
 # Secret-supplied storage options (both value and map key) with embedded NUL
 # bytes are rejected before crossing the C-string FFI boundary.
+# Secret scopes match literal prefixes. Ingest uses a native path, while
+# reference reads can use a canonical file URL such as file:///C:/dir/source.bin.
 statement ok
 CREATE SECRET nul_storage_val_secret (
   TYPE LANCE,
   PROVIDER config,
-  SCOPE ['s3://nul-secret-val-bucket/', '{TEMP_DIR_ABSOLUTE}/source.bin'],
+  SCOPE [
+    's3://nul-secret-val-bucket/',
+    '{TEMP_DIR_ABSOLUTE}/source.bin',
+    replace('{TEMP_DIR_ABSOLUTE}/source.bin', '/', chr(92))
+  ],
   ACCESS_KEY_ID ('ak' || chr(0) || 'extra'),
   SECRET_ACCESS_KEY 'sk',
   REGION 'us-east-1',
@@ -191,7 +197,13 @@ statement ok
 CREATE SECRET nul_storage_key_secret (
   TYPE LANCE,
   PROVIDER config,
-  SCOPE ['s3://nul-secret-key-bucket/', 'file://{TEMP_DIR_ABSOLUTE}/source.bin', '{TEMP_DIR_ABSOLUTE}/source.bin'],
+  SCOPE [
+    's3://nul-secret-key-bucket/',
+    '{TEMP_DIR_ABSOLUTE}/source.bin',
+    replace('{TEMP_DIR_ABSOLUTE}/source.bin', '/', chr(92)),
+    'file://{TEMP_DIR_ABSOLUTE}/source.bin',
+    'file:///' || ltrim(replace(replace('{TEMP_DIR_ABSOLUTE}/source.bin', chr(92), '/'), ' ', '%20'), '/')
+  ],
   STORAGE_OPTIONS MAP {('opt' || chr(0) || 'key'): 'val'}
 );
 
