@@ -226,10 +226,76 @@ private:
     return result;
   }
 
+  // Whether Lance surely evaluates `expr` as DuckDB does. The filter IR also
+  // takes functions such as regexp_matches, whose engines differ in details. A
+  // row on which they disagree would lose its wide values.
+  static bool HasSameSemantics(const LogicalGet &get, const Expression &expr) {
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_CONSTANT:
+      return !expr.Cast<BoundConstantExpression>().GetValue().IsNull() &&
+             HasSameSemantics(expr.GetReturnType());
+    case ExpressionClass::BOUND_COLUMN_REF: {
+      auto &ref = expr.Cast<BoundColumnRefExpression>();
+      auto &column_ids = get.GetColumnIds();
+      // A column with children stands for a part of a struct.
+      return ref.Depth() == 0 && ref.Binding().table_index == get.table_index &&
+             ref.Binding().column_index < column_ids.size() &&
+             !column_ids[ref.Binding().column_index].HasChildren() &&
+             HasSameSemantics(expr.GetReturnType());
+    }
+    default:
+      break;
+    }
+    switch (expr.GetExpressionType()) {
+    case ExpressionType::CONJUNCTION_AND:
+    case ExpressionType::CONJUNCTION_OR:
+    case ExpressionType::OPERATOR_NOT:
+    case ExpressionType::OPERATOR_IS_NULL:
+    case ExpressionType::OPERATOR_IS_NOT_NULL:
+    case ExpressionType::COMPARE_EQUAL:
+    case ExpressionType::COMPARE_NOTEQUAL:
+    case ExpressionType::COMPARE_LESSTHAN:
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+    case ExpressionType::COMPARE_GREATERTHAN:
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+    case ExpressionType::COMPARE_BETWEEN:
+    case ExpressionType::COMPARE_IN:
+    case ExpressionType::COMPARE_NOT_IN:
+      break;
+    default:
+      return false;
+    }
+    bool same = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+      same = same && HasSameSemantics(get, child);
+    });
+    return same;
+  }
+
+  static bool HasSameSemantics(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::VARCHAR:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+      return true;
+    default:
+      return false;
+    }
+  }
+
   static bool Encode(const LogicalGet &get, const Expression &expr,
                      string &ir) {
     auto &bind = get.bind_data->Cast<LanceScanBindData>();
-    return !expr.HasParameter() &&
+    return !expr.HasParameter() && HasSameSemantics(get, expr) &&
            TryBuildLanceExprFilterIR(get, bind.names, bind.types,
                                      bind.json_columns,
                                      {LanceFilterLayout::Scan}, expr, ir);

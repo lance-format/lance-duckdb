@@ -315,6 +315,66 @@ EXPLAIN SELECT sum(CAST(concat('1', id) AS BIGINT)) FROM ct.main.wide WHERE grp 
 ----
 physical_plan	<REGEX>:.*Lance Conditional Take.*
 
+# RE2 and Lance's regex engine read this pattern differently, so the condition
+# must not decide which rows get their values.
+query II
+EXPLAIN SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[o[k]]k')) FROM ct.main.wide;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+# The other conjunct still can.
+query II
+EXPLAIN SELECT count(body) FILTER (WHERE flag AND NOT regexp_full_match(status, '[o[k]]k')) FROM ct.main.wide;
+----
+physical_plan	<REGEX>:.*Lance Conditional Take.*
+
+# DuckDB may narrow a struct column to the fields that a query reads.
+statement ok
+CREATE TABLE ct.main.nested_guard AS
+SELECT {'a': {'a': nullif(id, 0), 'other': id}, 'keep': id} AS meta, id, body FROM ct.main.huge;
+
+statement ok
+CREATE TEMP TABLE nested_guard_copy AS SELECT * FROM ct.main.nested_guard;
+
+query II
+EXPLAIN SELECT count(body) FILTER (WHERE meta.a IS NOT NULL) FROM ct.main.nested_guard;
+----
+physical_plan	<!REGEX>:.*Lance Conditional Take.*
+
+query I
+SELECT count(body) FILTER (WHERE meta.a IS NOT NULL) FROM ct.main.nested_guard;
+----
+3000
+
+foreach pass true false
+
+statement ok
+SET lance_deferred_materialization = {pass};
+
+foreach table copy ct.main.wide
+
+query III nosort regex
+SELECT count(body) FILTER (WHERE NOT regexp_full_match(status, '[o[k]]k')),
+       count(body) FILTER (WHERE flag AND NOT regexp_full_match(status, '[o[k]]k')),
+       count(body) FILTER (WHERE regexp_matches(status, '[o[k]]k') OR grp = 3)
+FROM {table};
+
+endloop
+
+foreach table nested_guard_copy ct.main.nested_guard
+
+query III nosort nested_guard
+SELECT count(body) FILTER (WHERE meta.a IS NOT NULL), count(body) FILTER (WHERE id < 9 AND meta.a IS NOT NULL),
+       count(body) FILTER (WHERE meta.a.a IS NULL)
+FROM {table};
+
+query I nosort nested_guard_where
+SELECT count(*) FROM {table} WHERE id < 9 AND meta.a IS NOT NULL AND body IS NOT NULL;
+
+endloop
+
+endloop
+
 statement ok
 RESET lance_deferred_materialization;
 
