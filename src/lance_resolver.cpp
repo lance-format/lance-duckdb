@@ -105,6 +105,11 @@ LanceResolvedDataset ResolveLanceDataset(ClientContext &context,
     throw InvalidInputException(
         function_name + " requires a non-empty dataset path or table name");
   }
+  if (input_str.find('\0') != string::npos) {
+    throw InvalidInputException(
+        function_name +
+        " dataset path or table name cannot contain a NUL byte");
+  }
 
   // QualifiedName accepts filesystem separators as identifier characters.
   // Do not send paths to catalog discovery; quoted identifiers may contain
