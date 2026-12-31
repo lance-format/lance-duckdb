@@ -243,8 +243,9 @@ static bool RegexHasUnicodeSensitiveClass(const string &pattern) {
 }
 
 // Inside a character class, RE2 takes `[` literally unless it starts a POSIX
-// class such as `[:alpha:]`. The Rust regex engine starts a nested class.
-static bool RegexHasNestedClass(const string &pattern) {
+// class such as `[:alpha:]`. The Rust regex engine starts a nested class. After
+// a leading `]`, RE2 reads `-` as a range and the Rust engine as a literal.
+static bool RegexHasAmbiguousClass(const string &pattern) {
   bool in_class = false;
   for (idx_t i = 0; i < pattern.size(); i++) {
     if (pattern[i] == '\\') {
@@ -260,6 +261,9 @@ static bool RegexHasNestedClass(const string &pattern) {
       // A leading `]` is a literal.
       if (i + 1 < pattern.size() && pattern[i + 1] == ']') {
         i++;
+        if (i + 1 < pattern.size() && pattern[i + 1] == '-') {
+          return true;
+        }
       }
     } else if (pattern[i] == ']') {
       in_class = false;
@@ -1153,7 +1157,7 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
       if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
                                         pattern_value) ||
           RegexHasUnicodeSensitiveClass(pattern_value) ||
-          RegexHasNestedClass(pattern_value) ||
+          RegexHasAmbiguousClass(pattern_value) ||
           pattern_value.find("&&") != string::npos ||
           pattern_value.find("--") != string::npos ||
           pattern_value.find("~~") != string::npos) {

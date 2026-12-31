@@ -74,8 +74,25 @@ SELECT count(*) FROM '{TEST_DIR}/regex_nested_class.lance' WHERE NOT regexp_full
 ----
 4
 
-# Patterns without a nested class are still pushed.
-foreach pattern [[:alpha:]]k [[:^alpha:]_]k [ok][k] [\[o]k \[[ok]
+# RE2 reads `]-a` as a range at the start of a class, Rust regex as three literals.
+statement ok
+CREATE TEMP TABLE leading_values AS SELECT * FROM (VALUES ('^'), ('-'), (']'), ('a'), ('b'), (NULL)) t(s);
+
+statement ok
+COPY leading_values TO '{TEST_DIR}/regex_leading_bracket.lance' (FORMAT lance, mode 'overwrite');
+
+foreach table leading_values '{TEST_DIR}/regex_leading_bracket.lance'
+
+query I rowsort leading_bracket
+SELECT s FROM {table} WHERE regexp_matches(s, '[]-a]');
+
+query I rowsort leading_bracket_negated
+SELECT s FROM {table} WHERE regexp_full_match(s, '[^]-a]');
+
+endloop
+
+# Patterns that both engines read alike are still pushed.
+foreach pattern [[:alpha:]]k [[:^alpha:]_]k [ok][k] [\[o]k \[[ok] []o]k
 
 query II
 EXPLAIN (FORMAT JSON) SELECT count(*) FROM '{TEST_DIR}/regex_nested_class.lance' WHERE regexp_matches(s, '{pattern}');
