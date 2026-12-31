@@ -8,7 +8,6 @@ use futures::stream::FuturesOrdered;
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
-use lance::dataset::statistics::DatasetStatisticsExt;
 
 use crate::constants::{
     ROW_ADDR_COLUMN, ROW_CREATED_AT_VERSION_COLUMN, ROW_ID_COLUMN,
@@ -1038,9 +1037,9 @@ pub unsafe extern "C" fn lance_dataset_list_field_stats(
     unsafe { export_dataset_list(out_len, || dataset_list_field_stats_inner(dataset)) }
 }
 
-macro_rules! fetch_data_stats {
+macro_rules! fetch_field_bytes {
     ($handle:expr) => {
-        match runtime::block_on($handle.dataset.calculate_data_stats()) {
+        match runtime::block_on($handle.field_bytes()) {
             Ok(Ok(stats)) => stats,
             Ok(Err(err)) => {
                 return Err(FfiError::new(
@@ -1056,14 +1055,13 @@ macro_rules! fetch_data_stats {
 fn dataset_list_field_stats_inner(dataset: *mut c_void) -> FfiResult<Vec<LanceFieldStats>> {
     // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let stats = fetch_data_stats!(handle);
+    let stats = fetch_field_bytes!(handle);
 
     let out: Vec<LanceFieldStats> = stats
-        .fields
-        .into_iter()
-        .map(|field| LanceFieldStats {
-            field_id: field.id,
-            bytes_on_disk: field.bytes_on_disk,
+        .iter()
+        .map(|&(field_id, bytes_on_disk)| LanceFieldStats {
+            field_id,
+            bytes_on_disk,
         })
         .collect();
 
@@ -1122,7 +1120,7 @@ fn dataset_list_named_field_stats_inner(
 ) -> FfiResult<Vec<LanceNamedFieldStats>> {
     // SAFETY: the caller keeps the dataset alive for this call.
     let handle = unsafe { super::util::dataset_handle(dataset)? };
-    let stats = fetch_data_stats!(handle);
+    let stats = fetch_field_bytes!(handle);
 
     // Lance accounts bytes by field ID. Sum only the requested descendants
     // of each root, even when unrelated roots have identically named children.
@@ -1139,9 +1137,8 @@ fn dataset_list_named_field_stats_inner(
         &projected
     };
     let bytes: HashMap<_, _> = stats
-        .fields
-        .into_iter()
-        .map(|field| (field.id as i32, field.bytes_on_disk))
+        .iter()
+        .map(|&(field_id, bytes)| (field_id as i32, bytes))
         .collect();
     fn field_bytes(field: &lance_core::datatypes::Field, bytes: &HashMap<i32, u64>) -> u64 {
         field.children.iter().fold(
