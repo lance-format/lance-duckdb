@@ -15,12 +15,22 @@ enum class LanceResolvePolicy : uint8_t {
 };
 
 // A matched directory table that fails to open must not redirect DDL to
-// the next table on DuckDB's search path.
-CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
-                                   const QualifiedName &name);
+// the next table on DuckDB's search path. Reject non-Lance entries (such as
+// native tables or views, which TABLE_ENTRY lookups can also return) at the
+// lookup boundary.
+LanceTableEntry &LookupLanceDDLTarget(ClientContext &context,
+                                      const QualifiedName &name,
+                                      const char *non_lance_error);
 
-CatalogEntry &LookupLanceRefTarget(ClientContext &context,
-                                   const QualifiedName &name);
+// Maintenance strings historically accept attached table names as well as
+// paths. Stop at a matched directory table even if opening it fails.
+LanceResolvedDataset ResolveLanceMaintenanceString(ClientContext &context,
+                                                   const Value &input,
+                                                   const string &function_name);
+
+LanceTableEntry &LookupLanceRefTarget(ClientContext &context,
+                                      const QualifiedName &name,
+                                      const char *non_lance_error);
 
 // Tag discovery needs DuckDB's table identity and attachment, while its result
 // schema is independent of the underlying dataset.
@@ -52,9 +62,8 @@ struct LanceResolvedDataset {
                     string &display_uri, bool *cache_hit) const;
 };
 
-LanceResolvedDataset
-ResolveLanceIndexTarget(ClientContext &context,
-                        const LanceDatasetReference &target);
+LanceResolvedDataset ResolveLanceDDLTarget(ClientContext &context,
+                                           const LanceDatasetReference &target);
 
 LanceResolvedDataset
 ResolveLanceDataset(ClientContext &context, const Value &input,

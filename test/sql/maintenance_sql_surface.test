@@ -54,5 +54,382 @@ ALTER INDEX id_btree_surface ON '{TEST_DIR}/maintenance_sql_surface.lance';
 ----
 ALTER INDEX requires trailing OPTIMIZE
 
+# A string can name an attached table. An explicit relative path must
+# never be redirected to that table, even with plan serialization enabled.
+statement ok
+SET debug_verify_serializer = true;
+
+query TT
+SHOW MAINTENANCE ON 'maintenance_surface_ns.main.maintenance_sql_surface';
+----
+enabled	false
+
+query TTT
+OPTIMIZE maintenance_surface_ns.main.maintenance_sql_surface WITH (dry_run = true);
+----
+compact	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"dry_run":true.*
+
+query TTT
+OPTIMIZE '{TEST_DIR}/maintenance_sql_surface.lance' WITH (dry_run = true);
+----
+compact	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"dry_run":true.*
+
+query TTT
+VACUUM LANCE maintenance_surface_ns.main.maintenance_sql_surface WITH (older_than_seconds = 0, dry_run = true);
+----
+cleanup	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"dry_run":true.*
+
+query TTT
+VACUUM LANCE '{TEST_DIR}/maintenance_sql_surface.lance' WITH (older_than_seconds = 0, dry_run = true);
+----
+cleanup	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"dry_run":true.*
+
+query TTT
+ALTER INDEX id_btree_surface ON maintenance_surface_ns.main.maintenance_sql_surface OPTIMIZE WITH (mode = 'append');
+----
+optimize_index	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"index_name":"id_btree_surface".*"mode":"append".*
+
+query TTT
+ALTER INDEX id_btree_surface ON '{TEST_DIR}/maintenance_sql_surface.lance' OPTIMIZE WITH (mode = 'append');
+----
+optimize_index	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"index_name":"id_btree_surface".*"mode":"append".*
+
+query TTT
+ALTER TABLE maintenance_surface_ns.main.maintenance_sql_surface OPTIMIZE INDEXES;
+----
+optimize_index	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*
+
+query TTT
+ALTER TABLE '{TEST_DIR}/maintenance_sql_surface.lance' OPTIMIZE INDEXES;
+----
+optimize_index	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*
+
+query TTT
+ALTER TABLE maintenance_surface_ns.main.maintenance_sql_surface
+SET AUTO_CLEANUP WITH (interval = 1, older_than = '1d');
+----
+set_auto_cleanup	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"enabled":true.*"interval":1.*"older_than":"1d".*
+
+query TTT
+ALTER TABLE '{TEST_DIR}/maintenance_sql_surface.lance'
+SET AUTO_CLEANUP WITH (interval = 2, older_than = '2d');
+----
+set_auto_cleanup	{TEST_DIR}/maintenance_sql_surface.lance	<REGEX>:.*"enabled":true.*"interval":2.*"older_than":"2d".*
+
+query TTT
+ALTER TABLE maintenance_surface_ns.main.maintenance_sql_surface UNSET AUTO_CLEANUP;
+----
+unset_auto_cleanup	{TEST_DIR}/maintenance_sql_surface.lance	{"enabled":false}
+
+query TTT
+ALTER TABLE '{TEST_DIR}/maintenance_sql_surface.lance' UNSET AUTO_CLEANUP;
+----
+unset_auto_cleanup	{TEST_DIR}/maintenance_sql_surface.lance	{"enabled":false}
+
+statement error
+OPTIMIZE './maintenance_surface_ns.main.maintenance_sql_surface' WITH (dry_run = true);
+----
+Failed to open Lance dataset: ./maintenance_surface_ns.main.maintenance_sql_surface
+
+# Quoted catalog and table names keep their table identity across serialization.
+statement ok
+ATTACH '{TEST_DIR}/quoted_maint_ns' AS "quoted/maint" (TYPE LANCE);
+
+statement ok
+CREATE TABLE "quoted/maint".main."docs.q1" AS SELECT 1 AS id;
+
+query TTT
+OPTIMIZE "quoted/maint".main."docs.q1" WITH (dry_run = true);
+----
+compact	{TEST_DIR}/quoted_maint_ns/docs.q1.lance	<REGEX>:.*"dry_run":true.*
+
+query TT
+SHOW MAINTENANCE ON "quoted/maint".main."docs.q1";
+----
+enabled	false
+
+statement ok
+DETACH "quoted/maint";
+
+# Prepared maintenance statements keep their bound table identity across USE
+# and never fall back to a relative path after DROP TABLE.
+statement ok
+ATTACH '{TEST_DIR}/prep_maint_ns' AS prep_maint_ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE prep_maint_ns.main.docs AS SELECT 1 AS id;
+
+statement ok
+USE prep_maint_ns;
+
+statement ok
+PREPARE prep_show_table AS SELECT * FROM __lance_show_auto_cleanup('docs', true);
+
+statement ok
+PREPARE prep_show_string AS SELECT * FROM __lance_show_auto_cleanup('prep_maint_ns.main.docs');
+
+statement ok
+USE memory;
+
+query TT
+EXECUTE prep_show_table;
+----
+enabled	false
+
+query TT
+EXECUTE prep_show_string;
+----
+enabled	false
+
+statement ok
+DROP TABLE prep_maint_ns.main.docs;
+
+statement error
+EXECUTE prep_show_table;
+----
+not found in catalog
+
+statement error
+EXECUTE prep_show_string;
+----
+not found in catalog
+
+statement ok
+DEALLOCATE prep_show_table;
+
+statement ok
+DEALLOCATE prep_show_string;
+
+statement ok
+DETACH prep_maint_ns;
+
+# Internal maintenance overloads honor explicit target-kind semantics.
+statement error
+SELECT * FROM __lance_show_auto_cleanup(NULL, true);
+----
+Invalid maintenance target
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('maintenance_surface_ns.main.maintenance_sql_surface', NULL);
+----
+Invalid maintenance target
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('', true);
+----
+__lance_show_auto_cleanup requires a non-empty dataset path or table name
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('', false);
+----
+__lance_show_auto_cleanup requires a non-empty dataset path or table name
+
+statement error
+SHOW MAINTENANCE ON '';
+----
+__lance_show_auto_cleanup requires a non-empty dataset path or table name
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('maintenance_surface_ns.main.maintenance_sql_surface', false);
+----
+Failed to open Lance dataset: maintenance_surface_ns.main.maintenance_sql_surface
+
+# Plan serialization must restore read-only transaction checks on rebind.
+statement ok
+SET VARIABLE maint_versions_before = (
+  SELECT list(version ORDER BY version)
+  FROM lance_versions('maintenance_surface_ns.main.maintenance_sql_surface')
+);
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE 'maintenance_surface_ns.main.maintenance_sql_surface'
+SET AUTO_CLEANUP WITH (interval = 3, older_than = '1d');
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+# Reject embedded NUL bytes in maintenance target arguments across both legacy
+# and explicit target-kind overloads without mutating the prefix path.
+statement error
+SELECT * FROM __lance_show_auto_cleanup('{TEST_DIR}/maintenance_sql_surface.lance' || chr(0) || '/suffix');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('{TEST_DIR}/maintenance_sql_surface.lance' || chr(0) || '/suffix', false);
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('maintenance_surface_ns.main.maintenance_sql_surface' || chr(0) || 'extra', true);
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('{TEST_DIR}/maintenance_sql_surface.lance' || chr(0) || '/suffix', '{"interval":7,"older_than":"1d"}');
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('{TEST_DIR}/maintenance_sql_surface.lance' || chr(0) || '/suffix', '{"interval":7,"older_than":"1d"}', false);
+----
+cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('maintenance_surface_ns.main.maintenance_sql_surface' || chr(0) || 'extra', '{"interval":7,"older_than":"1d"}', true);
+----
+cannot contain a NUL byte
+
+statement ok
+RESET debug_verify_serializer;
+
+statement ok
+CREATE TABLE native_maintenance(id INTEGER);
+CREATE VIEW maintenance_view AS SELECT * FROM native_maintenance;
+CREATE VIEW lance_maintenance_view AS SELECT * FROM maintenance_surface_ns.main.maintenance_sql_surface;
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('native_maintenance', true);
+----
+exists but is not a Lance table
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('maintenance_view', true);
+----
+exists but is not a Lance table
+
+foreach target native_maintenance maintenance_view lance_maintenance_view
+
+statement error
+OPTIMIZE {target};
+----
+Maintenance target must be an attached Lance table
+
+statement error
+VACUUM LANCE {target};
+----
+Maintenance target must be an attached Lance table
+
+statement error
+SHOW MAINTENANCE ON {target};
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE {target} SET AUTO_CLEANUP WITH (interval = 55, older_than = '90d');
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE {target} UNSET AUTO_CLEANUP;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE {target} OPTIMIZE INDEXES;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER INDEX i ON {target} OPTIMIZE;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE {target} CREATE BRANCH 'b1';
+----
+Branch changes require an attached Lance table
+
+statement error
+ALTER TABLE {target} DROP BRANCH 'b1';
+----
+Branch changes require an attached Lance table
+
+statement error
+ALTER TABLE {target} CREATE TAG 't1' AT VERSION 1;
+----
+Tag changes require an attached Lance table
+
+statement error
+ALTER TABLE {target} DROP TAG 't1';
+----
+Tag changes require an attached Lance table
+
+endloop
+
+# A TEMP VIEW shadowing an attached Lance table must not bypass the table check.
+statement ok
+USE maintenance_surface_ns;
+
+statement ok
+CREATE TEMP VIEW maintenance_sql_surface AS SELECT * FROM maintenance_surface_ns.main.maintenance_sql_surface;
+
+statement error
+OPTIMIZE maintenance_sql_surface;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+VACUUM LANCE maintenance_sql_surface;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+SHOW MAINTENANCE ON maintenance_sql_surface;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE maintenance_sql_surface SET AUTO_CLEANUP WITH (interval = 55, older_than = '90d');
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE maintenance_sql_surface UNSET AUTO_CLEANUP;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE maintenance_sql_surface OPTIMIZE INDEXES;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER INDEX id_btree_surface ON maintenance_sql_surface OPTIMIZE;
+----
+Maintenance target must be an attached Lance table
+
+statement error
+ALTER TABLE maintenance_sql_surface CREATE BRANCH 'shadowed';
+----
+Branch changes require an attached Lance table
+
+statement error
+ALTER TABLE maintenance_sql_surface CREATE TAG 'shadowed' AT VERSION 1;
+----
+Tag changes require an attached Lance table
+
+statement ok
+DROP VIEW temp.main.maintenance_sql_surface;
+
+statement ok
+USE memory;
+
+query I
+SELECT list(version ORDER BY version) = getvariable('maint_versions_before')
+FROM lance_versions('maintenance_surface_ns.main.maintenance_sql_surface');
+----
+true
+
+query TT
+SHOW MAINTENANCE ON maintenance_surface_ns.main.maintenance_sql_surface;
+----
+enabled	false
+
 statement ok
 DETACH maintenance_surface_ns;

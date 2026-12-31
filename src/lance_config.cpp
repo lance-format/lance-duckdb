@@ -14,10 +14,8 @@
 namespace duckdb {
 
 vector<pair<string, string>>
-LanceReadConfig(ClientContext &context,
-                const LanceDatasetReference &dataset_ref) {
+LanceReadConfig(ClientContext &context, const LanceResolvedDataset &target) {
   string display_uri;
-  auto target = dataset_ref.Resolve(context);
   LanceDatasetHandle dataset(target.Open(context, display_uri));
   if (!dataset) {
     throw IOException("Failed to open Lance dataset: " + display_uri +
@@ -96,7 +94,8 @@ unique_ptr<GlobalTableFunctionState>
 LanceConfigInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceConfigBindData>();
   auto state = make_uniq<LanceConfigGlobalState>();
-  state->rows = LanceReadConfig(context, bind_data.dataset_ref);
+  state->rows =
+      LanceReadConfig(context, bind_data.dataset_ref.Resolve(context));
   return std::move(state);
 }
 

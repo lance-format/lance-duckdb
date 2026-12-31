@@ -1177,6 +1177,15 @@ Maintenance statements accept either:
 - A dataset path string literal (for example `'path/to/dataset.lance'`)
 - An attached Lance table name (for example `ns.main.my_table`)
 
+For maintenance statements, if normal name resolution finds an attached Lance
+table, a string such as `'maint.main.t'` or `'docs'` selects that table;
+otherwise it falls back to opening a dataset path. Use an explicit path such as
+`'./docs'` or `'./docs.lance'` to target a relative directory even when an
+attached Lance table shares the name. This differs from index DDL
+(`SHOW INDEXES ON '...'`), where string literals always open a dataset path. An
+unreadable directory table earlier in the search path stops maintenance instead
+of redirecting to another table.
+
 In a read-only transaction, you can use `SHOW MAINTENANCE` and preview
 `OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on an attached table.
 Running cleanup requires autocommit. Compacting files, optimizing indexes

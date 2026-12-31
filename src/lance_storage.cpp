@@ -956,21 +956,37 @@ LanceResolvedDataset ResolveLanceTagTarget(ClientContext &context,
   return ResolveLanceDataset(context, input, policy, "lance_tags");
 }
 
-CatalogEntry &LookupLanceDDLTarget(ClientContext &context,
-                                   const QualifiedName &name) {
+LanceTableEntry &LookupLanceDDLTarget(ClientContext &context,
+                                      const QualifiedName &name,
+                                      const char *non_lance_error) {
   ScopedLanceLookup lookup(DirectoryDDLLookupContext(), context);
-  return Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
-}
-
-CatalogEntry &LookupLanceRefTarget(ClientContext &context,
-                                   const QualifiedName &name) {
-  ScopedLanceLookup metadata(metadata_lookup_context, context);
-  return LookupLanceDDLTarget(context, name);
+  // DuckDB's TABLE_ENTRY lookup also returns views and native DuckDB tables.
+  auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, name);
+  auto *table = dynamic_cast<LanceTableEntry *>(&entry);
+  if (!table) {
+    throw BinderException(non_lance_error);
+  }
+  return *table;
 }
 
 LanceResolvedDataset
-ResolveLanceIndexTarget(ClientContext &context,
-                        const LanceDatasetReference &target) {
+ResolveLanceMaintenanceString(ClientContext &context, const Value &input,
+                              const string &function_name) {
+  ScopedLanceLookup lookup(DirectoryDDLLookupContext(), context);
+  return ResolveLanceDataset(
+      context, input, LanceResolvePolicy::FALLBACK_TO_PATH, function_name);
+}
+
+LanceTableEntry &LookupLanceRefTarget(ClientContext &context,
+                                      const QualifiedName &name,
+                                      const char *non_lance_error) {
+  ScopedLanceLookup metadata(metadata_lookup_context, context);
+  return LookupLanceDDLTarget(context, name, non_lance_error);
+}
+
+LanceResolvedDataset
+ResolveLanceDDLTarget(ClientContext &context,
+                      const LanceDatasetReference &target) {
   ScopedLanceLookup lookup(DirectoryDDLLookupContext(), context);
   return target.Resolve(context);
 }
