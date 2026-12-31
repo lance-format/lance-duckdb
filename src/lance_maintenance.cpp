@@ -162,6 +162,41 @@ static void LanceRefExecute(ClientContext &context, TableFunctionInput &input,
   table.MutateRef(context, data.change);
 }
 
+static void ValidateAutoCleanupAge(const string &age) {
+  if (HasInvalidLanceOptionControl(age)) {
+    throw BinderException(
+        "invalid control character in AUTO_CLEANUP older_than");
+  }
+}
+
+static void ValidateAutoCleanupJSON(const string &json) {
+  if (json.find('\0') != string::npos) {
+    throw BinderException(
+        "Lance maintenance options cannot contain a NUL byte");
+  }
+  if (std::all_of(json.begin(), json.end(),
+                  [](char c) { return StringUtil::CharacterIsSpace(c); })) {
+    throw BinderException("AUTO_CLEANUP requires interval and older_than");
+  }
+  // Escaped keys and string values must be checked after decoding. Reject
+  // non-object JSON here as well so positional array deserialization cannot
+  // bypass the older_than check. Leave schema validation and duration
+  // parsing to the Lance maintenance code.
+  JSONParseError error;
+  auto doc = JSONDocument::TryParse(json.c_str(), json.size(), error);
+  if (doc) {
+    auto root = doc->GetRoot();
+    if (!root.IsObject()) {
+      throw BinderException("AUTO_CLEANUP options must be a JSON object");
+    }
+    root.IterateObject([&](const string &key, JSONValue value) {
+      if (key == "older_than" && value.IsString()) {
+        ValidateAutoCleanupAge(value.GetString());
+      }
+    });
+  }
+}
+
 static unique_ptr<FunctionData>
 LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
                      vector<LogicalType> &return_types,
@@ -181,8 +216,8 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
   case LanceMaintenanceOp::AUTO_CLEANUP:
     if (expected_inputs == 2 && !input.inputs[1].IsNull()) {
       options_json = input.inputs[1].GetValue<string>();
-      if (op == LanceMaintenanceOp::AUTO_CLEANUP && options_json.empty()) {
-        throw BinderException("AUTO_CLEANUP requires interval and older_than");
+      if (op == LanceMaintenanceOp::AUTO_CLEANUP) {
+        ValidateAutoCleanupJSON(options_json);
       }
     }
     break;
@@ -192,6 +227,9 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
       index_name = input.inputs[1].GetValue<string>();
       if (index_name.empty()) {
         throw BinderException("index_name must be non-empty");
+      }
+      if (index_name.find('\0') != string::npos) {
+        throw BinderException("Lance identifiers cannot contain NUL bytes");
       }
     }
     if (!input.inputs[2].IsNull()) {
@@ -278,12 +316,12 @@ static TableFunction LanceInternalOptimizeIndexTableFunction() {
 // does and fence conservatively if parsing fails.
 static LanceMaintenanceMode GetMaintenanceMode(LanceMaintenanceOp op,
                                                const string &options_json) {
-  if (op != LanceMaintenanceOp::CLEANUP && op != LanceMaintenanceOp::COMPACT) {
-    return LanceMaintenanceMode::STANDARD;
-  }
   if (options_json.find('\0') != string::npos) {
     throw BinderException(
         "Lance maintenance options cannot contain a NUL byte");
+  }
+  if (op != LanceMaintenanceOp::CLEANUP && op != LanceMaintenanceOp::COMPACT) {
+    return LanceMaintenanceMode::STANDARD;
   }
   if (std::all_of(options_json.begin(), options_json.end(),
                   [](char c) { return StringUtil::CharacterIsSpace(c); })) {
@@ -474,10 +512,7 @@ LanceSetAutoCleanupBind(ClientContext &context, TableFunctionBindInput &input,
         throw BinderException("AUTO_CLEANUP requires interval and older_than");
       }
       const auto older_than = args[2].GetValue<string>();
-      if (HasInvalidLanceOptionControl(older_than)) {
-        throw BinderException(
-            "invalid control character in AUTO_CLEANUP older_than");
-      }
+      ValidateAutoCleanupAge(older_than);
       JSONWriter writer;
       auto obj = writer.CreateObject();
       obj.Add("interval",

@@ -108,6 +108,98 @@ retain_versions	2
 delete_rate_limit	1000
 delete_concurrency	1
 
+# The raw JSON helper must check the decoded duration, including escaped keys,
+# duplicate keys, and non-object JSON payloads.
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"0s\f"}');
+----
+invalid control character in AUTO_CLEANUP older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older\u005fthan":"0s\u000c"}');
+----
+invalid control character in AUTO_CLEANUP older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"1d","older_than":"0s\f"}');
+----
+invalid control character in AUTO_CLEANUP older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"0s\u000b"}');
+----
+Binder Error: invalid control character in AUTO_CLEANUP older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"0s\u0000"}');
+----
+Binder Error: invalid control character in AUTO_CLEANUP older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '[1, "0s"]');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '[1, "0s\f"]');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '[1, "0s\u000c"]');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '[]');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', 'null');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', 'true');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', 'false');
+----
+Binder Error: AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '[1,');
+----
+AUTO_CLEANUP options must be a JSON object
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"1d"} trailing');
+----
+AUTO_CLEANUP options: trailing characters
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '');
+----
+Binder Error: AUTO_CLEANUP requires interval and older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '   ');
+----
+Binder Error: AUTO_CLEANUP requires interval and older_than
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '{"interval":1,"older_than":"1d"}' || chr(0));
+----
+Binder Error: Lance maintenance options cannot contain a NUL byte
+
+statement error
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', 1, '0s' || chr(12), NULL, false);
+----
+Binder Error: invalid control character in AUTO_CLEANUP older_than
+
 statement error
 ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 37, older_than = 'bad age', delete_rate_limit = 1);
 ----
@@ -127,6 +219,16 @@ query I
 SELECT max(version) FROM lance_versions('auto_ns.main.t');
 ----
 2
+
+query TT
+SHOW MAINTENANCE ON auto_ns.t;
+----
+enabled	true
+interval	1
+older_than	1d
+retain_versions	2
+delete_rate_limit	1000
+delete_concurrency	1
 
 statement ok
 ALTER TABLE auto_ns.t SET AUTO_CLEANUP WITH (interval = 15, older_than = '1h');
@@ -172,6 +274,23 @@ query I
 SELECT sum(i) FROM auto_ns.t;
 ----
 6
+
+# Valid JSON objects with surrounding whitespace and allowed tab characters
+# continue to work, and SQL NULL preserves UNSET semantics.
+query TTT
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', '  {"interval":2,"older_than":"1h\t"}  ');
+----
+set_auto_cleanup	{TEST_DIR}/automatic_vacuum/t.lance	<REGEX>:\{.*"enabled":true.*"interval":2.*\}
+
+query TTT
+SELECT * FROM __lance_set_auto_cleanup('auto_ns.main.t', NULL);
+----
+unset_auto_cleanup	{TEST_DIR}/automatic_vacuum/t.lance	{"enabled":false}
+
+query TT
+SHOW MAINTENANCE ON auto_ns.t;
+----
+enabled	false
 
 statement ok
 RESET debug_verify_serializer;
