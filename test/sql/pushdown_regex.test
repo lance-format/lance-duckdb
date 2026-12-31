@@ -98,3 +98,24 @@ statement ok
 DROP TABLE ns.main.regex_values;
 
 endloop
+
+# RE2 reads ]-a as a range at the start of a class. Rust regex treats - literally.
+statement ok
+CREATE TABLE ns.main.bracket_range AS SELECT * FROM (VALUES (']'), ('^'), ('a'), ('-')) t(s);
+
+query T
+SELECT s FROM ns.main.bracket_range WHERE regexp_matches(s, '[]-a]') ORDER BY s;
+----
+]
+^
+a
+
+statement ok
+DELETE FROM ns.main.bracket_range WHERE regexp_full_match(s, '[^]-a]');
+
+query T
+SELECT s FROM ns.main.bracket_range ORDER BY s;
+----
+]
+^
+a

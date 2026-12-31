@@ -1106,6 +1106,8 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
       }
 
       // Rust regex interprets &&, -- and ~~ as class set operators unlike RE2.
+      // RE2 also allows a leading literal ']' to start a range (e.g. []-a]),
+      // while Rust regex treats the following '-' literally.
       // Check the whole pattern to avoid parsing class boundaries like []a&&b].
       string pattern_value;
       if (!TryGetNonNullVarcharConstant(*func.GetChildren()[1],
@@ -1113,7 +1115,9 @@ static bool TryBuildLanceFilterIR(const Expression &expr,
           RegexHasUnicodeSensitiveClass(pattern_value) ||
           pattern_value.find("&&") != string::npos ||
           pattern_value.find("--") != string::npos ||
-          pattern_value.find("~~") != string::npos) {
+          pattern_value.find("~~") != string::npos ||
+          pattern_value.find("[]-") != string::npos ||
+          pattern_value.find("[^]-") != string::npos) {
         return false;
       }
       string pattern_ir;
