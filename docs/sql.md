@@ -533,7 +533,7 @@ Named parameters:
 - `distance_type` (VARCHAR, optional): Distance metric of the vector branch, as for `lance_vector_search`.
 - `prefilter` (BOOLEAN, default `false`): If `true`, filters are applied before top-k selection.
 - `use_index` (BOOLEAN, default `true`): If `true`, allow ANN index usage for the vector branch when available. If `false`, the vector branch runs exact KNN. See [stable row IDs after compaction](#stable-row-ids-after-compaction).
-- `alpha` (FLOAT, default `0.5`): Vector/text mixing weight. Larger values weigh vector similarity more heavily.
+- `alpha` (FLOAT, default `0.5`): Vector/text mixing weight. Larger values weigh vector similarity more heavily. Must be within `[0, 1]`.
 - `oversample_factor` (INTEGER, default `4`): Oversample factor for candidate generation. If provided, must be > 0.
 
 Output:
