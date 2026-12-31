@@ -4,10 +4,9 @@
 
 namespace duckdb {
 
-struct LanceDatasetReference;
+struct LanceResolvedDataset;
 
 vector<pair<string, string>>
-LanceReadConfig(ClientContext &context,
-                const LanceDatasetReference &dataset_ref);
+LanceReadConfig(ClientContext &context, const LanceResolvedDataset &target);
 
 } // namespace duckdb

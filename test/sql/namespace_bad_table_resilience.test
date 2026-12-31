@@ -153,6 +153,125 @@ SELECT name FROM pragma_table_info('ns.main.prices');
 ----
 Failed to export Lance schema to Arrow C Data Interface
 
+# A missing table can fall through to the next catalog. An unreadable
+# table already matched the search path and must not redirect a write.
+statement ok
+ATTACH '{TEST_DIR}/nsroot_secondary' AS secondary_ns (TYPE LANCE);
+CREATE TABLE secondary_ns.main.bad_table AS SELECT 7 AS id;
+CREATE TABLE secondary_ns.main.other_table AS SELECT 8 AS id;
+SET search_path='ns.main,secondary_ns.main';
+
+query TT
+SHOW MAINTENANCE ON other_table;
+----
+enabled	false
+
+query TT
+SHOW MAINTENANCE ON 'other_table';
+----
+enabled	false
+
+statement error
+SHOW INDEXES ON bad_table;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+SHOW MAINTENANCE ON bad_table;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+SHOW MAINTENANCE ON 'bad_table';
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+SELECT * FROM __lance_show_auto_cleanup('bad_table');
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+SELECT * FROM __lance_compact_files('bad_table', '{}');
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+OPTIMIZE 'bad_table';
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+VACUUM LANCE 'bad_table';
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+ALTER TABLE bad_table SET AUTO_CLEANUP WITH (interval = 41, older_than = '60d');
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+ALTER TABLE bad_table UNSET AUTO_CLEANUP;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+OPTIMIZE bad_table;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+VACUUM LANCE bad_table;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+ALTER INDEX i ON bad_table OPTIMIZE;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+ALTER TABLE bad_table OPTIMIZE INDEXES;
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+ALTER TABLE bad_table CREATE BRANCH 'b1';
+----
+Failed to open Lance directory table 'bad_table'
+
+statement error
+SHOW MAINTENANCE ON 'ns.bad_table';
+----
+Failed to open Lance directory table 'bad_table'
+
+query TT
+SHOW MAINTENANCE ON secondary_ns.main.bad_table;
+----
+enabled	false
+
+query I
+SELECT max(version) FROM lance_versions('secondary_ns.main.bad_table');
+----
+1
+
+statement ok
+RESET search_path;
+DETACH secondary_ns;
+
+# With memory as the default catalog, a schema named ns makes two-part 'ns.good_table' ambiguous.
+statement ok
+CREATE SCHEMA memory.ns;
+
+statement error
+SHOW MAINTENANCE ON 'ns.good_table';
+----
+Ambiguous reference to catalog or schema
+
+statement ok
+DROP SCHEMA memory.ns;
+
 statement ok
 DETACH fresh;
 

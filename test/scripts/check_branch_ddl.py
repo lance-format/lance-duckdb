@@ -1,17 +1,52 @@
-"""Reference and index DDL must use the selected directory table."""
+"""Reference, index and maintenance DDL must use the selected directory table."""
 
 import argparse
+import ctypes as c
 import os
 import tempfile
 from pathlib import Path
 
-from check_directory_time_travel import binding_connections
+from check_directory_time_travel import Result, binding_connections
+
+
+def query_kv(library, client, statement):
+    lib = c.CDLL(str(library.resolve()))
+    query = lib.duckdb_query
+    query.restype, query.argtypes = c.c_int, (c.c_void_p, c.c_char_p, c.POINTER(Result))
+    error = lib.duckdb_result_error
+    error.restype, error.argtypes = c.c_char_p, (c.POINTER(Result),)
+    row_count = lib.duckdb_row_count
+    row_count.restype, row_count.argtypes = c.c_uint64, (c.POINTER(Result),)
+    value_varchar = lib.duckdb_value_varchar
+    value_varchar.restype, value_varchar.argtypes = c.c_void_p, (c.POINTER(Result), c.c_uint64, c.c_uint64)
+    free_mem = lib.duckdb_free
+    free_mem.restype, free_mem.argtypes = None, (c.c_void_p,)
+    destroy = lib.duckdb_destroy_result
+    destroy.restype, destroy.argtypes = None, (c.POINTER(Result),)
+
+    result = Result()
+    try:
+        if query(client, statement.encode(), c.byref(result)):
+            raise RuntimeError(error(c.byref(result)).decode())
+        rows = {}
+        for row in range(row_count(c.byref(result))):
+            k_ptr = value_varchar(c.byref(result), 0, row)
+            v_ptr = value_varchar(c.byref(result), 1, row)
+            try:
+                rows[c.string_at(k_ptr).decode()] = c.string_at(v_ptr).decode()
+            finally:
+                free_mem(k_ptr)
+                free_mem(v_ptr)
+        return rows
+    finally:
+        destroy(c.byref(result))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True, type=Path)
-    with binding_connections(parser.parse_args().library) as (sql, _, _), tempfile.TemporaryDirectory() as tmp:
+    library = parser.parse_args().library.resolve()
+    with binding_connections(library) as (sql, writer, _), tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         original = Path.cwd()
 
@@ -24,6 +59,14 @@ def main():
                 'DROP INDEX by_id ON "t"',
                 'CREATE INDEX other_idx ON "t" (id) USING BTREE',
                 'SHOW INDEXES ON "t"',
+                "OPTIMIZE t",
+                "VACUUM LANCE t WITH (older_than_seconds = 0)",
+                "SHOW MAINTENANCE ON t",
+                "SHOW MAINTENANCE ON 't'",
+                "ALTER TABLE t SET AUTO_CLEANUP WITH (interval = 1, older_than = '1d')",
+                "ALTER TABLE t UNSET AUTO_CLEANUP",
+                "ALTER TABLE t OPTIMIZE INDEXES",
+                "ALTER INDEX by_id ON t OPTIMIZE",
             ):
                 try:
                     sql(statement)
@@ -43,6 +86,8 @@ def main():
             os.chdir(root / "first")
             sql("ATTACH './data' AS relative_ns (TYPE lance)")
             sql("SET search_path = 'relative_ns.main,second_ns.main'")
+            sql("PREPARE prep_show_rel AS SELECT * FROM __lance_show_auto_cleanup('relative_ns.main.t', true)")
+            sql("PREPARE prep_compact_rel AS SELECT * FROM __lance_compact_files('relative_ns.main.t', '{}', true)")
             # A different table at the new location and a search-path fallback
             # to second_ns would both redirect the original DDL.
             (root / "empty" / "data").mkdir(parents=True)
@@ -52,6 +97,15 @@ def main():
                 # directory, even if the working directory changes in between.
                 assert sql("SELECT id FROM relative_ns.main.t", 1) == [11]
                 reject_changes("attachment changed location")
+                for stmt in ("EXECUTE prep_show_rel", "EXECUTE prep_compact_rel"):
+                    try:
+                        sql(stmt)
+                    except RuntimeError as err:
+                        assert "attachment changed location" in str(err), err
+                    else:
+                        raise AssertionError(stmt)
+            sql("DEALLOCATE prep_show_rel")
+            sql("DEALLOCATE prep_compact_rel")
 
             if os.name == "posix":
                 # A colon in a local directory name does not make it a URI.
@@ -119,6 +173,44 @@ def main():
             else:
                 raise AssertionError("created a tag on a missing branch")
             assert sql("SELECT count(*) FROM lance_tags('first_ns.t') WHERE tag = 'orphan'", 1) == [0]
+
+            # When both an attached table and a real relative directory share
+            # the name 'docs', string lookup picks the table while './docs' and
+            # explicit is_table = false select the relative directory, even
+            # with plan serialization enabled.
+            dual = root / "dual"
+            (dual / "ns").mkdir(parents=True)
+            os.chdir(dual)
+            sql(f"ATTACH '{dual / 'ns'}' AS dual_ns (TYPE lance)")
+            sql("CREATE TABLE dual_ns.main.docs AS SELECT 1 AS id")
+            sql("COPY (SELECT 2 AS id) TO './docs' (FORMAT lance, mode 'overwrite')")
+            sql("USE dual_ns")
+            sql("USE dual_ns", client=writer)
+            sql("SET debug_verify_serializer = true")
+            sql("SET debug_verify_serializer = true", client=writer)
+            sql("ALTER TABLE 'docs' SET AUTO_CLEANUP WITH (interval = 11, older_than = '1d')")
+            sql("ALTER TABLE './docs' SET AUTO_CLEANUP WITH (interval = 22, older_than = '2d')")
+            assert query_kv(library, writer, "SHOW MAINTENANCE ON 'docs'")["interval"] == "11"
+            assert query_kv(library, writer, "SHOW MAINTENANCE ON './docs'")["interval"] == "22"
+            assert (
+                query_kv(library, writer, "SELECT * FROM __lance_show_auto_cleanup('docs', true)")["interval"] == "11"
+            )
+            assert (
+                query_kv(library, writer, "SELECT * FROM __lance_show_auto_cleanup('docs', false)")["interval"] == "22"
+            )
+            assert sql(
+                "SELECT CAST(value AS BIGINT) FROM lance_config('dual_ns.main.docs') WHERE key = 'lance.auto_cleanup.interval'",
+                1,
+            ) == [11]
+            assert sql(
+                "SELECT CAST(value AS BIGINT) FROM lance_config('./docs') WHERE key = 'lance.auto_cleanup.interval'",
+                1,
+            ) == [22]
+            sql("RESET debug_verify_serializer")
+            sql("RESET debug_verify_serializer", client=writer)
+            sql("USE memory")
+            sql("USE memory", client=writer)
+            sql("DETACH dual_ns")
         finally:
             os.chdir(original)
 

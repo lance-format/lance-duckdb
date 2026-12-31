@@ -106,17 +106,6 @@ BindIndexListSchema(ClientContext &context, LanceDatasetReference target,
   return std::move(result);
 }
 
-static LanceTableEntry &LookupIndexTable(ClientContext &context,
-                                         const QualifiedName &name) {
-  // DuckDB's TABLE_ENTRY lookup also returns views.
-  auto &entry = LookupLanceDDLTarget(context, name);
-  auto *table = dynamic_cast<LanceTableEntry *>(&entry);
-  if (!table) {
-    throw BinderException("Index target must be an attached Lance table");
-  }
-  return *table;
-}
-
 static unique_ptr<GlobalTableFunctionState>
 LanceIndexListInitGlobal(ClientContext &, TableFunctionInitInput &input) {
   auto &bind_data = input.bind_data->Cast<LanceIndexListBindData>();
@@ -139,7 +128,7 @@ LanceIndexListInitLocal(ExecutionContext &context,
   auto &bind = input.bind_data->Cast<LanceIndexListBindData>();
   shared_ptr<LanceDatasetCacheEntry> pinned;
   void *pending = nullptr;
-  auto target = ResolveLanceIndexTarget(context.client, bind.target);
+  auto target = ResolveLanceDDLTarget(context.client, bind.target);
   if (target.table && !context.client.transaction.IsAutoCommit()) {
     pending = LanceGetPendingIndex(context.client, target.table->catalog,
                                    bind.target.identifier, pinned);
@@ -433,7 +422,7 @@ static void LanceCreateIndexFunc(ClientContext &context,
   }
   state.finished = true;
   const auto &bind = data.bind_data->Cast<LanceIndexDdlBindData>();
-  auto resolved = ResolveLanceIndexTarget(context, bind.target);
+  auto resolved = ResolveLanceDDLTarget(context, bind.target);
   string column;
   if (bind.column.parsed) {
     auto segments = resolved.table ? ResolveTableIndexFieldSegments(
@@ -456,7 +445,7 @@ static void LanceDropIndexFunc(ClientContext &context, TableFunctionInput &data,
   }
   state.finished = true;
   const auto &bind = data.bind_data->Cast<LanceIndexDdlBindData>();
-  auto resolved = ResolveLanceIndexTarget(context, bind.target);
+  auto resolved = ResolveLanceDDLTarget(context, bind.target);
   ExecuteIndexMutation(context, resolved.table, resolved.path, "drop",
                        [&](void *dataset, void **pending) {
                          return lance_dataset_drop_index(
@@ -489,7 +478,8 @@ LanceIndexPlan(ParserExtensionInfo *, ClientContext &context,
       throw ParserException("expected dataset path or table identifier");
     }
     Binder::BindSchemaOrCatalog(context, parsed);
-    auto &entry = LookupIndexTable(context, parsed);
+    auto &entry = LookupLanceDDLTarget(
+        context, parsed, "Index target must be an attached Lance table");
     if (parse_data->kind != LanceIndexStmtKind::Show) {
       StatementProperties properties;
       properties.RegisterDBModify(

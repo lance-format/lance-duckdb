@@ -2,7 +2,6 @@
 #include "lance_parser.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/json_document.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_set.hpp"
@@ -104,6 +103,33 @@ LanceMaintenanceWriteInit(ClientContext &context,
   return LanceMaintenanceInitGlobal(context, input);
 }
 
+// Keep the resolved target kind in the plan parameters. Rebinding a
+// serialized plan must not reinterpret a table name as a relative path.
+static LanceResolvedDataset
+ResolveMaintenanceTarget(ClientContext &context, const vector<Value> &args,
+                         idx_t arity, const string &function_name) {
+  if (args.size() != arity && args.size() != arity + 1) {
+    throw BinderException("Invalid maintenance target");
+  }
+  if (!args[0].IsNull() &&
+      args[0].GetValue<string>().find('\0') != string::npos) {
+    throw BinderException("Lance maintenance target cannot contain a NUL byte");
+  }
+  if (args.size() == arity) {
+    return ResolveLanceMaintenanceString(context, args[0], function_name);
+  }
+  if (args[0].IsNull() || args.back().IsNull()) {
+    throw BinderException("Invalid maintenance target");
+  }
+  auto name = args[0].GetValue<string>();
+  if (name.empty()) {
+    throw InvalidInputException(
+        function_name + " requires a non-empty dataset path or table name");
+  }
+  const bool is_table = args.back().GetValue<bool>();
+  return ResolveLanceDDLTarget(context, {std::move(name), is_table});
+}
+
 struct LanceRefBindData final : public FunctionData {
   LanceDatasetReference table;
   idx_t oid;
@@ -145,7 +171,7 @@ static void LanceRefExecute(ClientContext &context, TableFunctionInput &input,
     throw TransactionException("Lance %s changes require autocommit",
                                data.change.Kind());
   }
-  auto target = data.table.Resolve(context);
+  auto target = ResolveLanceDDLTarget(context, data.table);
   auto &table = *target.table;
   if (table.oid != data.oid || !table.IsNamespaceBacked() ||
       !table.NamespaceConfig().IsDirectory()) {
@@ -167,13 +193,8 @@ LanceMaintenanceBind(ClientContext &context, TableFunctionBindInput &input,
                      vector<LogicalType> &return_types,
                      vector<Identifier> &names, LanceMaintenanceOp op,
                      idx_t expected_inputs, string options_json = {}) {
-  if (input.inputs.size() != expected_inputs) {
-    throw BinderException("invalid argument count");
-  }
-
-  auto target = ResolveLanceDataset(context, input.inputs[0],
-                                    LanceResolvePolicy::FALLBACK_TO_PATH,
-                                    "__lance_maintenance");
+  auto target = ResolveMaintenanceTarget(context, input.inputs, expected_inputs,
+                                         "__lance_maintenance");
   string index_name;
   switch (op) {
   case LanceMaintenanceOp::COMPACT:
@@ -337,7 +358,7 @@ static void LanceMaintenanceFunc(ClientContext &context,
   const char *options_ptr =
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
 
-  auto target = bind_data.dataset_ref.Resolve(context);
+  auto target = ResolveLanceDDLTarget(context, bind_data.dataset_ref);
   // Arm before any ticket is reserved, so a cleanup-first test can hold the
   // cleanup ticket deterministically even on the connections that only run a
   // non-destructive cleanup.
@@ -500,12 +521,8 @@ static unique_ptr<FunctionData>
 LanceShowAutoCleanupBind(ClientContext &context, TableFunctionBindInput &input,
                          vector<LogicalType> &return_types,
                          vector<Identifier> &names) {
-  if (input.inputs.size() != 1) {
-    throw BinderException("__lance_show_auto_cleanup requires 1 argument");
-  }
-  auto dataset_ref = ResolveLanceDataset(context, input.inputs[0],
-                                         LanceResolvePolicy::FALLBACK_TO_PATH,
-                                         "__lance_show_auto_cleanup")
+  auto dataset_ref = ResolveMaintenanceTarget(context, input.inputs, 1,
+                                              "__lance_show_auto_cleanup")
                          .Reference();
   return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
   names = {"Key", "Value"};
@@ -518,7 +535,8 @@ LanceShowAutoCleanupInitGlobal(ClientContext &context,
   auto &bind_data = input.bind_data->Cast<LanceAutoCleanupShowBindData>();
   const string prefix = "lance.auto_cleanup.";
   unordered_map<string, string> configs;
-  for (auto &entry : LanceReadConfig(context, bind_data.dataset_ref)) {
+  auto target = ResolveLanceDDLTarget(context, bind_data.dataset_ref);
+  for (auto &entry : LanceReadConfig(context, target)) {
     if (StringUtil::StartsWith(entry.first, prefix)) {
       configs.emplace(std::move(entry));
     }
@@ -574,6 +592,17 @@ static TableFunction LanceInternalShowAutoCleanupTableFunction() {
                        LanceShowAutoCleanupInitGlobal);
 }
 
+static TableFunction WithTargetKind(TableFunction function) {
+  function.GetSignature().AddPositionalOnly("is_table", LogicalType::BOOLEAN);
+  return function;
+}
+
+static TableFunctionSet MaintenanceOverloads(TableFunction function) {
+  TableFunctionSet functions(function);
+  functions.AddFunction(WithTargetKind(std::move(function)));
+  return functions;
+}
+
 static ParserExtensionPlanResult
 LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
                      unique_ptr<ParserExtensionParseData> parse_data_p) {
@@ -585,64 +614,69 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
   }
 
   ParserExtensionPlanResult result;
-  string target;
+  LanceDatasetReference target;
   if (parse_data->target.is_path) {
-    target = parse_data->target.dataset_uri;
+    // Unlike index DDL, maintenance also accepts a table name as a string.
+    const char *function_name =
+        parse_data->kind == LanceMaintenanceStmtKind::SHOW_AUTO_CLEANUP
+            ? "__lance_show_auto_cleanup"
+            : "__lance_maintenance";
+    target = ResolveLanceMaintenanceString(
+                 context, Value(parse_data->target.dataset_uri), function_name)
+                 .Reference();
   } else {
     auto qname = parse_data->target.table_name;
     if (qname.Path().empty()) {
       throw ParserException("expected dataset path or table identifier");
     }
     Binder::BindSchemaOrCatalog(context, qname);
-    auto &entry =
-        parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF
-            ? LookupLanceRefTarget(context, qname)
-            : Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
     if (parse_data->kind == LanceMaintenanceStmtKind::CHANGE_REF) {
-      auto *table = dynamic_cast<LanceTableEntry *>(&entry);
       const auto *kind = parse_data->change.branch ? "Branch" : "Tag";
-      if (!table) {
-        throw BinderException("%s changes require an attached Lance table",
-                              kind);
-      }
-      if (!table->IsNamespaceBacked() ||
-          !table->NamespaceConfig().IsDirectory()) {
+      auto &table = LookupLanceRefTarget(
+          context, qname,
+          parse_data->change.branch
+              ? "Branch changes require an attached Lance table"
+              : "Tag changes require an attached Lance table");
+      if (!table.IsNamespaceBacked() ||
+          !table.NamespaceConfig().IsDirectory()) {
         throw NotImplementedException(
             "%s changes require a directory-attached Lance table", kind);
       }
       StatementProperties properties;
-      properties.RegisterDBModify(entry.ParentCatalog(), context,
+      properties.RegisterDBModify(table.ParentCatalog(), context,
                                   DatabaseModificationType::ALTER_TABLE);
       result.modified_databases = std::move(properties.modified_databases);
       auto info = make_shared_ptr<LanceRefInfo>();
-      info->data.table = {
-          table->schema.GetQualifiedName(table->name).ToString(), true};
+      info->data.table = LanceResolvedDataset{string(), &table}.Reference();
       info->data.change = parse_data->change;
-      info->data.oid = entry.oid;
+      info->data.oid = table.oid;
       result.function = TableFunction("__lance_mutate_ref", {}, LanceRefExecute,
                                       LanceRefBind, LanceMaintenanceInitGlobal);
       result.function.function_info = std::move(info);
       result.function.verify_serialization = false;
       return result;
     }
-    auto &table = entry.Cast<TableCatalogEntry>();
-    target = table.schema.GetQualifiedName(table.name).ToString();
+    auto &table = LookupLanceDDLTarget(
+        context, qname, "Maintenance target must be an attached Lance table");
+    target = LanceResolvedDataset{string(), &table}.Reference();
   }
 
   switch (parse_data->kind) {
   case LanceMaintenanceStmtKind::COMPACT:
     result.function = LanceInternalCompactTableFunction();
-    result.parameters = {Value(target), Value(parse_data->options_json)};
+    result.parameters = {Value(target.identifier),
+                         Value(parse_data->options_json)};
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
   case LanceMaintenanceStmtKind::CLEANUP:
     result.function = LanceInternalCleanupTableFunction();
-    result.parameters = {Value(target), Value(parse_data->options_json)};
+    result.parameters = {Value(target.identifier),
+                         Value(parse_data->options_json)};
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
   case LanceMaintenanceStmtKind::OPTIMIZE_INDEX:
     result.function = LanceInternalOptimizeIndexTableFunction();
-    result.parameters = {Value(target),
+    result.parameters = {Value(target.identifier),
                          parse_data->index_name.empty()
                              ? Value(LogicalType::VARCHAR)
                              : Value(parse_data->index_name),
@@ -652,7 +686,7 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
   case LanceMaintenanceStmtKind::SET_AUTO_CLEANUP:
   case LanceMaintenanceStmtKind::UNSET_AUTO_CLEANUP:
     result.function = LanceInternalSetAutoCleanupTableFunction();
-    result.parameters = {Value(target),
+    result.parameters = {Value(target.identifier),
                          parse_data->kind ==
                                  LanceMaintenanceStmtKind::UNSET_AUTO_CLEANUP
                              ? Value(LogicalType::VARCHAR)
@@ -661,24 +695,30 @@ LanceMaintenancePlan(ParserExtensionInfo *, ClientContext &context,
     break;
   case LanceMaintenanceStmtKind::SHOW_AUTO_CLEANUP:
     result.function = LanceInternalShowAutoCleanupTableFunction();
-    result.parameters = {Value(target)};
+    result.parameters = {Value(target.identifier)};
     result.return_type = StatementReturnType::QUERY_RESULT;
     break;
   default:
     throw InternalException("unknown maintenance statement kind");
   }
+  result.function = WithTargetKind(std::move(result.function));
+  result.parameters.push_back(Value::BOOLEAN(target.is_table));
   return result;
 }
 
 void RegisterLanceMaintenance(ExtensionLoader &loader) {
-  loader.RegisterFunction(LanceInternalCompactTableFunction());
-  loader.RegisterFunction(LanceInternalCleanupTableFunction());
-  loader.RegisterFunction(LanceInternalOptimizeIndexTableFunction());
-  TableFunctionSet auto_cleanup("__lance_set_auto_cleanup");
-  auto_cleanup.AddFunction(LanceInternalSetAutoCleanupTableFunction());
+  loader.RegisterFunction(
+      MaintenanceOverloads(LanceInternalCompactTableFunction()));
+  loader.RegisterFunction(
+      MaintenanceOverloads(LanceInternalCleanupTableFunction()));
+  loader.RegisterFunction(
+      MaintenanceOverloads(LanceInternalOptimizeIndexTableFunction()));
+  auto auto_cleanup =
+      MaintenanceOverloads(LanceInternalSetAutoCleanupTableFunction());
   auto_cleanup.AddFunction(LanceInternalSetAutoCleanupTableFunction(true));
   loader.RegisterFunction(std::move(auto_cleanup));
-  loader.RegisterFunction(LanceInternalShowAutoCleanupTableFunction());
+  loader.RegisterFunction(
+      MaintenanceOverloads(LanceInternalShowAutoCleanupTableFunction()));
 }
 
 void RegisterLanceMaintenanceParser(DBConfig &config) {
