@@ -650,5 +650,48 @@ dq_paren_idx	<REGEX>:.*	escaped.`a)b`	8	<REGEX>:.*|NULL
 dq_quote_idx	<REGEX>:.*	escaped.`a"b`	8	<REGEX>:.*|NULL
 dq_vec_idx	<REGEX>:.*	vector	8	<REGEX>:.*|NULL
 
+# Internal index plans use TableFunctionInfo with verify_serialization = false.
+statement ok
+SET debug_verify_serializer = true;
+
+statement ok
+CREATE INDEX ser_path_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance' ("select")
+USING BTREE WITH (replace = true);
+
+query TTTITIIIII
+SHOW INDEXES ON '{TEST_DIR}/index_ddl_double_quoted.lance' WITH COVERAGE;
+----
+dq_comma_idx	<REGEX>:.*	escaped.`a,b`	8	<REGEX>:.*|NULL	1	1	1	0	0
+dq_dot_idx	<REGEX>:.*	escaped.`literal.dot`	8	<REGEX>:.*|NULL	1	1	1	0	0
+dq_keyword_idx	<REGEX>:.*	select	8	<REGEX>:.*|NULL	1	1	1	0	0
+dq_paren_idx	<REGEX>:.*	escaped.`a)b`	8	<REGEX>:.*|NULL	1	1	1	0	0
+dq_quote_idx	<REGEX>:.*	escaped.`a"b`	8	<REGEX>:.*|NULL	1	1	1	0	0
+dq_vec_idx	<REGEX>:.*	vector	8	<REGEX>:.*|NULL	1	1	1	0	0
+ser_path_idx	<REGEX>:.*	select	8	<REGEX>:.*|NULL	1	1	1	0	0
+
+statement ok
+DROP INDEX ser_path_idx ON '{TEST_DIR}/index_ddl_double_quoted.lance';
+
+statement ok
+CREATE INDEX ser_tbl_idx ON dq_ns.main.index_ddl_double_quoted ("select")
+USING BTREE;
+
+query TTTIT
+SHOW INDEXES ON dq_ns.main.index_ddl_double_quoted;
+----
+dq_comma_idx	<REGEX>:.*	escaped.`a,b`	8	<REGEX>:.*|NULL
+dq_dot_idx	<REGEX>:.*	escaped.`literal.dot`	8	<REGEX>:.*|NULL
+dq_keyword_idx	<REGEX>:.*	select	8	<REGEX>:.*|NULL
+dq_paren_idx	<REGEX>:.*	escaped.`a)b`	8	<REGEX>:.*|NULL
+dq_quote_idx	<REGEX>:.*	escaped.`a"b`	8	<REGEX>:.*|NULL
+dq_vec_idx	<REGEX>:.*	vector	8	<REGEX>:.*|NULL
+ser_tbl_idx	<REGEX>:.*	select	8	<REGEX>:.*|NULL
+
+statement ok
+DROP INDEX ser_tbl_idx ON dq_ns.main.index_ddl_double_quoted;
+
+statement ok
+RESET debug_verify_serializer;
+
 statement ok
 DETACH dq_ns;

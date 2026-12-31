@@ -9,6 +9,9 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 project(${TARGET_NAME})
 include_directories(src/include)
 
+set(LANCE_PARSER_SOURCES src/lance_parser.cpp src/lance_index_parser.cpp
+                         src/lance_maintenance_parser.cpp)
+
 set(EXTENSION_SOURCES
     src/lance_extension.cpp
     src/lance_blob.cpp
@@ -39,6 +42,7 @@ set(EXTENSION_SOURCES
     src/lance_expr_ir.cpp
     src/lance_write.cpp
     src/lance_index.cpp
+    ${LANCE_PARSER_SOURCES}
     src/lance_range_read.cpp
     src/lance_arrow_compat.cpp
     src/lance_resolver.cpp)
@@ -258,3 +262,26 @@ install(
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+
+if((BUILD_MAIN_DUCKDB_LIBRARY OR PREBUILT_BINARY) AND NOT CLANG_TIDY)
+  add_executable(lance_parser_test EXCLUDE_FROM_ALL test/lance_parser_test.cc
+                                                    ${LANCE_PARSER_SOURCES})
+  target_link_libraries(lance_parser_test PRIVATE duckdb_static
+                                                  ${DUCKDB_EXTRA_LINK_FLAGS})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES
+                                            "Clang")
+    target_link_libraries(lance_parser_test PRIVATE atomic)
+  endif()
+  target_compile_definitions(lance_parser_test PRIVATE DUCKDB_FORCE_ASSERT)
+  if(MSVC)
+    target_compile_options(lance_parser_test PRIVATE /UDUCKDB_BUILD_LIBRARY)
+    target_compile_definitions(lance_parser_test PRIVATE DUCKDB_STATIC_BUILD)
+  else()
+    target_compile_options(lance_parser_test PRIVATE -UDUCKDB_BUILD_LIBRARY)
+  endif()
+  add_custom_target(
+    lance_parser_tests
+    COMMAND $<TARGET_FILE:lance_parser_test>
+    DEPENDS lance_parser_test
+    USES_TERMINAL)
+endif()

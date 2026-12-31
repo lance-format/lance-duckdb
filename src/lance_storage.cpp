@@ -47,6 +47,7 @@
 #include "lance_ffi.hpp"
 #include "lance_insert.hpp"
 #include "lance_merge.hpp"
+#include "lance_parser.hpp"
 #include "lance_resolver.hpp"
 #include "lance_session_state.hpp"
 #include "lance_storage.hpp"

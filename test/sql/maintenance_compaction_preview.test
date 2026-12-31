@@ -24,14 +24,27 @@ CREATE INDEX by_id ON p.main.docs (id) USING BTREE;
 statement ok
 CREATE TEMP TABLE files_before AS SELECT file FROM glob('{TEST_DIR}/preview/docs.lance/**/*');
 
-# DuckDB can replace a statement by reparsing its SQL before binding.
+# Copying or reparsing a preview must not turn it into a write.
+foreach verification none copy_statement reparse_statement
+
 statement ok
-SET debug_verify_statement='reparse_statement';
+SET debug_verify_statement='{verification}';
 
 query TTT
 OPTIMIZE p.main.docs WITH (max_source_fragments=1, dry_run=true);
 ----
 compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"selected_tasks":0.*
+
+# Plain decimals are numeric, while exponent notation stays a string as on main.
+query TTT
+OPTIMIZE p.main.docs WITH (materialize_deletions_threshold=0.1, dry_run=true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*
+
+statement error
+OPTIMIZE p.main.docs WITH (materialize_deletions_threshold=1e-1, dry_run=true);
+----
+invalid type: string "1e-1", expected f32
 
 statement ok
 BEGIN TRANSACTION READ ONLY;
@@ -51,9 +64,6 @@ VACUUM LANCE p.main.docs WITH (versions=[1], dry_run=true);
 ----
 cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"old_versions":1[,}].*
 
-statement ok
-RESET debug_verify_statement;
-
 statement error
 OPTIMIZE p.main.docs WITH (dry_run=false);
 ----
@@ -61,6 +71,11 @@ read-only mode
 
 statement ok
 ROLLBACK;
+
+statement ok
+RESET debug_verify_statement;
+
+endloop
 
 statement error
 OPTIMIZE p.main.docs WITH (dry_run='true');
