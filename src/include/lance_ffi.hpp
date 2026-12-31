@@ -360,12 +360,16 @@ LanceNamedFieldStats *lance_dataset_list_named_field_stats(void *dataset,
 void lance_free_named_field_stats_list(LanceNamedFieldStats *ptr, size_t len);
 // Scans the listed fragments, in their order. `slice_rows` < 0 scans them
 // whole; otherwise there is one fragment and only its physical rows
-// [slice_offset, slice_offset + slice_rows) are read.
+// [slice_offset, slice_offset + slice_rows) are read. With `condition_ir`, rows
+// on which it is not true get NULL in `conditional_columns`, and the row order
+// is undefined.
 void *lance_create_fragment_stream_ir(
     void *dataset, const uint64_t *fragment_ids, size_t fragment_ids_len,
     int64_t slice_offset, int64_t slice_rows, const char **columns,
     size_t columns_len, uint8_t nested_projection, const uint8_t *filter_ir,
-    size_t filter_ir_len, uint8_t scan_in_order);
+    size_t filter_ir_len, const char **conditional_columns,
+    size_t conditional_columns_len, const uint8_t *condition_ir,
+    size_t condition_ir_len, uint8_t scan_in_order);
 void *lance_create_dataset_stream_ir(void *dataset, const char **columns,
                                      size_t columns_len,
                                      uint8_t nested_projection,

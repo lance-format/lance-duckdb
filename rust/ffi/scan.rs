@@ -12,6 +12,7 @@ use super::util::{
     FfiError, FfiResult,
 };
 
+use datafusion_expr::Expr;
 use lance::dataset::scanner::{FragmentSlice, Scanner};
 use lance::dataset::ProjectionRequest;
 use lance_core::datatypes::Schema;
@@ -57,6 +58,10 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
     nested_projection: u8,
     filter_ir: *const u8,
     filter_ir_len: usize,
+    conditional_columns: *const *const c_char,
+    conditional_columns_len: usize,
+    condition_ir: *const u8,
+    condition_ir_len: usize,
     scan_in_order: u8,
 ) -> *mut c_void {
     match create_fragment_stream_ir_inner(
@@ -70,6 +75,10 @@ pub unsafe extern "C" fn lance_create_fragment_stream_ir(
         nested_projection != 0,
         filter_ir,
         filter_ir_len,
+        conditional_columns,
+        conditional_columns_len,
+        condition_ir,
+        condition_ir_len,
         scan_in_order != 0,
     ) {
         Ok(stream) => {
@@ -95,6 +104,10 @@ fn create_fragment_stream_ir_inner(
     nested_projection: bool,
     filter_ir: *const u8,
     filter_ir_len: usize,
+    conditional_columns: *const *const c_char,
+    conditional_columns_len: usize,
+    condition_ir: *const u8,
+    condition_ir_len: usize,
     scan_in_order: bool,
 ) -> FfiResult<StreamHandle> {
     let handle = unsafe { super::util::dataset_handle(dataset)? };
@@ -145,21 +158,18 @@ fn create_fragment_stream_ir_inner(
             })?;
     }
 
-    let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
-    project_scan(
-        &mut scan,
-        handle.dataset.schema(),
-        &projection,
-        nested_projection,
-    )
-    .map_err(|err| {
-        FfiError::new(
-            ErrorCode::FragmentScan,
-            format!("fragment scan project: {err}"),
-        )
-    })?;
+    scan.scan_in_order(scan_in_order);
 
-    let filter = unsafe {
+    let project = |scan: &mut Scanner, columns: &[String]| {
+        project_scan(scan, handle.dataset.schema(), columns, nested_projection).map_err(|err| {
+            FfiError::new(
+                ErrorCode::FragmentScan,
+                format!("fragment scan project: {err}"),
+            )
+        })
+    };
+    let projection = unsafe { optional_cstr_array(columns, columns_len, "columns")? };
+    let mut filter = unsafe {
         parse_optional_filter_ir(
             filter_ir,
             filter_ir_len,
@@ -167,13 +177,54 @@ fn create_fragment_stream_ir_inner(
             "fragment filter_ir",
         )?
     };
+    let condition = unsafe {
+        parse_optional_filter_ir(
+            condition_ir,
+            condition_ir_len,
+            ErrorCode::FragmentScan,
+            "fragment condition_ir",
+        )?
+    };
+
+    // Lance reads wide columns after the filter. Give the rows that do not need
+    // them a scan of their own, without the columns.
+    let mut rest = None;
+    if let Some(condition) = condition {
+        let conditional = unsafe {
+            optional_cstr_array(
+                conditional_columns,
+                conditional_columns_len,
+                "conditional_columns",
+            )?
+        };
+        let mut columns = projection.clone();
+        columns.retain(|column| !conditional.contains(column));
+        if columns.is_empty() {
+            return Err(FfiError::new(
+                ErrorCode::InvalidArgument,
+                "a conditional scan needs an unconditional column",
+            ));
+        }
+        let and_filter = |expr: Expr| match filter.clone() {
+            Some(filter) => filter.and(expr),
+            None => expr,
+        };
+        let mut scan = scan.clone();
+        project(&mut scan, &columns)?;
+        scan.filter_expr(and_filter(condition.clone().is_not_true()));
+        rest = Some(scan);
+        filter = Some(and_filter(condition));
+    }
+
+    project(&mut scan, &projection)?;
     if let Some(filter) = filter {
         scan.filter_expr(filter);
     }
-
-    scan.scan_in_order(scan_in_order);
-    let stream = LanceStream::from_scanner(scan)
-        .map_err(|err| FfiError::new(ErrorCode::StreamCreate, format!("stream create: {err}")))?;
+    let stream = match rest {
+        Some(rest) => LanceStream::from_disjoint_scanners(scan, rest),
+        None => LanceStream::from_scanner(scan),
+    }
+    .map_err(|err| FfiError::new(ErrorCode::StreamCreate, format!("stream create: {err}")))?;
     Ok(StreamHandle::Lance(stream))
 }
 
@@ -513,6 +564,10 @@ mod tests {
             ptr::null(),
             0,
             false,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
             ptr::null(),
             0,
             true,

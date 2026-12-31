@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use arrow::array::{new_null_array, Array, AsArray, RecordBatch, RecordBatchOptions, UInt64Array};
@@ -8,10 +7,13 @@ use arrow::datatypes::Schema as ArrowSchema;
 use arrow::datatypes::SchemaRef;
 use arrow::datatypes::{Field, UInt64Type};
 use datafusion::physical_plan::{display::DisplayableExecutionPlan, ExecutionPlan};
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use lance::dataset::fragment::FileFragment;
 use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner};
 use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use lance::dataset::{Dataset, ProjectionRequest, TakeBuilder};
+use lance::io::RecordBatchStream;
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::{DeletionVector, OffsetMapper};
@@ -71,7 +73,7 @@ pub(crate) fn fill_missing_columns(
 
 /// A stream wrapper that holds the Lance RecordBatchStream
 pub struct LanceStream {
-    stream: Pin<Box<DatasetRecordBatchStream>>,
+    stream: BoxStream<'static, lance::Result<RecordBatch>>,
     pad_schema: Option<SchemaRef>,
     search_plan: Option<Arc<dyn ExecutionPlan>>,
 }
@@ -82,7 +84,29 @@ impl LanceStream {
         let stream = crate::runtime::block_on(scanner.try_into_stream())??;
 
         Ok(Self {
-            stream: Box::pin(stream),
+            stream: stream.boxed(),
+            pad_schema: None,
+            search_plan: None,
+        })
+    }
+
+    /// Returns the rows of both scans in any order. `rest` projects a subset of
+    /// the columns of `scanner`; its rows get NULL for the others.
+    pub fn from_disjoint_scanners(
+        scanner: Scanner,
+        rest: Scanner,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (rows, rest) = crate::runtime::block_on(async {
+            futures::try_join!(scanner.try_into_stream(), rest.try_into_stream())
+        })??;
+        let schema = nullable_output_schema(rows.schema());
+        let rest = rest.and_then(move |batch| {
+            let padded = fill_missing_columns(batch, &schema)
+                .map_err(|err| lance::Error::internal(format!("fill skipped columns: {err}")));
+            std::future::ready(padded)
+        });
+        Ok(Self {
+            stream: stream::select(rows, rest).boxed(),
             pad_schema: None,
             search_plan: None,
         })
@@ -103,7 +127,7 @@ impl LanceStream {
                 Ok::<_, lance::Error>((plan, batches))
             })??;
             Self {
-                stream: Box::pin(DatasetRecordBatchStream::new(batches)),
+                stream: DatasetRecordBatchStream::new(batches).boxed(),
                 pad_schema: None,
                 search_plan: Some(plan),
             }
@@ -122,8 +146,6 @@ impl LanceStream {
 
     /// Get the next batch from the stream
     pub fn next(&mut self) -> Result<Option<RecordBatch>, lance::Error> {
-        use futures::StreamExt;
-
         crate::runtime::block_on(async {
             match self.stream.next().await {
                 Some(Ok(batch)) => {
