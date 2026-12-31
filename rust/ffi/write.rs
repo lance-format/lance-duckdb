@@ -630,7 +630,6 @@ fn convert_list_array_to_fixed_size(
 fn existing_dataset_context(
     destination: &WriterDestination,
     store_params: &ObjectStoreParams,
-    must_resolve: bool,
 ) -> FfiResult<Option<(Schema, String, bool)>> {
     let opened;
     let dataset = match destination {
@@ -643,21 +642,20 @@ fn existing_dataset_context(
                 Ok(Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. })) => {
                     return Ok(None)
                 }
-                // A write that depends on the existing dataset's setting
-                // must propagate a load failure.
-                Ok(Err(err)) if must_resolve => {
+                // Every caller resolves the existing dataset for its schema,
+                // version and settings, so a load failure must not be swallowed.
+                Ok(Err(err)) => {
                     return Err(FfiError::new(
                         ErrorCode::DatasetWriteOpen,
                         format!("open existing dataset: {err}"),
                     ))
                 }
-                Err(err) if must_resolve => {
+                Err(err) => {
                     return Err(FfiError::new(
                         ErrorCode::DatasetWriteOpen,
                         format!("runtime: {err}"),
                     ))
                 }
-                _ => return Ok(None),
             };
             &opened
         }
@@ -1445,7 +1443,7 @@ fn open_writer_inner(
     // without a request leaves the setting to Lance and needs no load.
     if appends || (stable_row_ids.is_some() && matches!(write_mode, WriteMode::Overwrite)) {
         if let Some((existing, version, stable)) =
-            existing_dataset_context(&destination, &store_params, stable_row_ids.is_some())?
+            existing_dataset_context(&destination, &store_params)?
         {
             existing_stable_row_ids = Some(stable);
             if appends {
@@ -2293,6 +2291,10 @@ pub unsafe extern "C" fn lance_free_transaction(transaction: *mut c_void) {
         let _ = UncommittedTransaction::from_raw(transaction);
     }
 }
+
+#[cfg(test)]
+#[path = "test/existing_dataset_context.rs"]
+mod existing_dataset_context_tests;
 
 #[cfg(test)]
 mod fixed_size_list_guard_tests {
