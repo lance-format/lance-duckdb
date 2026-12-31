@@ -100,22 +100,9 @@ static int32_t ResolveSourceCallback(void *opaque, const char *uri,
       *out_error = SOURCE_CALLBACK_RESULT.error.c_str();
       return -1;
     }
-    if (SOURCE_CALLBACK_RESULT.keys.size() !=
-        SOURCE_CALLBACK_RESULT.values.size()) {
-      SOURCE_CALLBACK_RESULT.error =
-          "Lance source storage option keys/values size mismatch";
-      *out_error = SOURCE_CALLBACK_RESULT.error.c_str();
-      return -1;
-    }
-    SOURCE_CALLBACK_RESULT.key_ptrs.reserve(SOURCE_CALLBACK_RESULT.keys.size());
-    SOURCE_CALLBACK_RESULT.value_ptrs.reserve(
-        SOURCE_CALLBACK_RESULT.values.size());
-    for (auto &key : SOURCE_CALLBACK_RESULT.keys) {
-      SOURCE_CALLBACK_RESULT.key_ptrs.push_back(key.c_str());
-    }
-    for (auto &value : SOURCE_CALLBACK_RESULT.values) {
-      SOURCE_CALLBACK_RESULT.value_ptrs.push_back(value.c_str());
-    }
+    BuildStorageOptionPointerArrays(
+        SOURCE_CALLBACK_RESULT.keys, SOURCE_CALLBACK_RESULT.values,
+        SOURCE_CALLBACK_RESULT.key_ptrs, SOURCE_CALLBACK_RESULT.value_ptrs);
     *out_count = SOURCE_CALLBACK_RESULT.keys.size();
     if (*out_count > 0) {
       *out_keys = SOURCE_CALLBACK_RESULT.key_ptrs.data();

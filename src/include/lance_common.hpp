@@ -91,6 +91,10 @@ void ResolveLanceDirectoryStorageOptions(ClientContext &context,
                                          string &out_open_path,
                                          vector<string> &out_option_keys,
                                          vector<string> &out_option_values);
+void AppendStorageOptionPointers(const vector<string> &option_keys,
+                                 const vector<string> &option_values,
+                                 vector<const char *> &out_key_ptrs,
+                                 vector<const char *> &out_value_ptrs);
 void BuildStorageOptionPointerArrays(const vector<string> &option_keys,
                                      const vector<string> &option_values,
                                      vector<const char *> &out_key_ptrs,

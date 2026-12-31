@@ -495,15 +495,8 @@ void BuildLanceBlobSourceOptionArrays(
   for (idx_t i = 0; i < source_options.uris.size(); i++) {
     auto &keys = source_options.keys[i];
     auto &values = source_options.values[i];
-    if (keys.size() != values.size()) {
-      throw InternalException(
-          "Lance batch source option keys/values size mismatch");
-    }
+    AppendStorageOptionPointers(keys, values, out.all_keys, out.all_values);
     out.counts.push_back(keys.size());
-    for (idx_t j = 0; j < keys.size(); j++) {
-      out.all_keys.push_back(keys[j].c_str());
-      out.all_values.push_back(values[j].c_str());
-    }
   }
   // Per-URI offsets are only meaningful once all option pointers are final.
   idx_t offset = 0;

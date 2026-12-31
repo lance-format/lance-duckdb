@@ -154,13 +154,16 @@ WHERE database_name IN ('bad_dir_ns', 'bad_rest_ns');
 ----
 0
 
+statement ok
+COPY (SELECT 'source'::BLOB) TO '{TEST_DIR}/source.bin' (FORMAT BLOB);
+
 # Secret-supplied storage options (both value and map key) with embedded NUL
 # bytes are rejected before crossing the C-string FFI boundary.
 statement ok
 CREATE SECRET nul_storage_val_secret (
   TYPE LANCE,
   PROVIDER config,
-  SCOPE 's3://nul-secret-val-bucket/',
+  SCOPE ['s3://nul-secret-val-bucket/', '{TEMP_DIR_ABSOLUTE}/source.bin'],
   ACCESS_KEY_ID ('ak' || chr(0) || 'extra'),
   SECRET_ACCESS_KEY 'sk',
   REGION 'us-east-1',
@@ -174,6 +177,13 @@ SELECT * FROM __lance_scan('s3://nul-secret-val-bucket/docs.lance');
 ----
 Lance storage option cannot contain a NUL byte
 
+# Ingest resolves options for the source independently of the local target.
+statement error
+COPY (SELECT lance_blob_ingest('file://{TEMP_DIR_ABSOLUTE}/source.bin') AS payload)
+TO '{TEST_DIR}/nul_ingest.lance' (FORMAT lance);
+----
+Lance storage option cannot contain a NUL byte
+
 statement ok
 DROP SECRET nul_storage_val_secret;
 
@@ -181,7 +191,7 @@ statement ok
 CREATE SECRET nul_storage_key_secret (
   TYPE LANCE,
   PROVIDER config,
-  SCOPE 's3://nul-secret-key-bucket/',
+  SCOPE ['s3://nul-secret-key-bucket/', 'file://{TEMP_DIR_ABSOLUTE}/source.bin', '{TEMP_DIR_ABSOLUTE}/source.bin'],
   STORAGE_OPTIONS MAP {('opt' || chr(0) || 'key'): 'val'}
 );
 
@@ -190,8 +200,23 @@ SELECT * FROM __lance_scan('s3://nul-secret-key-bucket/docs.lance');
 ----
 Lance storage option cannot contain a NUL byte
 
+# Storing a reference needs no access. Reading its bytes invokes the resolver.
+statement ok
+COPY (SELECT lance_blob_ref('file://{TEMP_DIR_ABSOLUTE}/source.bin') AS payload)
+TO '{TEST_DIR}/nul_ref.lance' (FORMAT lance);
+
+statement error
+SELECT hex(payload) FROM '{TEST_DIR}/nul_ref.lance';
+----
+Lance storage option cannot contain a NUL byte
+
 statement ok
 DROP SECRET nul_storage_key_secret;
+
+query T
+SELECT hex(payload) FROM '{TEST_DIR}/nul_ref.lance';
+----
+736F75726365
 
 # REST namespace table lookups reject embedded NUL bytes in table identifiers
 # before issuing any remote request.
