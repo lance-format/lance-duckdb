@@ -928,16 +928,13 @@ public:
   }
 
   void RejectUnreadableWriteTarget(const QualifiedName &target) const {
-    const auto &catalog = target.Catalog().GetIdentifierName();
-    const auto &schema = target.Schema().GetIdentifierName();
-    const auto &name = target.Name().GetIdentifierName();
     for (const auto &table : unreadable_tables) {
-      if (table.name != name ||
-          (table.catalog == catalog && table.schema == schema)) {
+      if (table.name != target.Name() || (table.catalog == target.Catalog() &&
+                                          table.schema == target.Schema())) {
         continue;
       }
-      throw IOException("Failed to open Lance directory table '%s'%s", name,
-                        table.message);
+      throw IOException("Failed to open Lance directory table '%s'%s",
+                        target.Name().GetIdentifierName(), table.message);
     }
   }
 

@@ -72,6 +72,22 @@ DROP TABLE t;
 ----
 Failed to open Lance directory table 't'
 
+# Identifiers compare case-insensitively on both sides of the redirect.
+statement error
+ALTER TABLE T SET ('custom.note'='case-target');
+----
+Failed to open Lance directory table
+
+statement error
+DROP TABLE T;
+----
+Failed to open Lance directory table
+
+query I
+SELECT count(*) FROM lance_config('b.main.t') WHERE key = 'custom.note' AND value = 'case-target';
+----
+0
+
 query III
 SELECT (SELECT count(*) FROM b.main.t) AS rows,
        (SELECT max(version) FROM lance_versions('b.main.t')) AS version,
