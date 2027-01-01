@@ -20,7 +20,7 @@ BEGIN;
 statement error
 ALTER TABLE ns.t SET AUTO_CLEANUP WITH (interval = 1, older_than = '0s', retain_versions = 1);
 ----
-AUTO_CLEANUP changes require autocommit
+AUTO_CLEANUP changes require autocommit: Lance commits the cleanup policy immediately and ROLLBACK cannot undo it
 
 statement ok
 ROLLBACK;
@@ -32,7 +32,7 @@ BEGIN;
 statement error
 ALTER TABLE '{TEST_DIR}/ac_tx/t.lance' SET AUTO_CLEANUP WITH (interval = 1, older_than = '0s', retain_versions = 1);
 ----
-AUTO_CLEANUP changes require autocommit
+AUTO_CLEANUP changes require autocommit: Lance commits the cleanup policy immediately and ROLLBACK cannot undo it
 
 statement ok
 ROLLBACK;
@@ -47,7 +47,7 @@ BEGIN;
 statement error
 EXECUTE set_policy;
 ----
-AUTO_CLEANUP changes require autocommit
+AUTO_CLEANUP changes require autocommit: Lance commits the cleanup policy immediately and ROLLBACK cannot undo it
 
 statement ok
 ROLLBACK;
@@ -107,7 +107,7 @@ BEGIN;
 statement error
 ALTER TABLE ns.t UNSET AUTO_CLEANUP;
 ----
-AUTO_CLEANUP changes require autocommit
+AUTO_CLEANUP changes require autocommit: Lance commits the cleanup policy immediately and ROLLBACK cannot undo it
 
 statement ok
 ROLLBACK;

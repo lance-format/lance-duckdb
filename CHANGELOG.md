@@ -25,6 +25,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Changed
 
+- `SET`/`UNSET AUTO_CLEANUP` now require autocommit. Lance commits the cleanup policy immediately and that commit can run cleanup under the new policy, so `ROLLBACK` cannot undo it. Commit the transaction before changing the policy.
 - `COPY`, `CREATE TABLE`, and CTAS now default new or replaced datasets to Lance data storage version `2.2`.
 
 ## [0.5.1] - 2026-02-10

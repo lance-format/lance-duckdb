@@ -396,7 +396,9 @@ static void LanceMaintenanceFunc(ClientContext &context,
     // Lance commits the policy immediately and that commit can already clean
     // up under the new policy, so ROLLBACK restores neither.
     if (bind_data.op == LanceMaintenanceOp::AUTO_CLEANUP) {
-      throw TransactionException("AUTO_CLEANUP changes require autocommit");
+      throw TransactionException(
+          "AUTO_CLEANUP changes require autocommit: Lance commits the cleanup "
+          "policy immediately and ROLLBACK cannot undo it");
     }
   }
   const char *options_ptr =
