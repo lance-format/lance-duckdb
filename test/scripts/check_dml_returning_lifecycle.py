@@ -108,21 +108,27 @@ def main() -> None:
                     )
                 assert results[0] == results[1], (action, results)
 
-            # TableInfo has no SQL QueryEnd. Its failed lookup must not carry
-            # over to the next INSERT on the same connection.
-            broken = Path(directory) / "plain.lance"
+            # Appender resolves its destination before planning the INSERT. The
+            # generated catalog qualification must not authorize a fallback.
+            broken = Path(directory) / "dest.lance"
             execute(connection, f"COPY (SELECT 1 AS id) TO '{broken}' (FORMAT lance)")
             (manifest,) = (broken / "_versions").glob("*.manifest")
             manifest.write_bytes(b"unreadable")
-            describe = bind(
-                "table_description_create_ext", c.c_int, ptr, c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(ptr)
-            )
-            description = ptr()
+            execute(connection, "CREATE TABLE memory.main.dest AS SELECT 11 AS id")
+            execute(connection, "SET search_path='ns.main,memory.main'")
+            create = bind("appender_create", c.c_int, ptr, c.c_char_p, c.c_char_p, c.POINTER(ptr))
+            appender = ptr()
             try:
-                assert describe(connection, b"ns", b"main", b"plain", c.byref(description)) == 1
+                assert create(connection, None, b"dest", c.byref(appender)) == 0
+                assert bind("append_int32", c.c_int, ptr, c.c_int32)(appender, 12) == 0
+                assert bind("appender_end_row", c.c_int, ptr)(appender) == 0
+                assert bind("appender_flush", c.c_int, ptr)(appender) == 1
+                message = bind("appender_error", c.c_char_p, ptr)(appender)
+                assert b"Failed to open Lance directory table 'dest'" in message, message
             finally:
-                bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
-            assert execute(connection, "INSERT INTO plain VALUES (42, 0) RETURNING id", scalar=True) == 42
+                bind("appender_destroy", c.c_int, c.POINTER(ptr))(c.byref(appender))
+            assert execute(observer, "SELECT count(*) FROM memory.main.dest", scalar=True) == 1
+            execute(connection, "RESET search_path")
 
             execute(connection, "CREATE TABLE ns.main.bounded (id BIGINT, payload VARCHAR)")
             execute(connection, "SET memory_limit='16MB'; SET temp_directory=''")

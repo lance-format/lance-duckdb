@@ -937,7 +937,17 @@ public:
   };
 
   QualifiedName dml_target;
-  vector<UnreadableTable> unreadable_tables;
+
+  bool HasUnreadableTables() const { return !unreadable_tables.empty(); }
+
+  void RecordUnreadableTable(ClientContext &context, const string &catalog,
+                             const string &schema, const string &name,
+                             const string &message) {
+    // A later lazy snapshot binding must not clear a failure recorded before
+    // the first SnapshotPath call of the same statement.
+    BeginSnapshotBinding(context);
+    unreadable_tables.push_back({catalog, schema, name, message});
+  }
 
   void RejectUnreadableWriteTarget(const QualifiedName &target) const {
     for (const auto &table : unreadable_tables) {
@@ -956,6 +966,7 @@ public:
       directory_names.clear();
       directory_roots.clear();
       rest_names.clear();
+      unreadable_tables.clear();
       snapshot_query_id = query_id;
     }
   }
@@ -999,6 +1010,7 @@ private:
   idx_t snapshot_query_id = DConstants::INVALID_INDEX;
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
+  vector<UnreadableTable> unreadable_tables;
 };
 
 static void RecordLanceUnreadableTable(ClientContext &context,
@@ -1007,7 +1019,7 @@ static void RecordLanceUnreadableTable(ClientContext &context,
                                        const string &message) {
   auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
       "lance_catalog_entries");
-  state->unreadable_tables.push_back({catalog, schema, name, message});
+  state->RecordUnreadableTable(context, catalog, schema, name, message);
 }
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
@@ -3213,8 +3225,6 @@ static QualifiedName ParsedDMLTarget(SQLStatement &statement) {
 
 void BeginLanceWriteBinding(PlannerExtensionInput &input,
                             SQLStatement &statement) {
-  // Metadata APIs can look up tables outside a query, without a QueryEnd.
-  // Only failures from this bind can describe a redirected write.
   auto target = ParsedDMLTarget(statement);
   auto state = input.context.registered_state->Get<LanceCatalogQueryState>(
       "lance_catalog_entries");
@@ -3225,8 +3235,11 @@ void BeginLanceWriteBinding(PlannerExtensionInput &input,
     state = input.context.registered_state->GetOrCreate<LanceCatalogQueryState>(
         "lance_catalog_entries");
   }
-  state->unreadable_tables.clear();
-  state->dml_target = std::move(target);
+  // TableInfo can resolve a Relation or Appender target before planning.
+  // In that case even a fully qualified name can be the fallback DuckDB
+  // supplied. Only exempt source lookups made while binding this statement.
+  state->dml_target =
+      state->HasUnreadableTables() ? QualifiedName() : std::move(target);
 }
 
 static void CheckLanceWriteTargets(const LanceCatalogQueryState &state,
@@ -3323,7 +3336,7 @@ void ValidateLanceWriteTargets(PlannerExtensionInput &input,
                                LogicalOperator &plan) {
   auto state = input.context.registered_state->Get<LanceCatalogQueryState>(
       "lance_catalog_entries");
-  if (!state || state->unreadable_tables.empty()) {
+  if (!state || !state->HasUnreadableTables()) {
     return;
   }
   // DuckDB disambiguates catalog.table from schema.table. Only an explicit
