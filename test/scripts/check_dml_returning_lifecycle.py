@@ -128,6 +128,18 @@ def main() -> None:
             finally:
                 bind("appender_destroy", c.c_int, c.POINTER(ptr))(c.byref(appender))
             assert execute(observer, "SELECT count(*) FROM memory.main.dest", scalar=True) == 1
+
+            # A failed TableInfo outside a query must not veto an explicitly
+            # targeted ANALYZE. Run it immediately, before any query cleanup.
+            describe = bind(
+                "table_description_create_ext", c.c_int, ptr, c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(ptr)
+            )
+            description = ptr()
+            try:
+                assert describe(connection, b"ns", b"main", b"dest", c.byref(description)) == 1
+            finally:
+                bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
+            execute(connection, "ANALYZE memory.main.dest")
             execute(connection, "RESET search_path")
 
             execute(connection, "CREATE TABLE ns.main.bounded (id BIGINT, payload VARCHAR)")
