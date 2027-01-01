@@ -387,11 +387,17 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // Lance deletes files immediately. Check at execution so prepared and
   // path-based calls cannot remove history inside a transaction either.
   const bool dry_run = bind_data.mode == LanceMaintenanceMode::DRY_RUN;
-  if (bind_data.op == LanceMaintenanceOp::CLEANUP && !dry_run &&
-      !context.transaction.IsAutoCommit()) {
-    throw TransactionException(
-        "VACUUM LANCE requires autocommit. Use dry_run = true to preview "
-        "cleanup inside a transaction.");
+  if (!context.transaction.IsAutoCommit()) {
+    if (bind_data.op == LanceMaintenanceOp::CLEANUP && !dry_run) {
+      throw TransactionException(
+          "VACUUM LANCE requires autocommit. Use dry_run = true to preview "
+          "cleanup inside a transaction.");
+    }
+    // Lance commits the policy immediately and that commit can already clean
+    // up under the new policy, so ROLLBACK restores neither.
+    if (bind_data.op == LanceMaintenanceOp::AUTO_CLEANUP) {
+      throw TransactionException("AUTO_CLEANUP changes require autocommit");
+    }
   }
   const char *options_ptr =
       bind_data.options_json.empty() ? nullptr : bind_data.options_json.c_str();
@@ -403,13 +409,15 @@ static void LanceMaintenanceFunc(ClientContext &context,
   LanceFenceTestCleanupArm(context, target.path);
   // delete_unverified lists data files with no age cutoff, so it would delete
   // the files of a write that has not published its manifest yet. Fence the
-  // whole operation against writers of this dataset identity. COMPACT and
-  // OPTIMIZE_INDEX also write data/index files before publishing, so they take
-  // the writer side of the same fence.
+  // whole operation against writers of this dataset identity. COMPACT,
+  // OPTIMIZE_INDEX and AUTO_CLEANUP also write files before publishing their
+  // manifest, so they take the writer side of the same fence.
   const bool destructive_cleanup =
       bind_data.mode == LanceMaintenanceMode::DELETE_UNVERIFIED;
-  const bool writes_files = bind_data.op == LanceMaintenanceOp::COMPACT ||
-                            bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX;
+  const bool writes_files =
+      bind_data.op == LanceMaintenanceOp::COMPACT ||
+      bind_data.op == LanceMaintenanceOp::OPTIMIZE_INDEX ||
+      bind_data.op == LanceMaintenanceOp::AUTO_CLEANUP;
   LanceWriteTicketPtr cleanup_ticket;
   LanceWriteTicketPtr write_ticket;
   string cache_key;

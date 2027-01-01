@@ -1,0 +1,151 @@
+# name: test/sql/maintenance_auto_cleanup_transaction.test
+# description: AUTO_CLEANUP changes require autocommit
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/ac_tx' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t AS SELECT 1 AS id;
+
+statement ok
+INSERT INTO ns.t VALUES (2);
+
+# A table target registers a catalog modification before execution.
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.t SET AUTO_CLEANUP WITH (interval = 1, older_than = '0s', retain_versions = 1);
+----
+AUTO_CLEANUP changes require autocommit
+
+statement ok
+ROLLBACK;
+
+# A path target registers no catalog modification.
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE '{TEST_DIR}/ac_tx/t.lance' SET AUTO_CLEANUP WITH (interval = 1, older_than = '0s', retain_versions = 1);
+----
+AUTO_CLEANUP changes require autocommit
+
+statement ok
+ROLLBACK;
+
+# A prepared call has no catalog-bound write init either.
+statement ok
+PREPARE set_policy AS SELECT Operation FROM __lance_set_auto_cleanup('{TEST_DIR}/ac_tx/t.lance', '{"interval":1,"older_than":"0s","retain_versions":1}');
+
+statement ok
+BEGIN;
+
+statement error
+EXECUTE set_policy;
+----
+AUTO_CLEANUP changes require autocommit
+
+statement ok
+ROLLBACK;
+
+# Reads, previews and other maintenance stay available in a transaction.
+statement ok
+BEGIN;
+
+query TT
+SHOW MAINTENANCE ON ns.t;
+----
+enabled	false
+
+query TTT
+VACUUM LANCE ns.t WITH (versions = [1], dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*"old_versions":1[,}].*
+
+statement ok
+ROLLBACK;
+
+# Neither the config nor the history was changed by the rejected statements.
+query TT fresh
+SHOW MAINTENANCE ON ns.t;
+----
+enabled	false
+
+query I fresh
+SELECT id FROM ns.t AT (VERSION => 1);
+----
+1
+
+query I fresh
+SELECT max(version) FROM lance_versions('ns.t');
+----
+2
+
+# COMPACT/OPTIMIZE remain allowed in a writable transaction.
+statement ok
+BEGIN;
+
+query TTT
+OPTIMIZE ns.t;
+----
+<REGEX>:.*	<REGEX>:.*	<REGEX>:.*
+
+statement ok
+ROLLBACK;
+
+# UNSET commits just like SET, so it needs the same guard.
+statement ok
+ALTER TABLE ns.t SET AUTO_CLEANUP WITH (interval = 50, older_than = '1d');
+
+statement ok
+BEGIN;
+
+statement error
+ALTER TABLE ns.t UNSET AUTO_CLEANUP;
+----
+AUTO_CLEANUP changes require autocommit
+
+statement ok
+ROLLBACK;
+
+query TT fresh
+SHOW MAINTENANCE ON ns.t;
+----
+enabled	true
+interval	50
+older_than	1d
+
+# The writer-side ticket does not exclude a pending writer.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ns.t VALUES (3);
+
+statement ok
+ALTER TABLE ns.t SET AUTO_CLEANUP WITH (interval = 50, older_than = '1d');
+
+statement ok con1
+COMMIT;
+
+query I fresh
+SELECT sum(id) FROM ns.t;
+----
+6
+
+# In autocommit the policy commit succeeds and runs cleanup: interval 1 and
+# retain_versions 1 leave only the config commit and one predecessor, far
+# fewer than the versions accumulated above.
+query T
+EXECUTE set_policy;
+----
+set_auto_cleanup
+
+query I observer
+SELECT count(*) FROM lance_versions('ns.t');
+----
+2
