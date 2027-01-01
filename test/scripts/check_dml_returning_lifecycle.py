@@ -129,17 +129,33 @@ def main() -> None:
                 bind("appender_destroy", c.c_int, c.POINTER(ptr))(c.byref(appender))
             assert execute(observer, "SELECT count(*) FROM memory.main.dest", scalar=True) == 1
 
-            # A failed TableInfo outside a query must not veto an explicitly
-            # targeted ANALYZE. Run it immediately, before any query cleanup.
+            # TableInfo runs outside the query. Only failures during the
+            # maintenance statement's own lookup can redirect its target.
             describe = bind(
                 "table_description_create_ext", c.c_int, ptr, c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(ptr)
             )
-            description = ptr()
+            for path, statement in (
+                ("ns.main,memory.main", "ANALYZE memory.main.dest"),
+                ("memory.main,ns.main", "ANALYZE main.dest"),
+                ("memory.main,ns.main", "VACUUM dest"),
+            ):
+                execute(connection, f"SET search_path='{path}'")
+                description = ptr()
+                try:
+                    assert describe(connection, b"ns", b"main", b"dest", c.byref(description)) == 1
+                finally:
+                    bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
+                execute(connection, statement)
+
+            # C API preparation binds the maintenance statement in a nested planner.
+            execute(connection, "SET search_path='ns.main,memory.main'")
+            prepared = ptr()
             try:
-                assert describe(connection, b"ns", b"main", b"dest", c.byref(description)) == 1
+                assert prepare(connection, b"ANALYZE dest", c.byref(prepared)) == 1
+                message = prepare_error(prepared)
+                assert b"Failed to open Lance directory table 'dest'" in message, message
             finally:
-                bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
-            execute(connection, "ANALYZE memory.main.dest")
+                destroy_prepare(c.byref(prepared))
             execute(connection, "RESET search_path")
 
             execute(connection, "CREATE TABLE ns.main.bounded (id BIGINT, payload VARCHAR)")

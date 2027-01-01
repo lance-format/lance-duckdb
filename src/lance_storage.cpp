@@ -949,8 +949,21 @@ public:
     unreadable_tables.push_back({catalog, schema, name, message});
   }
 
-  void RejectUnreadableWriteTarget(const QualifiedName &target) const {
-    for (const auto &table : unreadable_tables) {
+  void BeginWriteBinding(QualifiedName target) {
+    bind_start = unreadable_tables.size();
+    dml_target = HasUnreadableTables() ? QualifiedName() : std::move(target);
+  }
+
+  void RejectUnreadableMaintenanceTarget(const QualifiedName &target) const {
+    // VACUUM and ANALYZE resolve their own table during binding. Unlike DML,
+    // they cannot inherit a target from an earlier TableInfo lookup.
+    RejectUnreadableWriteTarget(target, bind_start);
+  }
+
+  void RejectUnreadableWriteTarget(const QualifiedName &target,
+                                   idx_t start = 0) const {
+    for (idx_t i = start; i < unreadable_tables.size(); ++i) {
+      const auto &table = unreadable_tables[i];
       if (table.name != target.Name() || (table.catalog == target.Catalog() &&
                                           table.schema == target.Schema())) {
         continue;
@@ -967,6 +980,7 @@ public:
       directory_roots.clear();
       rest_names.clear();
       unreadable_tables.clear();
+      bind_start = 0;
       snapshot_query_id = query_id;
     }
   }
@@ -1002,6 +1016,7 @@ public:
     directory_roots.clear();
     rest_names.clear();
     unreadable_tables.clear();
+    bind_start = 0;
   }
 
 private:
@@ -1011,6 +1026,7 @@ private:
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
   vector<UnreadableTable> unreadable_tables;
+  idx_t bind_start = 0;
 };
 
 static void RecordLanceUnreadableTable(ClientContext &context,
@@ -3238,23 +3254,17 @@ void BeginLanceWriteBinding(PlannerExtensionInput &input,
   // TableInfo can resolve a Relation or Appender target before planning.
   // In that case even a fully qualified name can be the fallback DuckDB
   // supplied. Only exempt source lookups made while binding this statement.
-  state->dml_target =
-      state->HasUnreadableTables() ? QualifiedName() : std::move(target);
-}
-
-static bool MatchesExplicitTarget(const QualifiedName &parsed,
-                                  const QualifiedName &target) {
-  return !parsed.Catalog().empty() && parsed.Catalog() == target.Catalog() &&
-         parsed.Name() == target.Name() &&
-         (parsed.Schema().empty() || parsed.Schema() == target.Schema());
+  state->BeginWriteBinding(std::move(target));
 }
 
 static void CheckLanceWriteTargets(const LanceCatalogQueryState &state,
-                                   Binder &binder, LogicalOperator &plan,
+                                   LogicalOperator &plan,
                                    QualifiedName &parsed) {
   auto check_dml = [&](TableCatalogEntry &table) {
     auto target = LanceWriteTargetName(table);
-    if (MatchesExplicitTarget(parsed, target)) {
+    if (!parsed.Catalog().empty() && parsed.Catalog() == target.Catalog() &&
+        parsed.Name() == target.Name() &&
+        (parsed.Schema().empty() || parsed.Schema() == target.Schema())) {
       // The source can still fall through. Do not exempt any additional
       // writes introduced by a CTE or trigger.
       parsed = QualifiedName();
@@ -3277,20 +3287,10 @@ static void CheckLanceWriteTargets(const LanceCatalogQueryState &state,
     break;
   case LogicalOperatorType::LOGICAL_VACUUM: {
     auto &vacuum = plan.Cast<LogicalVacuum>();
-    if (!vacuum.HasTable()) {
-      break;
+    if (vacuum.HasTable()) {
+      state.RejectUnreadableMaintenanceTarget(
+          LanceWriteTargetName(vacuum.GetTable()));
     }
-    // VACUUM and ANALYZE retain the table reference as written. An earlier
-    // TableInfo failure cannot redirect a catalog-qualified maintenance target.
-    auto target = LanceWriteTargetName(vacuum.GetTable());
-    auto &ref = vacuum.GetInfo().ref;
-    if (ref && ref->type == TableReferenceType::BASE_TABLE) {
-      auto &name = ref->Cast<BaseTableRef>().GetQualifiedName();
-      if (MatchesExplicitTarget(binder.BindTableName(name), target)) {
-        break;
-      }
-    }
-    state.RejectUnreadableWriteTarget(target);
     break;
   }
   case LogicalOperatorType::LOGICAL_ALTER:
@@ -3342,7 +3342,7 @@ static void CheckLanceWriteTargets(const LanceCatalogQueryState &state,
   }
   for (auto &child : plan.children) {
     if (child) {
-      CheckLanceWriteTargets(state, binder, *child, parsed);
+      CheckLanceWriteTargets(state, *child, parsed);
     }
   }
 }
@@ -3359,7 +3359,7 @@ void ValidateLanceWriteTargets(PlannerExtensionInput &input,
   auto &target = state->dml_target;
   auto parsed = target.Path().size() < 2 ? QualifiedName()
                                          : input.binder.BindTableName(target);
-  CheckLanceWriteTargets(*state, input.binder, plan, parsed);
+  CheckLanceWriteTargets(*state, plan, parsed);
 }
 
 void ValidateLanceCatalogDDL(ClientContext &context, LogicalOperator &plan) {
