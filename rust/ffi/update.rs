@@ -2504,6 +2504,7 @@ async fn build_full_blob_batch(
     schema: Arc<ArrowSchema>,
     window: &[u64],
     descriptors: &HashMap<u64, Option<FragmentDescriptor>>,
+    prior_deleted: &HashSet<u64>,
     assigned_rows: &HashMap<u64, Option<LogicalBlobValue>>,
     deleted_addrs: &RoaringTreemap,
 ) -> Result<RecordBatch, String> {
@@ -2554,8 +2555,15 @@ async fn build_full_blob_batch(
             values.push(assigned.clone());
             continue;
         }
-        if deleted_addrs.contains(*address) {
-            values.push(None);
+        // Deleted physical rows keep their positional slot. The writer checks
+        // nullability against the data, so a null slot is rejected even though
+        // the row is invisible to readers. An empty inline blob is a valid
+        // non-null placeholder that needs no payload read.
+        if deleted_addrs.contains(*address) || prior_deleted.contains(address) {
+            values.push(Some(LogicalBlobValue {
+                data: Some(Vec::new()),
+                ..Default::default()
+            }));
             continue;
         }
         match descriptors.get(address) {
@@ -2628,6 +2636,7 @@ async fn write_full_blob_column(
         .map_err(|err| format!("scan fragment for '{column_name}': {err}"))?;
 
     let mut descriptors: HashMap<u64, Option<FragmentDescriptor>> = HashMap::new();
+    let mut prior_deleted: HashSet<u64> = HashSet::new();
     let mut order: Vec<u64> = Vec::with_capacity(physical_rows);
     while let Some(batch) = stream.next().await {
         let batch = batch.map_err(|err| format!("read fragment descriptors: {err}"))?;
@@ -2668,7 +2677,10 @@ async fn write_full_blob_column(
         for row in 0..batch.num_rows() {
             let address = addresses.value(row);
             order.push(address);
-            if row_ids.map_or(false, |ids| ids.is_null(row)) || values.is_null(row) {
+            if row_ids.map_or(false, |ids| ids.is_null(row)) {
+                prior_deleted.insert(address);
+                descriptors.insert(address, None);
+            } else if values.is_null(row) {
                 descriptors.insert(address, None);
             } else {
                 descriptors.insert(
@@ -2707,6 +2719,7 @@ async fn write_full_blob_column(
     let batch_schema = Arc::new(ArrowSchema::new(vec![field]));
     let order_ref = &order;
     let descriptors_ref = &descriptors;
+    let prior_deleted_ref = &prior_deleted;
     let stream = futures::stream::iter(windows).then(move |range| {
         let schema = batch_schema.clone();
         async move {
@@ -2716,6 +2729,7 @@ async fn write_full_blob_column(
                 schema,
                 &order_ref[range],
                 descriptors_ref,
+                prior_deleted_ref,
                 assigned_rows,
                 deleted_addrs,
             )

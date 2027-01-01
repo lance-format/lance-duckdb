@@ -296,3 +296,32 @@ SELECT id, md5(payload) FROM ns.main.blob_window_deleted;
 ----
 0	74843a3ab193a389bced899402d99d5f
 1	74843a3ab193a389bced899402d99d5f
+
+# A NOT NULL Blob v2 column still needs a non-null slot for a deleted middle
+# external reference. The writer checks nullability against the data, so the
+# placeholder must be valid without reading the deleted payload.
+statement ok
+COPY (SELECT 0::BIGINT AS id, NULL::BLOB AS payload WHERE false)
+TO '{TEST_DIR}/blob_window_notnull.lance' (FORMAT lance);
+
+statement ok
+INSERT INTO ns.main.blob_window_notnull
+VALUES (0, 'aaaaaaaaaaaaaaaa'::BLOB),
+       (1, lance_blob_ref(ingest_uri(0))),
+       (2, 'cccccccccccccccc'::BLOB);
+
+statement ok
+ALTER TABLE ns.main.blob_window_notnull ALTER COLUMN payload SET NOT NULL;
+
+statement ok
+DELETE FROM ns.main.blob_window_notnull WHERE id = 1;
+
+statement ok
+UPDATE ns.main.blob_window_notnull
+SET payload = lance_blob_ref('file://{TEMP_DIR_ABSOLUTE}/empty_ingest.bin') WHERE id = 0;
+
+query IT rowsort
+SELECT id, md5(payload) FROM '{TEST_DIR}/blob_window_notnull.lance';
+----
+0	d41d8cd98f00b204e9800998ecf8427e
+2	0f5be288a5f008ab2ecd84af048edb0a
