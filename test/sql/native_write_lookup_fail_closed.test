@@ -95,6 +95,19 @@ SELECT (SELECT count(*) FROM b.main.t) AS rows,
 ----
 1	1	0
 
+# A versioned source binds a lazy snapshot after the named lookup recorded the
+# failure; it must not clear that failure and reopen the wrong-table write.
+statement error
+INSERT INTO t SELECT id+10, src FROM b.main.t AT (VERSION => 1);
+----
+Failed to open Lance directory table 't'
+
+query II
+SELECT (SELECT count(*) FROM b.main.t),
+       (SELECT max(version) FROM lance_versions('b.main.t'));
+----
+1	1
+
 # The gate is about the redirect, not about qualified writes or healthy tables.
 statement ok
 INSERT INTO b.main.t VALUES (3, 'qualified');
@@ -137,6 +150,52 @@ Failed to open Lance directory table 't'
 
 query I
 SELECT count(*) FROM memory.main.t;
+----
+1
+
+# ALTER ADD PRIMARY KEY and CREATE UNIQUE INDEX bind as LOGICAL_CREATE_INDEX.
+statement error
+ALTER TABLE t ADD PRIMARY KEY(id);
+----
+Failed to open Lance directory table 't'
+
+statement error
+CREATE UNIQUE INDEX i ON t(id);
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT (SELECT count(*) FROM duckdb_constraints()
+        WHERE database_name='memory' AND table_name='t')
+     + (SELECT count(*) FROM duckdb_indexes()
+        WHERE database_name='memory' AND table_name='t');
+----
+0
+
+# Trigger DDL names the trigger, not its table; both forms resolve the ON table.
+statement ok
+CREATE OR REPLACE TABLE memory.main.trigger_log(id BIGINT);
+
+statement ok
+DROP TRIGGER IF EXISTS keep_tr ON memory.main.t;
+
+statement ok
+CREATE TRIGGER keep_tr AFTER INSERT ON memory.main.t
+INSERT INTO memory.main.trigger_log VALUES (1);
+
+statement error
+CREATE TRIGGER tr AFTER INSERT ON t
+INSERT INTO memory.main.trigger_log VALUES (1);
+----
+Failed to open Lance directory table 't'
+
+statement error
+DROP TRIGGER keep_tr ON t;
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT count(*) FROM duckdb_triggers() WHERE database_name='memory';
 ----
 1
 

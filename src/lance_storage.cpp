@@ -26,11 +26,14 @@
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_trigger_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_index.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_drop.hpp"
@@ -922,8 +925,12 @@ public:
     string message;
   };
 
-  void RecordUnreadableTable(const string &catalog, const string &schema,
-                             const string &name, const string &message) {
+  void RecordUnreadableTable(ClientContext &context, const string &catalog,
+                             const string &schema, const string &name,
+                             const string &message) {
+    // A later lazy snapshot binding must not clear a failure recorded before
+    // the first SnapshotPath call of the same statement.
+    BeginSnapshotBinding(context);
     unreadable_tables.push_back({catalog, schema, name, message});
   }
 
@@ -997,7 +1004,7 @@ static void RecordLanceUnreadableTable(ClientContext &context,
                                        const string &message) {
   auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
       "lance_catalog_entries");
-  state->RecordUnreadableTable(catalog, schema, name, message);
+  state->RecordUnreadableTable(context, catalog, schema, name, message);
 }
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
@@ -3201,9 +3208,44 @@ void ValidateLanceWriteTargets(ClientContext &context, LogicalOperator &plan) {
       state->RejectUnreadableWriteTarget(
           plan.Cast<LogicalAlter>().info->GetQualifiedName());
       break;
+    // ALTER TABLE ... ADD PRIMARY KEY and CREATE UNIQUE INDEX bind to the
+    // index planner rather than LOGICAL_ALTER.
+    case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalCreateIndex>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
+      auto &create = plan.Cast<LogicalCreate>();
+      if (create.schema && create.info &&
+          create.info->type == CatalogType::TRIGGER_ENTRY) {
+        auto &trigger = create.info->Cast<CreateTriggerInfo>();
+        if (trigger.base_table &&
+            trigger.base_table->type == TableReferenceType::BASE_TABLE) {
+          auto &base = trigger.base_table->Cast<BaseTableRef>();
+          state->RejectUnreadableWriteTarget(
+              QualifiedName(create.schema->ParentCatalog().GetName(),
+                            create.schema->name, base.Table()));
+        }
+      }
+      break;
+    }
     case LogicalOperatorType::LOGICAL_DROP: {
       auto &drop = plan.Cast<LogicalDrop>();
-      if (drop.info->type == CatalogType::TABLE_ENTRY) {
+      if (drop.info->type == CatalogType::TRIGGER_ENTRY) {
+        // DROP TRIGGER names the trigger, not its table; the ON clause holds
+        // the resolved table name.
+        if (drop.info->extra_drop_info &&
+            drop.info->extra_drop_info->info_type ==
+                ExtraDropInfoType::TRIGGER_INFO) {
+          auto &extra =
+              drop.info->extra_drop_info->Cast<ExtraDropTriggerInfo>();
+          if (extra.base_table &&
+              extra.base_table->type == TableReferenceType::BASE_TABLE) {
+            state->RejectUnreadableWriteTarget(
+                extra.base_table->Cast<BaseTableRef>().GetQualifiedName());
+          }
+        }
+      } else if (drop.info->type == CatalogType::TABLE_ENTRY) {
         state->RejectUnreadableWriteTarget(drop.info->GetQualifiedName());
       }
       break;
