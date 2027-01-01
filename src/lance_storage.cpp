@@ -26,12 +26,17 @@
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_trigger_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_index.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
@@ -341,6 +346,11 @@ FindDirectoryNamespaceTable(const LanceDirectoryNamespaceConfig &ns,
 
 struct UnreadableDirectorySchema : public std::exception {};
 
+static void RecordLanceUnreadableTable(ClientContext &context,
+                                       const string &catalog,
+                                       const string &schema, const string &name,
+                                       const string &message);
+
 // Directory enumeration can skip an unreadable table. Limit that recovery to
 // importing its schema, so failures opening storage or running the catalog
 // callback retain their own behavior.
@@ -458,6 +468,15 @@ public:
       if (!at && DirectoryDDLLookupContext() == &context) {
         throw IOException("Failed to open Lance directory table '%s'%s",
                           entry_name, LanceFormatErrorSuffix(error));
+      }
+      // Only a named lookup can be redirected by the search path. Inventory
+      // scans pass a physical name, and version reads are pinned.
+      if (!at && error.code != LANCE_FFI_NAMESPACE_TABLE_NOT_FOUND &&
+          read_schema == LanceTableSchema::FromDataset) {
+        RecordLanceUnreadableTable(context,
+                                   schema.catalog.GetName().GetIdentifierName(),
+                                   schema.name.GetIdentifierName(), entry_name,
+                                   LanceFormatErrorSuffix(error));
       }
       return nullptr;
     }
@@ -896,12 +915,43 @@ public:
     }
   };
 
+  // A named lookup can lose the search path when the directory dataset fails
+  // to open. Keep the failure until the post-bind check can reject a statement
+  // that would write the same name in a later catalog.
+  struct UnreadableTable {
+    string catalog;
+    string schema;
+    string name;
+    string message;
+  };
+
+  void RecordUnreadableTable(ClientContext &context, const string &catalog,
+                             const string &schema, const string &name,
+                             const string &message) {
+    // A later lazy snapshot binding must not clear a failure recorded before
+    // the first SnapshotPath call of the same statement.
+    BeginSnapshotBinding(context);
+    unreadable_tables.push_back({catalog, schema, name, message});
+  }
+
+  void RejectUnreadableWriteTarget(const QualifiedName &target) const {
+    for (const auto &table : unreadable_tables) {
+      if (table.name != target.Name() || (table.catalog == target.Catalog() &&
+                                          table.schema == target.Schema())) {
+        continue;
+      }
+      throw IOException("Failed to open Lance directory table '%s'%s",
+                        target.Name().GetIdentifierName(), table.message);
+    }
+  }
+
   void BeginSnapshotBinding(ClientContext &context) {
     auto query_id = context.transaction.GetActiveQuery();
     if (query_id != snapshot_query_id) {
       directory_names.clear();
       directory_roots.clear();
       rest_names.clear();
+      unreadable_tables.clear();
       snapshot_query_id = query_id;
     }
   }
@@ -936,6 +986,7 @@ public:
     directory_names.clear();
     directory_roots.clear();
     rest_names.clear();
+    unreadable_tables.clear();
   }
 
 private:
@@ -944,7 +995,17 @@ private:
   idx_t snapshot_query_id = DConstants::INVALID_INDEX;
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
+  vector<UnreadableTable> unreadable_tables;
 };
+
+static void RecordLanceUnreadableTable(ClientContext &context,
+                                       const string &catalog,
+                                       const string &schema, const string &name,
+                                       const string &message) {
+  auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  state->RecordUnreadableTable(context, catalog, schema, name, message);
+}
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
 // scans concurrently on this connection.
@@ -3115,6 +3176,89 @@ static unique_ptr<TransactionManager>
 LanceStorageTransactionManager(optional_ptr<StorageExtensionInfo>,
                                AttachedDatabase &db, Catalog &) {
   return make_uniq<LanceTransactionManager>(db);
+}
+
+static QualifiedName LanceWriteTargetName(TableCatalogEntry &table) {
+  return QualifiedName(table.ParentCatalog().GetName(),
+                       table.ParentSchema().name, table.name);
+}
+
+void ValidateLanceWriteTargets(ClientContext &context, LogicalOperator &plan) {
+  auto state = context.registered_state->Get<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  if (state) {
+    switch (plan.type) {
+    case LogicalOperatorType::LOGICAL_INSERT:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalInsert>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_UPDATE:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalUpdate>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_DELETE:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalDelete>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_MERGE_INTO:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalMergeInto>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_ALTER:
+      state->RejectUnreadableWriteTarget(
+          plan.Cast<LogicalAlter>().info->GetQualifiedName());
+      break;
+    // ALTER TABLE ... ADD PRIMARY KEY and CREATE UNIQUE INDEX bind to the
+    // index planner rather than LOGICAL_ALTER.
+    case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+      state->RejectUnreadableWriteTarget(
+          LanceWriteTargetName(plan.Cast<LogicalCreateIndex>().table));
+      break;
+    case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
+      auto &create = plan.Cast<LogicalCreate>();
+      if (create.schema && create.info &&
+          create.info->type == CatalogType::TRIGGER_ENTRY) {
+        auto &trigger = create.info->Cast<CreateTriggerInfo>();
+        if (trigger.base_table &&
+            trigger.base_table->type == TableReferenceType::BASE_TABLE) {
+          auto &base = trigger.base_table->Cast<BaseTableRef>();
+          state->RejectUnreadableWriteTarget(
+              QualifiedName(create.schema->ParentCatalog().GetName(),
+                            create.schema->name, base.Table()));
+        }
+      }
+      break;
+    }
+    case LogicalOperatorType::LOGICAL_DROP: {
+      auto &drop = plan.Cast<LogicalDrop>();
+      if (drop.info->type == CatalogType::TRIGGER_ENTRY) {
+        // DROP TRIGGER names the trigger, not its table; the ON clause holds
+        // the resolved table name.
+        if (drop.info->extra_drop_info &&
+            drop.info->extra_drop_info->info_type ==
+                ExtraDropInfoType::TRIGGER_INFO) {
+          auto &extra =
+              drop.info->extra_drop_info->Cast<ExtraDropTriggerInfo>();
+          if (extra.base_table &&
+              extra.base_table->type == TableReferenceType::BASE_TABLE) {
+            state->RejectUnreadableWriteTarget(
+                extra.base_table->Cast<BaseTableRef>().GetQualifiedName());
+          }
+        }
+      } else if (drop.info->type == CatalogType::TABLE_ENTRY) {
+        state->RejectUnreadableWriteTarget(drop.info->GetQualifiedName());
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  for (auto &child : plan.children) {
+    if (child) {
+      ValidateLanceWriteTargets(context, *child);
+    }
+  }
 }
 
 void ValidateLanceCatalogDDL(ClientContext &context, LogicalOperator &plan) {

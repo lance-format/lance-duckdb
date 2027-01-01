@@ -601,6 +601,7 @@ static void LanceBlobPostBind(PlannerExtensionInput &input,
   if (statement.plan) {
     NormalizeLanceInsertBlobCasts(*statement.plan);
     LanceWrapReturningOperator(*statement.plan);
+    ValidateLanceWriteTargets(input.context, *statement.plan);
     ValidateLanceCatalogDDL(input.context, *statement.plan);
   }
 }

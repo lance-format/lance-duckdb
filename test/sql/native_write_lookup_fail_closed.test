@@ -1,0 +1,211 @@
+# name: test/sql/native_write_lookup_fail_closed.test
+# description: An unreadable directory table must not redirect an unqualified write to a later search_path catalog
+# group: [sql]
+
+require lance
+
+foreach stable true false
+
+# Corrupt the winning catalog's manifest before attaching, so the named lookup
+# has no cached entry to hide behind.
+statement ok
+COPY (SELECT 1::BIGINT AS id, 'a'::VARCHAR AS src)
+TO '{TEST_DIR}/lookup_{stable}/a/t.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+COPY (SELECT 2::BIGINT AS id, 'b'::VARCHAR AS src)
+TO '{TEST_DIR}/lookup_{stable}/b/t.lance' (FORMAT lance, mode 'overwrite', enable_stable_row_ids {stable});
+
+statement ok
+COPY (SELECT 'corrupt'::VARCHAR AS garbage)
+TO '{TEST_DIR}/lookup_{stable}/a/t.lance/_versions/1.manifest' (FORMAT csv, header false);
+
+statement ok
+ATTACH '{TEST_DIR}/lookup_{stable}/a' AS a (TYPE LANCE);
+
+statement ok
+ATTACH '{TEST_DIR}/lookup_{stable}/b' AS b (TYPE LANCE);
+
+statement ok
+SET search_path='a.main,b.main';
+
+# Reads still fall through to the later catalog.
+query II
+SELECT id, src FROM t;
+----
+2	b
+
+statement error
+ALTER TABLE t SET ('custom.note'='wrong-target');
+----
+Failed to open Lance directory table 't'
+
+statement error
+INSERT INTO t VALUES (3, 'wrong-target');
+----
+Failed to open Lance directory table 't'
+
+statement error
+UPDATE t SET src = 'wrong-target';
+----
+Failed to open Lance directory table 't'
+
+statement error
+DELETE FROM t WHERE id = 2;
+----
+Failed to open Lance directory table 't'
+
+statement ok
+BEGIN;
+
+statement error
+INSERT INTO t VALUES (4, 'wrong-target');
+----
+Failed to open Lance directory table 't'
+
+statement ok
+ROLLBACK;
+
+# An unqualified DROP is the irreversible case; it must not remove b's dataset.
+statement error
+DROP TABLE t;
+----
+Failed to open Lance directory table 't'
+
+# Identifiers compare case-insensitively on both sides of the redirect.
+statement error
+ALTER TABLE T SET ('custom.note'='case-target');
+----
+Failed to open Lance directory table
+
+statement error
+DROP TABLE T;
+----
+Failed to open Lance directory table
+
+query I
+SELECT count(*) FROM lance_config('b.main.t') WHERE key = 'custom.note' AND value = 'case-target';
+----
+0
+
+query III
+SELECT (SELECT count(*) FROM b.main.t) AS rows,
+       (SELECT max(version) FROM lance_versions('b.main.t')) AS version,
+       (SELECT count(*) FROM lance_config('b.main.t') WHERE key = 'custom.note' AND value = 'wrong-target') AS wrong_config;
+----
+1	1	0
+
+# A versioned source binds a lazy snapshot after the named lookup recorded the
+# failure; it must not clear that failure and reopen the wrong-table write.
+statement error
+INSERT INTO t SELECT id+10, src FROM b.main.t AT (VERSION => 1);
+----
+Failed to open Lance directory table 't'
+
+query II
+SELECT (SELECT count(*) FROM b.main.t),
+       (SELECT max(version) FROM lance_versions('b.main.t'));
+----
+1	1
+
+# The gate is about the redirect, not about qualified writes or healthy tables.
+statement ok
+INSERT INTO b.main.t VALUES (3, 'qualified');
+
+query III
+SELECT (SELECT count(*) FROM b.main.t) AS rows,
+       (SELECT max(version) FROM lance_versions('b.main.t')) AS version,
+       (SELECT count(*) FROM lance_config('b.main.t') WHERE key = 'custom.note' AND value = 'wrong-target') AS wrong_config;
+----
+2	2	0
+
+statement ok
+CREATE TABLE b.main.only_b AS SELECT 9::BIGINT AS id;
+
+statement ok
+INSERT INTO only_b VALUES (10);
+
+query I
+SELECT count(*) FROM only_b;
+----
+2
+
+# Falling through to a non-Lance catalog is just as wrong.
+statement ok
+DROP TABLE IF EXISTS memory.main.t;
+
+statement ok
+CREATE TABLE memory.main.t (id BIGINT);
+
+statement ok
+INSERT INTO memory.main.t VALUES (11);
+
+statement ok
+SET search_path='a.main,memory.main';
+
+statement error
+INSERT INTO t VALUES (12);
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT count(*) FROM memory.main.t;
+----
+1
+
+# ALTER ADD PRIMARY KEY and CREATE UNIQUE INDEX bind as LOGICAL_CREATE_INDEX.
+statement error
+ALTER TABLE t ADD PRIMARY KEY(id);
+----
+Failed to open Lance directory table 't'
+
+statement error
+CREATE UNIQUE INDEX i ON t(id);
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT (SELECT count(*) FROM duckdb_constraints()
+        WHERE database_name='memory' AND table_name='t')
+     + (SELECT count(*) FROM duckdb_indexes()
+        WHERE database_name='memory' AND table_name='t');
+----
+0
+
+# Trigger DDL names the trigger, not its table; both forms resolve the ON table.
+statement ok
+CREATE OR REPLACE TABLE memory.main.trigger_log(id BIGINT);
+
+statement ok
+DROP TRIGGER IF EXISTS keep_tr ON memory.main.t;
+
+statement ok
+CREATE TRIGGER keep_tr AFTER INSERT ON memory.main.t
+INSERT INTO memory.main.trigger_log VALUES (1);
+
+statement error
+CREATE TRIGGER tr AFTER INSERT ON t
+INSERT INTO memory.main.trigger_log VALUES (1);
+----
+Failed to open Lance directory table 't'
+
+statement error
+DROP TRIGGER keep_tr ON t;
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT count(*) FROM duckdb_triggers() WHERE database_name='memory';
+----
+1
+
+statement ok
+RESET search_path;
+
+statement ok
+DETACH b;
+
+statement ok
+DETACH a;
+
+endloop
