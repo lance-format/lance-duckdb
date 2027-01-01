@@ -108,6 +108,22 @@ def main() -> None:
                     )
                 assert results[0] == results[1], (action, results)
 
+            # TableInfo has no SQL QueryEnd. Its failed lookup must not carry
+            # over to the next INSERT on the same connection.
+            broken = Path(directory) / "plain.lance"
+            execute(connection, f"COPY (SELECT 1 AS id) TO '{broken}' (FORMAT lance)")
+            (manifest,) = (broken / "_versions").glob("*.manifest")
+            manifest.write_bytes(b"unreadable")
+            describe = bind(
+                "table_description_create_ext", c.c_int, ptr, c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(ptr)
+            )
+            description = ptr()
+            try:
+                assert describe(connection, b"ns", b"main", b"plain", c.byref(description)) == 1
+            finally:
+                bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
+            assert execute(connection, "INSERT INTO plain VALUES (42, 0) RETURNING id", scalar=True) == 42
+
             execute(connection, "CREATE TABLE ns.main.bounded (id BIGINT, payload VARCHAR)")
             execute(connection, "SET memory_limit='16MB'; SET temp_directory=''")
             before = execute(connection, "SELECT sum(memory_usage_bytes) FROM duckdb_memory()", scalar=True)

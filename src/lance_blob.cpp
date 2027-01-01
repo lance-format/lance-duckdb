@@ -601,7 +601,7 @@ static void LanceBlobPostBind(PlannerExtensionInput &input,
   if (statement.plan) {
     NormalizeLanceInsertBlobCasts(*statement.plan);
     LanceWrapReturningOperator(*statement.plan);
-    ValidateLanceWriteTargets(input.context, *statement.plan);
+    ValidateLanceWriteTargets(input, *statement.plan);
     ValidateLanceCatalogDDL(input.context, *statement.plan);
   }
 }
@@ -647,6 +647,7 @@ void RegisterLanceBlobInput(ExtensionLoader &loader) {
 
 void RegisterLanceBlobPlannerExtension(DBConfig &config) {
   PlannerExtension extension;
+  extension.pre_bind_function = BeginLanceWriteBinding;
   extension.post_bind_function = LanceBlobPostBind;
   PlannerExtension::Register(config, std::move(extension));
 }
