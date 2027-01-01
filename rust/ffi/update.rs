@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
@@ -1277,6 +1278,107 @@ mod tests {
         .unwrap()
     }
 
+    fn managed_descriptor(size: u64, kind: u8) -> Option<FragmentDescriptor> {
+        Some(FragmentDescriptor {
+            kind,
+            base_id: 0,
+            uri: String::new(),
+            position: 0,
+            size,
+        })
+    }
+
+    #[test]
+    fn plan_full_blob_windows_bounds_managed_bytes_per_window() {
+        let order: Vec<u64> = (0..6).collect();
+        let descriptors: HashMap<u64, Option<FragmentDescriptor>> = order
+            .iter()
+            .map(|address| (*address, managed_descriptor(40, 1)))
+            .collect();
+        let windows = plan_full_blob_windows(
+            &order,
+            &descriptors,
+            &HashMap::new(),
+            &RoaringTreemap::new(),
+            "payload",
+            100,
+        )
+        .unwrap();
+        assert!(windows.len() >= 3, "{windows:?}");
+        assert_eq!(windows.first().unwrap().start, 0);
+        assert_eq!(windows.last().unwrap().end, order.len());
+        for (index, window) in windows.iter().enumerate() {
+            if index > 0 {
+                assert_eq!(windows[index - 1].end, window.start);
+            }
+            let bytes: u64 = order[window.clone()]
+                .iter()
+                .map(|address| {
+                    descriptors
+                        .get(address)
+                        .and_then(|descriptor| descriptor.as_ref())
+                        .map_or(0, |descriptor| descriptor.size)
+                })
+                .sum();
+            assert!(
+                bytes as usize <= 100,
+                "window {window:?} holds {bytes} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_full_blob_windows_rejects_a_single_oversized_managed_value() {
+        let order = vec![0, 1];
+        let descriptors = HashMap::from([
+            (0, managed_descriptor(101, 1)),
+            (1, managed_descriptor(40, 1)),
+        ]);
+        let err = plan_full_blob_windows(
+            &order,
+            &descriptors,
+            &HashMap::new(),
+            &RoaringTreemap::new(),
+            "payload",
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeding the remaining materialization budget"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plan_full_blob_windows_does_not_budget_external_assigned_or_deleted_rows() {
+        let order: Vec<u64> = (0..4).collect();
+        let descriptors = HashMap::from([
+            (0, managed_descriptor(40, 3)),
+            (1, managed_descriptor(40, 1)),
+            (2, managed_descriptor(40, 1)),
+            (3, managed_descriptor(40, 1)),
+        ]);
+        let assigned_rows = HashMap::from([(
+            2,
+            Some(LogicalBlobValue {
+                data: Some(vec![0; 40]),
+                ..Default::default()
+            }),
+        )]);
+        let mut deleted_addrs = RoaringTreemap::new();
+        deleted_addrs.insert(3);
+        let windows = plan_full_blob_windows(
+            &order,
+            &descriptors,
+            &assigned_rows,
+            &deleted_addrs,
+            "payload",
+            100,
+        )
+        .unwrap();
+        assert_eq!(windows, vec![0..4]);
+    }
+
     #[test]
     fn group_rows_by_fragment_keeps_each_rows_position() {
         let addr =
@@ -2339,6 +2441,154 @@ fn resolve_descriptor_uri(dataset: &lance::Dataset, descriptor: &FragmentDescrip
     }
 }
 
+/// Plan contiguous positional windows that each fit the materialization budget.
+/// The stored descriptor size is exact for managed kinds, so the check happens
+/// before any payload read and every window can be dropped once Lance has
+/// consumed its batch.
+fn plan_full_blob_windows(
+    order: &[u64],
+    descriptors: &HashMap<u64, Option<FragmentDescriptor>>,
+    assigned_rows: &HashMap<u64, Option<LogicalBlobValue>>,
+    deleted_addrs: &RoaringTreemap,
+    column_name: &str,
+    ingest_budget: usize,
+) -> Result<Vec<Range<usize>>, String> {
+    const WINDOW_ROWS: usize = 256;
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut windows = Vec::new();
+    let mut start = 0;
+    let mut used: usize = 0;
+    for (index, address) in order.iter().enumerate() {
+        let row_bytes = if assigned_rows.contains_key(address) || deleted_addrs.contains(*address) {
+            assigned_rows
+                .get(address)
+                .and_then(|value| value.as_ref())
+                .and_then(|value| value.data.as_ref())
+                .map_or(0, Vec::len)
+        } else {
+            match descriptors.get(address) {
+                Some(Some(descriptor)) if descriptor.kind != 3 => {
+                    let size = usize::try_from(descriptor.size).unwrap_or(usize::MAX);
+                    if size > ingest_budget {
+                        return Err(format!(
+                            "managed blob column '{column_name}' requires {} bytes, exceeding the remaining materialization budget of {ingest_budget} bytes",
+                            descriptor.size
+                        ));
+                    }
+                    size
+                }
+                _ => 0,
+            }
+        };
+        if index > start
+            && (used.saturating_add(row_bytes) > ingest_budget || index - start >= WINDOW_ROWS)
+        {
+            windows.push(start..index);
+            start = index;
+            used = 0;
+        }
+        used = used.saturating_add(row_bytes);
+    }
+    windows.push(start..order.len());
+    Ok(windows)
+}
+
+/// Build one positional batch of the replacement column. Managed payloads are
+/// read for this window only; external descriptors stay as URIs.
+#[allow(clippy::too_many_arguments)]
+async fn build_full_blob_batch(
+    dataset: &Arc<lance::Dataset>,
+    column_name: &str,
+    schema: Arc<ArrowSchema>,
+    window: &[u64],
+    descriptors: &HashMap<u64, Option<FragmentDescriptor>>,
+    assigned_rows: &HashMap<u64, Option<LogicalBlobValue>>,
+    deleted_addrs: &RoaringTreemap,
+) -> Result<RecordBatch, String> {
+    let mut managed_addresses = Vec::new();
+    for address in window {
+        if assigned_rows.contains_key(address) || deleted_addrs.contains(*address) {
+            continue;
+        }
+        if let Some(Some(descriptor)) = descriptors.get(address) {
+            if descriptor.kind != 3 {
+                managed_addresses.push(*address);
+            }
+        }
+    }
+    let mut managed_bytes: HashMap<u64, Vec<u8>> = HashMap::new();
+    for chunk in managed_addresses.chunks(256) {
+        let blobs = dataset
+            .take_blobs_by_addresses(chunk, column_name)
+            .await
+            .map_err(|err| format!("read managed blob values: {err}"))?;
+        for (address, blob) in chunk.iter().zip(blobs) {
+            let Some(blob) = blob else {
+                continue;
+            };
+            let expected = descriptors
+                .get(address)
+                .and_then(|descriptor| descriptor.as_ref())
+                .map(|descriptor| descriptor.size);
+            if let Some(expected) = expected {
+                if blob.size() != expected {
+                    return Err(format!(
+                        "managed blob at {address} returned {} bytes for a {expected}-byte descriptor",
+                        blob.size()
+                    ));
+                }
+            }
+            let bytes = blob
+                .read()
+                .await
+                .map_err(|err| format!("read managed blob at {address}: {err}"))?;
+            managed_bytes.insert(*address, bytes.to_vec());
+        }
+    }
+
+    let mut values = Vec::with_capacity(window.len());
+    for address in window {
+        if let Some(assigned) = assigned_rows.get(address) {
+            values.push(assigned.clone());
+            continue;
+        }
+        if deleted_addrs.contains(*address) {
+            values.push(None);
+            continue;
+        }
+        match descriptors.get(address) {
+            None | Some(None) => values.push(None),
+            Some(Some(descriptor)) => {
+                if descriptor.kind == 3 {
+                    values.push(Some(LogicalBlobValue {
+                        data: None,
+                        uri: Some(resolve_descriptor_uri(dataset, descriptor)),
+                        position: (descriptor.position != 0 || descriptor.size != 0)
+                            .then_some(descriptor.position),
+                        size: (descriptor.position != 0 || descriptor.size != 0)
+                            .then_some(descriptor.size),
+                    }));
+                } else if let Some(bytes) = managed_bytes.remove(address) {
+                    values.push(Some(LogicalBlobValue {
+                        data: Some(bytes),
+                        uri: None,
+                        position: None,
+                        size: None,
+                    }));
+                } else {
+                    values.push(None);
+                }
+            }
+        }
+    }
+
+    let array = build_logical_blob_column(column_name, &values, true)?;
+    RecordBatch::try_new(schema, vec![array])
+        .map_err(|err| format!("failed to build '{column_name}' replacement batch: {err}"))
+}
+
 /// Rewrite one complete Blob v2 column through Lance's `write_columns`, which
 /// accepts brand-new absolute external URIs. Unassigned rows are derived from
 /// their stored descriptors: external references are preserved without reading
@@ -2410,10 +2660,15 @@ async fn write_full_blob_column(
         let size = values
             .column_by_name("size")
             .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>());
+        // include_deleted_rows keeps rows deleted by an earlier statement, with
+        // a NULL _rowid. They still hold a positional slot but must not be read.
+        let row_ids = batch
+            .column_by_name(lance_core::ROW_ID)
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>());
         for row in 0..batch.num_rows() {
             let address = addresses.value(row);
             order.push(address);
-            if values.is_null(row) {
+            if row_ids.map_or(false, |ids| ids.is_null(row)) || values.is_null(row) {
                 descriptors.insert(address, None);
             } else {
                 descriptors.insert(
@@ -2438,87 +2693,36 @@ async fn write_full_blob_column(
         ));
     }
 
-    // Materialize managed rows that have no assigned replacement value.
-    let mut managed_addresses = Vec::new();
-    for address in &order {
-        if assigned_rows.contains_key(address) || deleted_addrs.contains(*address) {
-            continue;
-        }
-        if let Some(Some(descriptor)) = descriptors.get(address) {
-            if descriptor.kind != 3 {
-                managed_addresses.push(*address);
-            }
-        }
-    }
-    let mut managed_bytes: HashMap<u64, Vec<u8>> = HashMap::new();
-    let mut remaining_budget = ingest_budget;
-    for chunk in managed_addresses.chunks(256) {
-        let blobs = dataset
-            .take_blobs_by_addresses(chunk, column_name)
-            .await
-            .map_err(|err| format!("read managed blob values: {err}"))?;
-        for (address, blob) in chunk.iter().zip(blobs) {
-            let Some(blob) = blob else {
-                continue;
-            };
-            let bytes = blob
-                .read()
-                .await
-                .map_err(|err| format!("read managed blob at {address}: {err}"))?;
-            if bytes.len() > remaining_budget {
-                return Err(format!(
-                    "managed blob column '{column_name}' requires {} bytes, exceeding the remaining materialization budget of {remaining_budget} bytes",
-                    bytes.len()
-                ));
-            }
-            remaining_budget -= bytes.len();
-            managed_bytes.insert(*address, bytes.to_vec());
-        }
-    }
-
-    let mut values = Vec::with_capacity(order.len());
-    for address in &order {
-        if let Some(assigned) = assigned_rows.get(address) {
-            values.push(assigned.clone());
-            continue;
-        }
-        if deleted_addrs.contains(*address) {
-            values.push(None);
-            continue;
-        }
-        match descriptors.get(address) {
-            None | Some(None) => values.push(None),
-            Some(Some(descriptor)) => {
-                if descriptor.kind == 3 {
-                    values.push(Some(LogicalBlobValue {
-                        data: None,
-                        uri: Some(resolve_descriptor_uri(dataset, descriptor)),
-                        position: (descriptor.position != 0 || descriptor.size != 0)
-                            .then_some(descriptor.position),
-                        size: (descriptor.position != 0 || descriptor.size != 0)
-                            .then_some(descriptor.size),
-                    }));
-                } else if let Some(bytes) = managed_bytes.remove(address) {
-                    values.push(Some(LogicalBlobValue {
-                        data: Some(bytes),
-                        uri: None,
-                        position: None,
-                        size: None,
-                    }));
-                } else {
-                    values.push(None);
-                }
-            }
-        }
-    }
-
-    let array = build_logical_blob_column(column_name, &values, true)?;
+    let windows = plan_full_blob_windows(
+        &order,
+        &descriptors,
+        assigned_rows,
+        deleted_addrs,
+        column_name,
+        ingest_budget,
+    )?;
     let field = ArrowField::new(column_name, BLOB_V2_LOGICAL_TYPE.clone(), true).with_metadata(
         HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]),
     );
-    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array])
-        .map_err(|err| format!("failed to build '{column_name}' replacement batch: {err}"))?;
-    let stream = futures::stream::iter(vec![Ok(batch)]);
+    let batch_schema = Arc::new(ArrowSchema::new(vec![field]));
+    let order_ref = &order;
+    let descriptors_ref = &descriptors;
+    let stream = futures::stream::iter(windows).then(move |range| {
+        let schema = batch_schema.clone();
+        async move {
+            build_full_blob_batch(
+                dataset,
+                column_name,
+                schema,
+                &order_ref[range],
+                descriptors_ref,
+                assigned_rows,
+                deleted_addrs,
+            )
+            .await
+            .map_err(lance_core::Error::invalid_input)
+        }
+    });
     let replacement = fragment
         .write_columns(stream, &lance_projection)
         .await

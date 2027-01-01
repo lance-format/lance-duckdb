@@ -167,3 +167,132 @@ query IT
 SELECT count(*), max(typeof(embedding)) FROM '{TEST_DIR}/byte_vectors.lance';
 ----
 5	FLOAT[2]
+
+# A full-column Blob rewrite is streamed in budgeted windows. Updating one
+# reference must not materialize every unchanged managed value before writing.
+foreach stable false true
+
+statement ok
+COPY (SELECT 0::BIGINT AS id, repeat('a', 5242880)::BLOB AS payload
+      UNION ALL SELECT 1, repeat('b', 5242880)::BLOB
+      UNION ALL SELECT 2, repeat('c', 5242880)::BLOB)
+TO '{TEST_DIR}/blob_window_{stable}.lance'
+(FORMAT lance, mode 'overwrite', max_rows_per_file 3, enable_stable_row_ids {stable});
+
+query I
+SELECT max(version) FROM lance_versions('ns.main.blob_window_{stable}');
+----
+1
+
+query IT
+UPDATE ns.main.blob_window_{stable}
+SET payload = lance_blob_ref(ingest_uri(1)) WHERE id = 0
+RETURNING id, md5(payload);
+----
+0	74843a3ab193a389bced899402d99d5f
+
+query IT rowsort
+SELECT id, md5(payload) FROM ns.main.blob_window_{stable};
+----
+0	74843a3ab193a389bced899402d99d5f
+1	74843a3ab193a389bced899402d99d5f
+2	7b8456e1e74c378f45861f53619e75b6
+
+query I
+SELECT max(version) FROM lance_versions('ns.main.blob_window_{stable}');
+----
+2
+
+# A rolled-back rewrite and a fresh attach leave values and version intact.
+statement ok
+BEGIN;
+
+statement ok
+UPDATE ns.main.blob_window_{stable}
+SET payload = lance_blob_ref(ingest_uri(0)) WHERE id = 1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}' AS ns (TYPE LANCE);
+
+query IT rowsort
+SELECT id, md5(payload) FROM ns.main.blob_window_{stable};
+----
+0	74843a3ab193a389bced899402d99d5f
+1	74843a3ab193a389bced899402d99d5f
+2	7b8456e1e74c378f45861f53619e75b6
+
+query I
+SELECT max(version) FROM lance_versions('ns.main.blob_window_{stable}');
+----
+2
+
+endloop
+
+# A single managed value larger than one window still fails before any read.
+statement ok
+SET memory_limit = '1GiB';
+
+statement ok
+COPY (SELECT 0::BIGINT AS id, repeat('c', 9437184)::BLOB AS payload
+      UNION ALL SELECT 1, 'x'::BLOB)
+TO '{TEST_DIR}/blob_window_oversized.lance'
+(FORMAT lance, mode 'overwrite', max_rows_per_file 2);
+
+statement ok
+SET memory_limit = '64MiB';
+
+statement error
+UPDATE ns.main.blob_window_oversized
+SET payload = lance_blob_ref(ingest_uri(0)) WHERE id = 1;
+----
+exceeding the remaining materialization budget
+
+query II
+SELECT (SELECT count(*) FROM ns.main.blob_window_oversized),
+       (SELECT max(version) FROM lance_versions('ns.main.blob_window_oversized'));
+----
+2	1
+
+# The same rewrite succeeds when one window can hold the managed value.
+statement ok
+SET memory_limit = '1GiB';
+
+statement ok
+UPDATE ns.main.blob_window_oversized
+SET payload = lance_blob_ref(ingest_uri(0)) WHERE id = 1;
+
+query IT rowsort
+SELECT id, md5(payload) FROM ns.main.blob_window_oversized;
+----
+0	3aaa8c82c871c80304c27981c194f7b7
+1	79b281060d337b9b2b84ccf390adcf74
+
+# Rows deleted by an earlier statement keep their positional slot.
+statement ok
+SET memory_limit = '64MiB';
+
+statement ok
+COPY (SELECT 0::BIGINT AS id, repeat('a', 5242880)::BLOB AS payload
+      UNION ALL SELECT 1, repeat('b', 5242880)::BLOB
+      UNION ALL SELECT 2, repeat('c', 5242880)::BLOB)
+TO '{TEST_DIR}/blob_window_deleted.lance'
+(FORMAT lance, mode 'overwrite', max_rows_per_file 3);
+
+statement ok
+DELETE FROM ns.main.blob_window_deleted WHERE id = 2;
+
+statement ok
+UPDATE ns.main.blob_window_deleted
+SET payload = lance_blob_ref(ingest_uri(1)) WHERE id = 0;
+
+query IT rowsort
+SELECT id, md5(payload) FROM ns.main.blob_window_deleted;
+----
+0	74843a3ab193a389bced899402d99d5f
+1	74843a3ab193a389bced899402d99d5f
