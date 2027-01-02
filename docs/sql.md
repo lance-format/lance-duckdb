@@ -901,13 +901,14 @@ a statement cannot read the uncommitted writes of an earlier statement of the sa
 Two such commits on the same table conflict unless they are appends or deletes of different rows.
 To keep `COMMIT` from failing half-way, with the earlier statements already published, or from
 silently dropping a change, a `DELETE`, `UPDATE` or `MERGE` that cannot follow the table's earlier
-write in the transaction fails with a `Not implemented Error`. The statement is not executed;
-`ROLLBACK` discards the transaction's earlier writes.
+write in the transaction fails with a `Not implemented Error`. `ROLLBACK` discards the transaction's earlier writes.
+A `DELETE` whose rows overlap an earlier `DELETE` of the same transaction is rejected before any commit,
+after its scan has run; `COMMIT` no longer publishes the earlier statements and then conflicts.
 
 | DML statements on one table in one transaction | Supported |
 |---|---|
 | `INSERT` after earlier DML | yes |
-| `DELETE` after `DELETE` | yes, if they delete different rows; a shared row still fails `COMMIT` with a retryable conflict |
+| `DELETE` after `DELETE` | yes, if they delete different rows; a shared row fails with a `Not implemented Error` |
 | `UPDATE` or `MERGE` after earlier DML | no |
 | `DELETE` after `INSERT`, `UPDATE` or `MERGE` | no |
 | `DELETE FROM t` without a filter, or any `DELETE` after it | no |

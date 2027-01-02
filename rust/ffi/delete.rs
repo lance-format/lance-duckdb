@@ -292,6 +292,16 @@ mod tests {
 
     use crate::ffi::types::DatasetHandle;
 
+    /// The C++ guard's overlap predicate, on the same staged transactions.
+    fn share(first: *const c_void, second: *const c_void) -> bool {
+        let mut out = 0u8;
+        let rc = unsafe {
+            crate::ffi::write::lance_transactions_share_affected_rows(first, second, &mut out)
+        };
+        assert_eq!(rc, 0, "{}", last_error_message());
+        out != 0
+    }
+
     /// Rows `id` 0..8 in two fragments of four. With stable row ids, `_rowid`
     /// equals `id`, so in the second fragment it differs from the address.
     fn write_dataset(tag: &str, stable_row_ids: bool) -> (String, Arc<Dataset>) {
@@ -573,6 +583,22 @@ mod tests {
             let (first, _) = stage_delete(&dataset, &row_ids(&[1]));
             let (second, _) = stage_delete(&dataset, &row_ids(&[2, 5]));
             let (overlapping, _) = stage_delete(&dataset, &row_ids(&[2, 3]));
+            // The guard rejects only the pair whose rows intersect; that is
+            // also the pair Lance refuses to rebase at COMMIT.
+            assert!(!share(first, second));
+            assert!(!share(first, overlapping));
+            assert!(share(second, overlapping));
+            let mut out = 0u8;
+            assert_eq!(
+                unsafe {
+                    crate::ffi::write::lance_transactions_share_affected_rows(
+                        first,
+                        std::ptr::null(),
+                        &mut out,
+                    )
+                },
+                -1
+            );
             assert_eq!(commit_to(&dataset, first), 0);
             assert_eq!(commit_to(&dataset, second), 0);
             assert_eq!(remaining_ids(&uri), vec![0, 3, 4, 6, 7]);

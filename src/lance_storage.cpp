@@ -3016,17 +3016,24 @@ struct LancePendingAppend {
   LanceWriteKind kind = LanceWriteKind::APPEND;
 };
 
+static string LancePendingWritePrefix(const string &table_name) {
+  return "Lance table '" + table_name +
+         "' already has an uncommitted write in this transaction.";
+}
+
 class LanceTransactionManager final : public DuckTransactionManager {
 public:
   explicit LanceTransactionManager(AttachedDatabase &db)
       : DuckTransactionManager(db) {}
 
   void RegisterPendingAppend(Transaction &transaction_p,
-                             LancePendingAppend pending) {
+                             LancePendingAppend pending,
+                             const string &table_name) {
     auto &transaction = transaction_p.Cast<DuckTransaction>();
     lock_guard<mutex> guard(pending_lock);
     auto &writes = pending_appends[transaction.GetTransactionId()];
     CheckIndexWriteCombination(writes, pending.kind);
+    CheckDeleteOfDeletedRows(writes, pending, table_name);
     writes.push_back(std::move(pending));
   }
 
@@ -3166,6 +3173,41 @@ private:
                             writes.front().kind == LanceWriteKind::INDEX)) {
       throw NotImplementedException("An explicit Lance transaction with index "
                                     "DDL supports only one write");
+    }
+  }
+
+  // Lance rebases a DELETE over concurrent deletes of other rows, so disjoint
+  // deletes can follow one another. Two statements of this transaction read the
+  // same committed version and cannot see each other; if their row sets
+  // intersect, COMMIT would publish the first delete and then conflict.
+  static void CheckDeleteOfDeletedRows(const vector<LancePendingAppend> &writes,
+                                       const LancePendingAppend &next,
+                                       const string &table_name) {
+    if (next.kind != LanceWriteKind::DELETE || !next.transaction) {
+      return;
+    }
+    for (const auto &pending : writes) {
+      if (pending.kind != LanceWriteKind::DELETE ||
+          pending.cache_key != next.cache_key || !pending.transaction) {
+        continue;
+      }
+      uint8_t shared = 0;
+      if (lance_transactions_share_affected_rows(pending.transaction.get(),
+                                                 next.transaction.get(),
+                                                 &shared) != 0) {
+        throw InternalException("Failed to compare staged Lance DELETEs" +
+                                LanceFormatErrorSuffix());
+      }
+      if (shared) {
+        throw NotImplementedException(
+            LancePendingWritePrefix(table_name) +
+            " This DELETE reaches rows that an earlier DELETE of the "
+            "transaction already deletes: each statement reads the last "
+            "committed version, so it cannot see the earlier delete, and "
+            "COMMIT would fail after publishing part of the transaction. "
+            "Delete each row in only one statement of the transaction, or "
+            "commit the transaction first");
+      }
     }
   }
   mutex pending_lock;
@@ -3338,10 +3380,11 @@ void RegisterLanceStorage(DBConfig &config) {
 }
 
 static void RegisterPendingWrite(ClientContext &context, Catalog &catalog,
-                                 LancePendingAppend pending) {
+                                 LancePendingAppend pending,
+                                 const string &table_name) {
   auto &txn = Transaction::Get(context, catalog);
   txn.manager.Cast<LanceTransactionManager>().RegisterPendingAppend(
-      txn, std::move(pending));
+      txn, std::move(pending), table_name);
 }
 
 void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
@@ -3356,7 +3399,8 @@ void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
   pending.option_values = std::move(option_values);
   pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
   pending.write_ticket = std::move(write_ticket);
-  RegisterPendingWrite(context, table.catalog, std::move(pending));
+  RegisterPendingWrite(context, table.catalog, std::move(pending),
+                       table.name.GetIdentifierName());
 }
 
 void RegisterLancePinnedTransaction(ClientContext &context,
@@ -3376,7 +3420,8 @@ void RegisterLancePinnedTransaction(ClientContext &context,
   // Commit with the statement's store, credentials and namespace authority.
   pending.pinned_dataset = std::move(dataset);
   pending.write_ticket = std::move(write_ticket);
-  RegisterPendingWrite(context, table.catalog, std::move(pending));
+  RegisterPendingWrite(context, table.catalog, std::move(pending),
+                       table.name.GetIdentifierName());
 }
 
 void LanceRejectWriteAfterPendingWrite(ClientContext &context,
@@ -3391,14 +3436,13 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
     return;
   }
   throw NotImplementedException(
-      "Lance table '" + table.name +
-      "' already has an uncommitted write in this transaction. This "
-      "statement cannot follow it: each statement reads the last committed "
-      "version, so it cannot see the earlier write, and the transaction would "
-      "lose a change or fail part-way through COMMIT. Only INSERT, and DELETE "
-      "after DELETE, may follow an earlier write to the same Lance table. "
-      "Commit the transaction first, or run this statement in its own "
-      "transaction");
+      LancePendingWritePrefix(table.name.GetIdentifierName()) +
+      " This statement cannot follow it: each statement reads the last "
+      "committed version, so it cannot see the earlier write, and the "
+      "transaction would lose a change or fail part-way through COMMIT. Only "
+      "INSERT, and DELETE after DELETE of other rows, may follow an earlier "
+      "write to the same Lance table. Commit the transaction first, or run "
+      "this statement in its own transaction");
 }
 
 void *LanceGetPendingIndex(ClientContext &context, Catalog &catalog,

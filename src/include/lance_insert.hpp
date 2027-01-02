@@ -48,7 +48,8 @@ void RegisterLancePinnedTransaction(ClientContext &context,
                                     LanceWriteTicketPtr write_ticket);
 
 // An index mutation must be the only staged write. For ordinary DML on one
-// table, appends and consecutive deletes can rebase over earlier writes.
+// table, appends and consecutive deletes of different rows can rebase over
+// earlier writes.
 void LanceRejectWriteAfterPendingWrite(ClientContext &context,
                                        LanceTableEntry &table,
                                        LanceWriteKind kind);

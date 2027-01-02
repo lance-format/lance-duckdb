@@ -146,9 +146,8 @@ SELECT string_agg(id::VARCHAR || ':' || v::VARCHAR, ',' ORDER BY id) FROM del_co
 ----
 7:7,8:-8,9:9,10:10,12:12
 
-# Deleting a row that an earlier statement of the same transaction deleted
-# conflicts at COMMIT. COMMIT publishes the statements one at a time, so the
-# ones before the conflict stay committed and the ones after it are discarded.
+# A DELETE reaching a row an earlier statement of the same transaction deleted
+# is rejected before COMMIT publishes the earlier statements one at a time.
 statement ok con1
 CREATE TABLE del_con1.main.u AS SELECT i::BIGINT AS id FROM range(1, 6) r(i);
 
@@ -160,25 +159,29 @@ DELETE FROM del_con1.main.u WHERE id = 1;
 ----
 1
 
+statement error con1
+DELETE FROM del_con1.main.u WHERE id IN (1, 2);
+----
+<REGEX>:.*an earlier DELETE of the transaction already deletes.*
+
+statement ok con1
+ROLLBACK;
+
+query T con1
+SELECT string_agg(id::VARCHAR, ',' ORDER BY id) FROM del_con1.main.u;
+----
+1,2,3,4,5
+
+# The next statement runs in its own transaction and still deletes both rows.
 query I con1
 DELETE FROM del_con1.main.u WHERE id IN (1, 2);
 ----
 2
 
-query I con1
-DELETE FROM del_con1.main.u WHERE id = 3;
-----
-1
-
-statement error con1
-COMMIT;
-----
-Retryable commit conflict
-
 query T con1
 SELECT string_agg(id::VARCHAR, ',' ORDER BY id) FROM del_con1.main.u;
 ----
-2,3,4,5
+3,4,5
 
 statement ok con1
 DETACH del_con1;
