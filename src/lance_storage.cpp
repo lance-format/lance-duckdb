@@ -3002,12 +3002,28 @@ void LanceTransactionDeleter::operator()(void *transaction) const {
   lance_free_transaction(transaction);
 }
 
+// Identity of the write target within a transaction. It excludes the
+// credentials, secrets and headers that isolate the read cache, so changing
+// connection configuration cannot make two writes to the same table look
+// unrelated. A REST table's physical URI is only known after describe, so use
+// the namespace's canonical endpoint and table id instead.
+static string LanceWriteTargetForTable(ClientContext &context,
+                                       const LanceTableEntry &table) {
+  auto physical = LanceFencePhysicalUriForTable(context, table);
+  if (!physical.empty()) {
+    return physical;
+  }
+  auto &cfg = table.NamespaceConfig();
+  return "rest|" + cfg.endpoint + "|" + cfg.table_id + "|" + cfg.delimiter;
+}
+
 struct LancePendingAppend {
   string index_table;
   string path;
   vector<string> option_keys;
   vector<string> option_values;
   string cache_key;
+  string write_target;
   LanceTransaction transaction;
   shared_ptr<LanceDatasetCacheEntry> pinned_dataset;
   // Held from the writer's first external file write until the manifest is
@@ -3037,8 +3053,8 @@ public:
     writes.push_back(std::move(pending));
   }
 
-  bool HasConflictingWrite(Transaction &transaction_p, const string &cache_key,
-                           LanceWriteKind kind) {
+  bool HasConflictingWrite(Transaction &transaction_p,
+                           const string &write_target, LanceWriteKind kind) {
     auto &transaction = transaction_p.Cast<DuckTransaction>();
     lock_guard<mutex> guard(pending_lock);
     auto it = pending_appends.find(transaction.GetTransactionId());
@@ -3050,7 +3066,7 @@ public:
       return false;
     }
     for (auto &pending : it->second) {
-      if (pending.cache_key != cache_key) {
+      if (pending.write_target != write_target) {
         continue;
       }
       if (kind == LanceWriteKind::REWRITE ||
@@ -3188,7 +3204,7 @@ private:
     }
     for (const auto &pending : writes) {
       if (pending.kind != LanceWriteKind::DELETE ||
-          pending.cache_key != next.cache_key || !pending.transaction) {
+          pending.write_target != next.write_target || !pending.transaction) {
         continue;
       }
       uint8_t shared = 0;
@@ -3205,8 +3221,7 @@ private:
             "transaction already deletes: each statement reads the last "
             "committed version, so it cannot see the earlier delete, and "
             "COMMIT would fail after publishing part of the transaction. "
-            "Delete each row in only one statement of the transaction, or "
-            "commit the transaction first");
+            "Roll back and retry the deletes in separate transactions");
       }
     }
   }
@@ -3398,6 +3413,7 @@ void RegisterLancePendingAppend(ClientContext &context, LanceTableEntry &table,
   pending.option_keys = std::move(option_keys);
   pending.option_values = std::move(option_values);
   pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
+  pending.write_target = LanceWriteTargetForTable(context, table);
   pending.write_ticket = std::move(write_ticket);
   RegisterPendingWrite(context, table.catalog, std::move(pending),
                        table.name.GetIdentifierName());
@@ -3416,6 +3432,7 @@ void RegisterLancePinnedTransaction(ClientContext &context,
     pending.index_table = table.schema.GetQualifiedName(table.name).ToString();
   }
   pending.cache_key = LanceBuildDatasetCacheKeyForTable(context, table);
+  pending.write_target = LanceWriteTargetForTable(context, table);
   pending.path = dataset->DisplayUri();
   // Commit with the statement's store, credentials and namespace authority.
   pending.pinned_dataset = std::move(dataset);
@@ -3429,10 +3446,11 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
                                        LanceWriteKind kind) {
   auto &txn = Transaction::Get(context, table.catalog);
   auto *tm = dynamic_cast<LanceTransactionManager *>(&txn.manager);
-  auto key = kind == LanceWriteKind::DELETE || kind == LanceWriteKind::REWRITE
-                 ? LanceBuildDatasetCacheKeyForTable(context, table)
-                 : string();
-  if (!tm || !tm->HasConflictingWrite(txn, key, kind)) {
+  auto target =
+      kind == LanceWriteKind::DELETE || kind == LanceWriteKind::REWRITE
+          ? LanceWriteTargetForTable(context, table)
+          : string();
+  if (!tm || !tm->HasConflictingWrite(txn, target, kind)) {
     return;
   }
   throw NotImplementedException(
@@ -3441,8 +3459,8 @@ void LanceRejectWriteAfterPendingWrite(ClientContext &context,
       "committed version, so it cannot see the earlier write, and the "
       "transaction would lose a change or fail part-way through COMMIT. Only "
       "INSERT, and DELETE after DELETE of other rows, may follow an earlier "
-      "write to the same Lance table. Commit the transaction first, or run "
-      "this statement in its own transaction");
+      "write to the same Lance table. Roll back and run this statement in its "
+      "own transaction");
 }
 
 void *LanceGetPendingIndex(ClientContext &context, Catalog &catalog,
