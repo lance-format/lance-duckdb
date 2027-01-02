@@ -1870,17 +1870,24 @@ LanceHybridBind(ClientContext &context, TableFunctionBindInput &input,
   auto alpha_named = input.named_parameters.find("alpha");
   if (alpha_named != input.named_parameters.end() &&
       !alpha_named->second.IsNull()) {
-    result->alpha =
+    auto alpha =
         alpha_named->second.DefaultCastAs(LogicalType::FLOAT).GetValue<float>();
+    if (!(alpha >= 0.0F && alpha <= 1.0F)) {
+      throw InvalidInputException(
+          "lance_hybrid_search requires alpha in [0, 1]");
+    }
+    result->alpha = alpha;
   }
   auto oversample_named = input.named_parameters.find("oversample_factor");
   if (oversample_named != input.named_parameters.end() &&
       !oversample_named->second.IsNull()) {
     auto v = oversample_named->second.DefaultCastAs(LogicalType::INTEGER)
                  .GetValue<int32_t>();
-    if (v > 0) {
-      result->oversample_factor = NumericCast<uint32_t>(v);
+    if (v <= 0) {
+      throw InvalidInputException(
+          "lance_hybrid_search requires oversample_factor > 0");
     }
+    result->oversample_factor = NumericCast<uint32_t>(v);
   }
 
   if (!result->dataset) {

@@ -1,0 +1,66 @@
+# name: test/sql/search_hybrid_options.test
+# description: Hybrid search rejects alpha and oversample_factor values outside their contract
+# group: [sql]
+
+require lance
+
+# Argument errors take precedence over the dataset open error.
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1],
+  'text', 'puppy', alpha = -0.1)
+----
+Invalid Input Error: lance_hybrid_search requires alpha in [0, 1]
+
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1],
+  'text', 'puppy', alpha = 2)
+----
+Invalid Input Error: lance_hybrid_search requires alpha in [0, 1]
+
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1],
+  'text', 'puppy', alpha = 'NaN'::FLOAT)
+----
+Invalid Input Error: lance_hybrid_search requires alpha in [0, 1]
+
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1],
+  'text', 'puppy', oversample_factor = 0)
+----
+Invalid Input Error: lance_hybrid_search requires oversample_factor > 0
+
+statement error
+SELECT * FROM lance_hybrid_search('dummy_path.lance', 'vec', [1.0]::FLOAT[1],
+  'text', 'puppy', oversample_factor = -1)
+----
+Invalid Input Error: lance_hybrid_search requires oversample_factor > 0
+
+# Boundary and NULL values keep working, so the guard is not over-rejecting.
+query I
+SELECT count(*) FROM lance_hybrid_search('test/data/search_test_data.lance', 'vec',
+  [0.0, 0.0, 0.0, 0.0]::FLOAT[4], 'text', 'puppy',
+  k = 2, use_index = false, alpha = 0, oversample_factor = 1)
+----
+2
+
+query I
+SELECT count(*) FROM lance_hybrid_search('test/data/search_test_data.lance', 'vec',
+  [0.0, 0.0, 0.0, 0.0]::FLOAT[4], 'text', 'puppy',
+  k = 2, use_index = false, alpha = 1, oversample_factor = 3)
+----
+2
+
+query I
+SELECT count(*) FROM lance_hybrid_search('test/data/search_test_data.lance', 'vec',
+  [0.0, 0.0, 0.0, 0.0]::FLOAT[4], 'text', 'puppy',
+  k = 2, use_index = false, alpha = NULL, oversample_factor = NULL)
+----
+2
+
+# EXPLAIN reports exactly the values the scorer receives.
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_hybrid_search('test/data/search_test_data.lance',
+  'vec', [0.0, 0.0, 0.0, 0.0]::FLOAT[4], 'text', 'puppy',
+  k = 2, use_index = false, alpha = 0.25, oversample_factor = 3);
+----
+physical_plan	<REGEX>:[\s\S]*"Lance Alpha":\s*"0\.250000"[\s\S]*"Lance Oversample Factor":\s*"3"[\s\S]*
