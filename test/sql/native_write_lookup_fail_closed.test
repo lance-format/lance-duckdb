@@ -18,7 +18,7 @@ TO '{TEST_DIR}/lookup_{stable}/b/t.lance' (FORMAT lance, mode 'overwrite', enabl
 
 statement ok
 COPY (SELECT 'corrupt'::VARCHAR AS garbage)
-TO '{TEST_DIR}/lookup_{stable}/a/t.lance/_versions/1.manifest' (FORMAT csv, header false);
+TO '{TEST_DIR}/lookup_{stable}/a/t.lance/_versions/18446744073709551614.manifest' (FORMAT csv, header false);
 
 statement ok
 ATTACH '{TEST_DIR}/lookup_{stable}/a' AS a (TYPE LANCE);
@@ -108,9 +108,10 @@ SELECT (SELECT count(*) FROM b.main.t),
 ----
 1	1
 
-# The gate is about the redirect, not about qualified writes or healthy tables.
+# Only the source follows the search path. Its failed lookup in a must not
+# invalidate the explicit target in b.
 statement ok
-INSERT INTO b.main.t VALUES (3, 'qualified');
+INSERT INTO b.main.t SELECT id+10, src FROM t;
 
 query III
 SELECT (SELECT count(*) FROM b.main.t) AS rows,
@@ -118,6 +119,12 @@ SELECT (SELECT count(*) FROM b.main.t) AS rows,
        (SELECT count(*) FROM lance_config('b.main.t') WHERE key = 'custom.note' AND value = 'wrong-target') AS wrong_config;
 ----
 2	2	0
+
+query II
+SELECT id, src FROM b.main.t ORDER BY id;
+----
+2	b
+12	b
 
 statement ok
 CREATE TABLE b.main.only_b AS SELECT 9::BIGINT AS id;
@@ -152,6 +159,37 @@ query I
 SELECT count(*) FROM memory.main.t;
 ----
 1
+
+# A schema alone still searches both catalogs. A catalog qualifier pins the
+# target even when PREPARE visits the bound INSERT again in the outer plan.
+statement error
+INSERT INTO main.t SELECT id+1 FROM t;
+----
+Failed to open Lance directory table 't'
+
+statement ok
+PREPARE copy_rows AS INSERT INTO memory.t SELECT id+1 FROM t;
+
+statement ok
+EXECUTE copy_rows;
+
+query I
+SELECT id FROM memory.main.t ORDER BY id;
+----
+11
+12
+
+statement ok
+DEALLOCATE copy_rows;
+
+# ANALYZE writes statistics on the resolved table.
+statement error
+ANALYZE t;
+----
+Failed to open Lance directory table 't'
+
+statement ok
+ANALYZE memory.main.t;
 
 # ALTER ADD PRIMARY KEY and CREATE UNIQUE INDEX bind as LOGICAL_CREATE_INDEX.
 statement error

@@ -108,6 +108,56 @@ def main() -> None:
                     )
                 assert results[0] == results[1], (action, results)
 
+            # Appender resolves its destination before planning the INSERT. The
+            # generated catalog qualification must not authorize a fallback.
+            broken = Path(directory) / "dest.lance"
+            execute(connection, f"COPY (SELECT 1 AS id) TO '{broken}' (FORMAT lance)")
+            (manifest,) = (broken / "_versions").glob("*.manifest")
+            manifest.write_bytes(b"unreadable")
+            execute(connection, "CREATE TABLE memory.main.dest AS SELECT 11 AS id")
+            execute(connection, "SET search_path='ns.main,memory.main'")
+            create = bind("appender_create", c.c_int, ptr, c.c_char_p, c.c_char_p, c.POINTER(ptr))
+            appender = ptr()
+            try:
+                assert create(connection, None, b"dest", c.byref(appender)) == 0
+                assert bind("append_int32", c.c_int, ptr, c.c_int32)(appender, 12) == 0
+                assert bind("appender_end_row", c.c_int, ptr)(appender) == 0
+                assert bind("appender_flush", c.c_int, ptr)(appender) == 1
+                message = bind("appender_error", c.c_char_p, ptr)(appender)
+                assert b"Failed to open Lance directory table 'dest'" in message, message
+            finally:
+                bind("appender_destroy", c.c_int, c.POINTER(ptr))(c.byref(appender))
+            assert execute(observer, "SELECT count(*) FROM memory.main.dest", scalar=True) == 1
+
+            # TableInfo runs outside the query. Only failures during the
+            # maintenance statement's own lookup can redirect its target.
+            describe = bind(
+                "table_description_create_ext", c.c_int, ptr, c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(ptr)
+            )
+            for path, statement in (
+                ("ns.main,memory.main", "ANALYZE memory.main.dest"),
+                ("memory.main,ns.main", "ANALYZE main.dest"),
+                ("memory.main,ns.main", "VACUUM dest"),
+            ):
+                execute(connection, f"SET search_path='{path}'")
+                description = ptr()
+                try:
+                    assert describe(connection, b"ns", b"main", b"dest", c.byref(description)) == 1
+                finally:
+                    bind("table_description_destroy", None, c.POINTER(ptr))(c.byref(description))
+                execute(connection, statement)
+
+            # C API preparation binds the maintenance statement in a nested planner.
+            execute(connection, "SET search_path='ns.main,memory.main'")
+            prepared = ptr()
+            try:
+                assert prepare(connection, b"ANALYZE dest", c.byref(prepared)) == 1
+                message = prepare_error(prepared)
+                assert b"Failed to open Lance directory table 'dest'" in message, message
+            finally:
+                destroy_prepare(c.byref(prepared))
+            execute(connection, "RESET search_path")
+
             execute(connection, "CREATE TABLE ns.main.bounded (id BIGINT, payload VARCHAR)")
             execute(connection, "SET memory_limit='16MB'; SET temp_directory=''")
             before = execute(connection, "SELECT sum(memory_usage_bytes) FROM duckdb_memory()", scalar=True)

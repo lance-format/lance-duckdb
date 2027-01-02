@@ -1187,7 +1187,8 @@ unreadable directory table earlier in the search path stops maintenance instead
 of redirecting to another table.
 
 In a read-only transaction, you can use `SHOW MAINTENANCE` and preview
-`OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on an attached table.
+`OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on a table name or dataset
+path.
 Running cleanup or changing the cleanup policy requires autocommit.
 Compacting files or optimizing indexes requires a writable transaction.
 

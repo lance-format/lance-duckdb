@@ -1,5 +1,5 @@
 # name: test/sql/maintenance_read_only.test
-# description: Read-only transactions can preview attached maintenance but cannot change history or policy
+# description: Read-only transactions can preview maintenance but cannot change history or policy
 # group: [sql]
 
 require lance
@@ -323,3 +323,131 @@ query I
 SELECT max(version) FROM lance_versions('maint.main.t');
 ----
 4
+
+# A dataset path has no attached database, so DuckDB's read-only check in
+# ModifyDatabase never sees it. Reject at execution before any version publish.
+
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(1, 11) r(i))
+TO '{TEST_DIR}/maintenance_read_only_path.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+COPY (SELECT i::BIGINT AS id FROM range(11, 21) r(i))
+TO '{TEST_DIR}/maintenance_read_only_path.lance' (FORMAT lance, mode 'append');
+
+statement ok
+CREATE INDEX path_by_id ON '{TEST_DIR}/maintenance_read_only_path.lance' (id) USING BTREE;
+
+statement ok
+PREPARE path_compact AS SELECT Operation FROM __lance_compact_files('{TEST_DIR}/maintenance_read_only_path.lance', '{}');
+
+statement ok
+SET VARIABLE path_versions = (SELECT list(version ORDER BY version) FROM lance_versions('{TEST_DIR}/maintenance_read_only_path.lance'));
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+OPTIMIZE '{TEST_DIR}/maintenance_read_only_path.lance';
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE '{TEST_DIR}/maintenance_read_only_path.lance' OPTIMIZE INDEXES;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+ALTER TABLE '{TEST_DIR}/maintenance_read_only_path.lance' SET AUTO_CLEANUP WITH (interval = 5, older_than = '1d');
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+# The read-only guard precedes the autocommit guard for CLEANUP.
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+VACUUM LANCE '{TEST_DIR}/maintenance_read_only_path.lance' WITH (older_than_seconds = 0);
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+# A helper prepared in autocommit must still be checked when executed.
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+EXECUTE path_compact;
+----
+read-only mode
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT (SELECT list(version ORDER BY version) FROM lance_versions('{TEST_DIR}/maintenance_read_only_path.lance')) = getvariable('path_versions');
+----
+true
+
+# Previews and reads remain available in a read-only transaction.
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+query TTT
+OPTIMIZE '{TEST_DIR}/maintenance_read_only_path.lance' WITH (dry_run = true);
+----
+compact	<REGEX>:.*	<REGEX>:.*"dry_run":true.*
+
+query TTT
+VACUUM LANCE '{TEST_DIR}/maintenance_read_only_path.lance' WITH (older_than_seconds = 0, dry_run = true);
+----
+cleanup	<REGEX>:.*	<REGEX>:.*"dry_run":true.*
+
+query TT
+SHOW MAINTENANCE ON '{TEST_DIR}/maintenance_read_only_path.lance';
+----
+enabled	false
+
+statement ok
+ROLLBACK;
+
+# The guard is about read-only, not about explicit transactions in general.
+statement ok
+BEGIN TRANSACTION;
+
+query T
+SELECT Operation FROM __lance_compact_files('{TEST_DIR}/maintenance_read_only_path.lance', '{}');
+----
+compact
+
+statement ok
+COMMIT;
+
+query T
+SELECT (SELECT list(version ORDER BY version) FROM lance_versions('{TEST_DIR}/maintenance_read_only_path.lance')) = getvariable('path_versions');
+----
+false
+
+# The prepared helper still works in autocommit, so the read-only rejection is
+# not caused by the helper itself.
+query T
+EXECUTE path_compact;
+----
+compact

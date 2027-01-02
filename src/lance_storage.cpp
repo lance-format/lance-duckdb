@@ -29,7 +29,16 @@
 #include "duckdb/parser/parsed_data/create_trigger_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
@@ -40,6 +49,8 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/planner/operator/logical_vacuum.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
@@ -925,6 +936,10 @@ public:
     string message;
   };
 
+  QualifiedName dml_target;
+
+  bool HasUnreadableTables() const { return !unreadable_tables.empty(); }
+
   void RecordUnreadableTable(ClientContext &context, const string &catalog,
                              const string &schema, const string &name,
                              const string &message) {
@@ -934,8 +949,21 @@ public:
     unreadable_tables.push_back({catalog, schema, name, message});
   }
 
-  void RejectUnreadableWriteTarget(const QualifiedName &target) const {
-    for (const auto &table : unreadable_tables) {
+  void BeginWriteBinding(QualifiedName target) {
+    bind_start = unreadable_tables.size();
+    dml_target = HasUnreadableTables() ? QualifiedName() : std::move(target);
+  }
+
+  void RejectUnreadableMaintenanceTarget(const QualifiedName &target) const {
+    // VACUUM and ANALYZE resolve their own table during binding. Unlike DML,
+    // they cannot inherit a target from an earlier TableInfo lookup.
+    RejectUnreadableWriteTarget(target, bind_start);
+  }
+
+  void RejectUnreadableWriteTarget(const QualifiedName &target,
+                                   idx_t start = 0) const {
+    for (idx_t i = start; i < unreadable_tables.size(); ++i) {
+      const auto &table = unreadable_tables[i];
       if (table.name != target.Name() || (table.catalog == target.Catalog() &&
                                           table.schema == target.Schema())) {
         continue;
@@ -952,6 +980,7 @@ public:
       directory_roots.clear();
       rest_names.clear();
       unreadable_tables.clear();
+      bind_start = 0;
       snapshot_query_id = query_id;
     }
   }
@@ -987,6 +1016,7 @@ public:
     directory_roots.clear();
     rest_names.clear();
     unreadable_tables.clear();
+    bind_start = 0;
   }
 
 private:
@@ -996,6 +1026,7 @@ private:
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
   vector<UnreadableTable> unreadable_tables;
+  idx_t bind_start = 0;
 };
 
 static void RecordLanceUnreadableTable(ClientContext &context,
@@ -3183,82 +3214,152 @@ static QualifiedName LanceWriteTargetName(TableCatalogEntry &table) {
                        table.ParentSchema().name, table.name);
 }
 
-void ValidateLanceWriteTargets(ClientContext &context, LogicalOperator &plan) {
-  auto state = context.registered_state->Get<LanceCatalogQueryState>(
+static QualifiedName ParsedDMLTarget(SQLStatement &statement) {
+  optional_ptr<TableRef> ref;
+  switch (statement.type) {
+  case StatementType::EXPLAIN_STATEMENT:
+    return ParsedDMLTarget(*statement.Cast<ExplainStatement>().stmt);
+  case StatementType::INSERT_STATEMENT:
+    return statement.Cast<InsertStatement>().node->qualified_name;
+  case StatementType::UPDATE_STATEMENT:
+    ref = statement.Cast<UpdateStatement>().node->table.get();
+    break;
+  case StatementType::DELETE_STATEMENT:
+    ref = statement.Cast<DeleteStatement>().node->table.get();
+    break;
+  case StatementType::MERGE_INTO_STATEMENT:
+    ref = statement.Cast<MergeIntoStatement>().node->target.get();
+    break;
+  default:
+    return {};
+  }
+  if (ref && ref->type == TableReferenceType::BASE_TABLE) {
+    return ref->Cast<BaseTableRef>().GetQualifiedName();
+  }
+  return {};
+}
+
+void BeginLanceWriteBinding(PlannerExtensionInput &input,
+                            SQLStatement &statement) {
+  auto target = ParsedDMLTarget(statement);
+  auto state = input.context.registered_state->Get<LanceCatalogQueryState>(
       "lance_catalog_entries");
-  if (state) {
-    switch (plan.type) {
-    case LogicalOperatorType::LOGICAL_INSERT:
-      state->RejectUnreadableWriteTarget(
-          LanceWriteTargetName(plan.Cast<LogicalInsert>().table));
-      break;
-    case LogicalOperatorType::LOGICAL_UPDATE:
-      state->RejectUnreadableWriteTarget(
-          LanceWriteTargetName(plan.Cast<LogicalUpdate>().table));
-      break;
-    case LogicalOperatorType::LOGICAL_DELETE:
-      state->RejectUnreadableWriteTarget(
-          LanceWriteTargetName(plan.Cast<LogicalDelete>().table));
-      break;
-    case LogicalOperatorType::LOGICAL_MERGE_INTO:
-      state->RejectUnreadableWriteTarget(
-          LanceWriteTargetName(plan.Cast<LogicalMergeInto>().table));
-      break;
-    case LogicalOperatorType::LOGICAL_ALTER:
-      state->RejectUnreadableWriteTarget(
-          plan.Cast<LogicalAlter>().info->GetQualifiedName());
-      break;
-    // ALTER TABLE ... ADD PRIMARY KEY and CREATE UNIQUE INDEX bind to the
-    // index planner rather than LOGICAL_ALTER.
-    case LogicalOperatorType::LOGICAL_CREATE_INDEX:
-      state->RejectUnreadableWriteTarget(
-          LanceWriteTargetName(plan.Cast<LogicalCreateIndex>().table));
-      break;
-    case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
-      auto &create = plan.Cast<LogicalCreate>();
-      if (create.schema && create.info &&
-          create.info->type == CatalogType::TRIGGER_ENTRY) {
-        auto &trigger = create.info->Cast<CreateTriggerInfo>();
-        if (trigger.base_table &&
-            trigger.base_table->type == TableReferenceType::BASE_TABLE) {
-          auto &base = trigger.base_table->Cast<BaseTableRef>();
-          state->RejectUnreadableWriteTarget(
-              QualifiedName(create.schema->ParentCatalog().GetName(),
-                            create.schema->name, base.Table()));
+  if (!state) {
+    if (target.Path().size() < 2) {
+      return;
+    }
+    state = input.context.registered_state->GetOrCreate<LanceCatalogQueryState>(
+        "lance_catalog_entries");
+  }
+  // TableInfo can resolve a Relation or Appender target before planning.
+  // In that case even a fully qualified name can be the fallback DuckDB
+  // supplied. Only exempt source lookups made while binding this statement.
+  state->BeginWriteBinding(std::move(target));
+}
+
+static void CheckLanceWriteTargets(const LanceCatalogQueryState &state,
+                                   LogicalOperator &plan,
+                                   QualifiedName &parsed) {
+  auto check_dml = [&](TableCatalogEntry &table) {
+    auto target = LanceWriteTargetName(table);
+    if (!parsed.Catalog().empty() && parsed.Catalog() == target.Catalog() &&
+        parsed.Name() == target.Name() &&
+        (parsed.Schema().empty() || parsed.Schema() == target.Schema())) {
+      // The source can still fall through. Do not exempt any additional
+      // writes introduced by a CTE or trigger.
+      parsed = QualifiedName();
+      return;
+    }
+    state.RejectUnreadableWriteTarget(target);
+  };
+  switch (plan.type) {
+  case LogicalOperatorType::LOGICAL_INSERT:
+    check_dml(plan.Cast<LogicalInsert>().table);
+    break;
+  case LogicalOperatorType::LOGICAL_UPDATE:
+    check_dml(plan.Cast<LogicalUpdate>().table);
+    break;
+  case LogicalOperatorType::LOGICAL_DELETE:
+    check_dml(plan.Cast<LogicalDelete>().table);
+    break;
+  case LogicalOperatorType::LOGICAL_MERGE_INTO:
+    check_dml(plan.Cast<LogicalMergeInto>().table);
+    break;
+  case LogicalOperatorType::LOGICAL_VACUUM: {
+    auto &vacuum = plan.Cast<LogicalVacuum>();
+    if (vacuum.HasTable()) {
+      state.RejectUnreadableMaintenanceTarget(
+          LanceWriteTargetName(vacuum.GetTable()));
+    }
+    break;
+  }
+  case LogicalOperatorType::LOGICAL_ALTER:
+    state.RejectUnreadableWriteTarget(
+        plan.Cast<LogicalAlter>().info->GetQualifiedName());
+    break;
+  // ALTER TABLE ... ADD PRIMARY KEY and CREATE UNIQUE INDEX bind to the
+  // index planner rather than LOGICAL_ALTER.
+  case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+    state.RejectUnreadableWriteTarget(
+        LanceWriteTargetName(plan.Cast<LogicalCreateIndex>().table));
+    break;
+  case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
+    auto &create = plan.Cast<LogicalCreate>();
+    if (create.schema && create.info &&
+        create.info->type == CatalogType::TRIGGER_ENTRY) {
+      auto &trigger = create.info->Cast<CreateTriggerInfo>();
+      if (trigger.base_table &&
+          trigger.base_table->type == TableReferenceType::BASE_TABLE) {
+        auto &base = trigger.base_table->Cast<BaseTableRef>();
+        state.RejectUnreadableWriteTarget(
+            QualifiedName(create.schema->ParentCatalog().GetName(),
+                          create.schema->name, base.Table()));
+      }
+    }
+    break;
+  }
+  case LogicalOperatorType::LOGICAL_DROP: {
+    auto &drop = plan.Cast<LogicalDrop>();
+    if (drop.info->type == CatalogType::TRIGGER_ENTRY) {
+      // DROP TRIGGER names the trigger, not its table; the ON clause holds
+      // the resolved table name.
+      if (drop.info->extra_drop_info && drop.info->extra_drop_info->info_type ==
+                                            ExtraDropInfoType::TRIGGER_INFO) {
+        auto &extra = drop.info->extra_drop_info->Cast<ExtraDropTriggerInfo>();
+        if (extra.base_table &&
+            extra.base_table->type == TableReferenceType::BASE_TABLE) {
+          state.RejectUnreadableWriteTarget(
+              extra.base_table->Cast<BaseTableRef>().GetQualifiedName());
         }
       }
-      break;
+    } else if (drop.info->type == CatalogType::TABLE_ENTRY) {
+      state.RejectUnreadableWriteTarget(drop.info->GetQualifiedName());
     }
-    case LogicalOperatorType::LOGICAL_DROP: {
-      auto &drop = plan.Cast<LogicalDrop>();
-      if (drop.info->type == CatalogType::TRIGGER_ENTRY) {
-        // DROP TRIGGER names the trigger, not its table; the ON clause holds
-        // the resolved table name.
-        if (drop.info->extra_drop_info &&
-            drop.info->extra_drop_info->info_type ==
-                ExtraDropInfoType::TRIGGER_INFO) {
-          auto &extra =
-              drop.info->extra_drop_info->Cast<ExtraDropTriggerInfo>();
-          if (extra.base_table &&
-              extra.base_table->type == TableReferenceType::BASE_TABLE) {
-            state->RejectUnreadableWriteTarget(
-                extra.base_table->Cast<BaseTableRef>().GetQualifiedName());
-          }
-        }
-      } else if (drop.info->type == CatalogType::TABLE_ENTRY) {
-        state->RejectUnreadableWriteTarget(drop.info->GetQualifiedName());
-      }
-      break;
-    }
-    default:
-      break;
-    }
+    break;
+  }
+  default:
+    break;
   }
   for (auto &child : plan.children) {
     if (child) {
-      ValidateLanceWriteTargets(context, *child);
+      CheckLanceWriteTargets(state, *child, parsed);
     }
   }
+}
+
+void ValidateLanceWriteTargets(PlannerExtensionInput &input,
+                               LogicalOperator &plan) {
+  auto state = input.context.registered_state->Get<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  if (!state || !state->HasUnreadableTables()) {
+    return;
+  }
+  // DuckDB disambiguates catalog.table from schema.table. Only an explicit
+  // catalog rules out a lookup through another catalog on the search path.
+  auto &target = state->dml_target;
+  auto parsed = target.Path().size() < 2 ? QualifiedName()
+                                         : input.binder.BindTableName(target);
+  CheckLanceWriteTargets(*state, plan, parsed);
 }
 
 void ValidateLanceCatalogDDL(ClientContext &context, LogicalOperator &plan) {
