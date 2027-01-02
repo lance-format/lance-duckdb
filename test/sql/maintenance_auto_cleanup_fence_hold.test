@@ -13,12 +13,17 @@ statement ok
 COPY (SELECT range::BIGINT AS id FROM range(2)) TO '{TEST_DIR}/fence_ac_b/b.lance' (FORMAT lance, mode 'overwrite');
 
 statement ok
+COPY (SELECT 0::BIGINT AS id) TO '{TEST_DIR}/fence_hold_ac/c.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
 ATTACH '{TEST_DIR}/fence_hold_ac' AS fh (TYPE LANCE);
 
 statement ok
 ATTACH '{TEST_DIR}/fence_ac_b' AS fb (TYPE LANCE);
 
-concurrentforeach role true false false
+# Each writer reserves twice on A and twice on B while cleanup holds A.
+# The cleanup thread runs SET only after release, so give it its own target C.
+concurrentforeach role,target true,c false,a false,a
 
 statement ok
 SELECT * FROM __lance_cleanup_old_versions('{TEST_DIR}/fence_hold_ac/../fence_hold_ac/a.lance', '{"delete_unverified": {role}, "older_than_seconds": 0}');
@@ -28,7 +33,7 @@ loop i 0 2
 # A SET must reserve the writer ticket and be rejected on the dataset the
 # cleanup holds; the write to B proves an unrelated dataset is not excluded.
 statement maybe
-SELECT * FROM __lance_set_auto_cleanup('fh.main.a', '{"interval":1000,"older_than":"30d"}')
+SELECT * FROM __lance_set_auto_cleanup('fh.main.{target}', '{"interval":1000,"older_than":"30d"}')
 ----
 <REGEX>:.*A Lance write cannot start while delete_unverified cleanup is running.*
 
@@ -38,6 +43,12 @@ INSERT INTO fb.main.b (id) SELECT 300 + {i} WHERE '{role}' = 'false';
 endloop
 
 endloop
+
+# A successful SET on A would change its policy without changing its row count.
+query TT
+SHOW MAINTENANCE ON '{TEST_DIR}/fence_hold_ac/a.lance';
+----
+enabled	false
 
 # The cleanup itself leaves the current version readable.
 query I
