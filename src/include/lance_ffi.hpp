@@ -436,6 +436,11 @@ int32_t lance_commit_transaction_with_storage_options(
     size_t options_len, void *session, void *transaction);
 int32_t lance_commit_transaction_to_dataset(void *dataset, void *transaction);
 void lance_free_transaction(void *transaction);
+// Borrows both staged transactions; reports whether their DELETE row sets
+// intersect. Neither handle is consumed.
+int32_t lance_transactions_share_affected_rows(const void *first,
+                                               const void *second,
+                                               uint8_t *out_shared);
 
 // `spill_directory` is DuckDB's temp directory, where buffered new values
 // spill beyond `ingest_batch_budget`, up to `spill_limit` bytes; NULL keeps

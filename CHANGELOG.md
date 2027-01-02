@@ -25,6 +25,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Changed
 
+- A `DELETE` that reaches a row an earlier `DELETE` of the same transaction already deletes now fails immediately instead of letting `COMMIT` publish the earlier statements and then conflict. Delete each row in only one statement of a transaction.
 - `COPY`, `CREATE TABLE`, and CTAS now default new or replaced datasets to Lance data storage version `2.2`.
 
 ## [0.5.1] - 2026-02-10

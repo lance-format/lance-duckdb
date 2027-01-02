@@ -2281,6 +2281,38 @@ fn commit_transaction_to_dataset_inner(
     pending.execute(CommitBuilder::new(dataset))
 }
 
+/// Whether two staged transactions delete any of the same physical rows.
+/// DuckDB stages each DELETE against the version its own scan read, so an
+/// overlap is the same condition Lance's rebase reports as a commit conflict.
+#[no_mangle]
+#[ffi_guard_macros::ffi_guard]
+pub unsafe extern "C" fn lance_transactions_share_affected_rows(
+    first: *const c_void,
+    second: *const c_void,
+    out_shared: *mut u8,
+) -> i32 {
+    if out_shared.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "out_shared must not be null");
+        return -1;
+    }
+    if first.is_null() || second.is_null() {
+        set_last_error(ErrorCode::InvalidArgument, "transaction is null");
+        return -1;
+    }
+    // SAFETY: the manager owns both handles while they are staged; this borrows
+    // neither into a Box nor across the call.
+    let first = unsafe { &*(first as *const UncommittedTransaction) };
+    let second = unsafe { &*(second as *const UncommittedTransaction) };
+    let shared = match (&first.affected_rows, &second.affected_rows) {
+        (Some(a), Some(b)) => a.intersection(b) != RowAddrTreeMap::default(),
+        _ => false,
+    };
+    clear_last_error();
+    // SAFETY: validated non-null; the caller owns the slot.
+    unsafe { *out_shared = u8::from(shared) };
+    0
+}
+
 #[no_mangle]
 #[ffi_guard_macros::ffi_guard(cleanup)]
 pub unsafe extern "C" fn lance_free_transaction(transaction: *mut c_void) {
