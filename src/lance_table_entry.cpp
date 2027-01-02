@@ -239,7 +239,11 @@ LanceTableSchema LanceTableSchema::FromDataset(ClientContext &context,
 static string ResolveAlterColumn(ClientContext &context, void *dataset,
                                  Identifier name,
                                  const Identifier *new_name = nullptr,
-                                 LogicalType *out_type = nullptr) {
+                                 LogicalType *out_type = nullptr,
+                                 bool *out_has_default_or_comment = nullptr) {
+  if (out_has_default_or_comment) {
+    *out_has_default_or_comment = false;
+  }
   ArrowSchemaWrapper root;
   ReadTableArrowSchema(dataset, root);
   ArrowTableSchema arrow_table;
@@ -266,6 +270,11 @@ static string ResolveAlterColumn(ClientContext &context, void *dataset,
   }
   if (out_type) {
     *out_type = live.columns.GetColumn(LogicalIndex(index.index)).Type();
+  }
+  if (out_has_default_or_comment) {
+    auto &live_column = live.columns.GetColumn(LogicalIndex(index.index));
+    *out_has_default_or_comment =
+        live_column.HasDefaultValue() || !live_column.Comment().IsNull();
   }
   string physical = root.arrow_schema.children[index.index]->name;
   if (physical.find_first_of(".`") != string::npos || physical == "*") {
@@ -762,8 +771,20 @@ unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext &context,
             "simple CAST of the original column)");
       }
 
+      bool has_default_or_comment = false;
       auto column =
-          ResolveAlterColumn(context, dataset.get(), cast.GetColumnName());
+          ResolveAlterColumn(context, dataset.get(), cast.GetColumnName(),
+                             nullptr, nullptr, &has_default_or_comment);
+      // Lance's cast rebuilds the field with only its primary-key metadata, so
+      // the stored DEFAULT and comment would disappear in this publication.
+      if (has_default_or_comment) {
+        throw NotImplementedException(
+            "Lance ALTER COLUMN TYPE cannot preserve the DEFAULT or comment of "
+            "column %s; remove them first (ALTER COLUMN ... DROP DEFAULT, "
+            "COMMENT ON COLUMN ... IS NULL), change the type, then set them "
+            "again",
+            cast.GetColumnName());
+      }
       ArrowSchemaWrapper new_type_schema;
       memset(&new_type_schema.arrow_schema, 0,
              sizeof(new_type_schema.arrow_schema));

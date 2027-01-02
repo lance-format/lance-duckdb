@@ -989,6 +989,8 @@ DETACH ns;
 Notes:
 - `ALTER COLUMN ... SET NOT NULL` and `DROP NOT NULL` update Lance nullability metadata.
   `SET NOT NULL` rejects a column containing NULL values; subsequent writes enforce the constraint.
+- `ALTER COLUMN ... TYPE` rejects a column with a stored `DEFAULT` or comment: Lance's
+  cast does not retain that column metadata. Drop them, change the type, then set them again.
 
 ### Table configuration
 

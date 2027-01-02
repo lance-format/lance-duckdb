@@ -1,0 +1,190 @@
+# name: test/sql/alter_column_type_metadata.test
+# description: ALTER COLUMN TYPE must not publish a cast that drops stored column metadata
+# group: [sql]
+
+require lance
+
+statement ok
+ATTACH '{TEST_DIR}/alter_column_type_metadata' AS ns (TYPE LANCE);
+
+statement ok
+CREATE TABLE ns.t (id BIGINT, d INTEGER DEFAULT 42, c INTEGER, w INTEGER);
+
+statement ok
+COMMENT ON COLUMN ns.t.c IS 'keep';
+
+statement ok
+INSERT INTO ns.t (id, c, w) VALUES (1, 10, 100);
+
+statement ok
+SET VARIABLE before = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+# A stored DEFAULT is field metadata that Lance's cast does not retain.
+statement error
+ALTER TABLE ns.t ALTER COLUMN d TYPE BIGINT;
+----
+cannot preserve the DEFAULT or comment of column "d"
+
+# A comment is the same. Mixed-case lookup must resolve the physical column.
+statement error
+ALTER TABLE ns.t ALTER COLUMN C TYPE BIGINT;
+----
+cannot preserve the DEFAULT or comment
+
+# The explicit USING form reaches the same guard.
+statement error
+ALTER TABLE ns.t ALTER COLUMN d TYPE BIGINT USING CAST(d AS BIGINT);
+----
+cannot preserve the DEFAULT or comment
+
+query I
+SELECT max(version) - getvariable('before') FROM lance_versions('ns.main.t');
+----
+0
+
+# The rejection leaves the metadata intact after a fresh attach.
+statement ok
+DETACH ns;
+
+statement ok
+ATTACH '{TEST_DIR}/alter_column_type_metadata' AS ns (TYPE LANCE);
+
+query TT
+SELECT column_default, comment FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'd';
+----
+42	NULL
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't'
+  AND column_name = 'c' AND comment = 'keep';
+----
+1
+
+statement ok
+INSERT INTO ns.t (id) VALUES (2);
+
+query IIII
+SELECT id, d, c, w FROM ns.t ORDER BY id;
+----
+1	42	10	100
+2	42	NULL	NULL
+
+# Positive control: a column without stored metadata still casts.
+statement ok
+SET VARIABLE before_control = (SELECT max(version) FROM lance_versions('ns.main.t'));
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN w TYPE BIGINT;
+
+query T
+SELECT data_type FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 't' AND column_name = 'w';
+----
+BIGINT
+
+query I
+SELECT max(version) - getvariable('before_control') FROM lance_versions('ns.main.t');
+----
+1
+
+query IIII
+SELECT id, d, c, w FROM ns.t ORDER BY id;
+----
+1	42	10	100
+2	42	NULL	NULL
+
+# The diagnostic's workaround works and the guard follows the current state.
+statement ok
+ALTER TABLE ns.t ALTER COLUMN d DROP DEFAULT;
+
+statement ok
+COMMENT ON COLUMN ns.t.c IS NULL;
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN d TYPE BIGINT;
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN c TYPE BIGINT;
+
+statement ok
+ALTER TABLE ns.t ALTER COLUMN d SET DEFAULT 42;
+
+statement ok
+COMMENT ON COLUMN ns.t.c IS 'keep';
+
+statement ok
+INSERT INTO ns.t (id) VALUES (3);
+
+query IIII
+SELECT id, d, c, w FROM ns.t ORDER BY id;
+----
+1	42	10	100
+2	42	NULL	NULL
+3	42	NULL	NULL
+
+# Deduplicated Arrow field names: guard the physical column the cast targets.
+statement ok
+COPY (SELECT 10 AS "Foo", 20 AS "foo")
+TO '{TEST_DIR}/alter_column_type_metadata/aliases.lance' (FORMAT lance);
+
+statement ok
+COMMENT ON COLUMN ns.aliases.foo_1 IS 'second';
+
+statement error
+ALTER TABLE ns.aliases ALTER COLUMN foo_1 TYPE BIGINT;
+----
+cannot preserve the DEFAULT or comment
+
+statement ok
+ALTER TABLE ns.aliases ALTER COLUMN "Foo" TYPE BIGINT;
+
+query TTT
+SELECT column_name, data_type, comment FROM duckdb_columns()
+WHERE database_name = 'ns' AND table_name = 'aliases' ORDER BY column_name;
+----
+Foo	BIGINT	NULL
+foo_1	INTEGER	second
+
+# A comment added through another attachment is read from the live schema.
+statement ok
+ATTACH '{TEST_DIR}/alter_column_type_metadata' AS mw (TYPE LANCE);
+
+statement ok
+ATTACH '{TEST_DIR}/alter_column_type_metadata' AS mr (TYPE LANCE);
+
+statement ok
+CREATE TABLE mw.e (id BIGINT, v INTEGER);
+
+statement ok
+INSERT INTO mw.e VALUES (1, 10);
+
+query II
+SELECT id, v FROM mr.e;
+----
+1	10
+
+statement ok
+COMMENT ON COLUMN mw.e.v IS 'external';
+
+statement error
+ALTER TABLE mr.e ALTER COLUMN v TYPE BIGINT;
+----
+cannot preserve the DEFAULT or comment
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'mw' AND table_name = 'e'
+  AND column_name = 'v' AND comment = 'external';
+----
+1
+
+statement ok
+DETACH mr;
+
+statement ok
+DETACH mw;
+
+statement ok
+DETACH ns;
