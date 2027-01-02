@@ -705,6 +705,8 @@ COPY (
 Notes:
 - `mode` accepts `create` (the default), `overwrite`, or `append`.
   `create` fails if the dataset already exists.
+- `COPY` requires autocommit: Lance commits when the statement finishes, so
+  `ROLLBACK` cannot undo it. Commit the transaction before running `COPY`.
 - `data_storage_version` defaults to `2.2` when `COPY` creates or overwrites a dataset. Appends preserve the existing storage version.
 - `enable_stable_row_ids` (BOOLEAN) creates the dataset with stable row ids, so `_rowid` stays the same
   across compaction; without them `_rowid` is the physical row address and changes when rows move. The
@@ -889,9 +891,9 @@ DETACH ns;
 
 ### Transactions
 
-Run `CREATE TABLE`, `CREATE TABLE AS` and `DROP TABLE` on attached Lance tables
-in autocommit mode. These operations change the namespace immediately and
-cannot be rolled back.
+Run `CREATE TABLE`, `CREATE TABLE AS` and `DROP TABLE` on attached Lance tables,
+and `COPY ... (FORMAT lance)`, in autocommit mode. These operations publish
+immediately to Lance and cannot be rolled back.
 
 Every `INSERT`, `UPDATE`, `DELETE` and `MERGE` on an attached Lance table builds its own Lance
 transaction against the table version its scan read. `COMMIT` publishes them one at a time, each

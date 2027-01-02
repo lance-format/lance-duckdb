@@ -279,6 +279,10 @@ public:
   GetGlobalSinkState(ClientContext &context) const override {
     if (bind_data.is_directory_ctas) {
       RequireLanceTableDDLAutocommit(context);
+    } else if (!context.transaction.IsAutoCommit()) {
+      throw NotImplementedException(
+          "COPY TO (FORMAT lance) does not support explicit transactions: "
+          "Lance commits the dataset immediately and ROLLBACK cannot undo it");
     }
     return LanceWriteInitGlobal(context, bind_data, path);
   }

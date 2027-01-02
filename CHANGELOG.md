@@ -27,6 +27,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 
 - `COPY`, `CREATE TABLE`, and CTAS now default new or replaced datasets to Lance data storage version `2.2`.
+- `COPY ... (FORMAT lance)` now fails inside explicit transactions, including read-only ones and `EXPORT DATABASE`; previously `ROLLBACK` left its write in place. Commit the transaction before running `COPY`.
 
 ## [0.5.1] - 2026-02-10
 

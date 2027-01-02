@@ -1,0 +1,151 @@
+# name: test/sql/dml_copy_to_transaction.test
+# description: COPY TO (FORMAT lance) must not publish a write that ROLLBACK cannot undo
+# group: [sql]
+
+require lance
+
+statement ok
+COPY (SELECT 1::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite');
+
+# Every mode is rejected before the sink state is created, so no version,
+# writer or data file is produced inside a transaction.
+foreach mode append overwrite
+
+statement ok
+BEGIN;
+
+statement error
+COPY (SELECT 99::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode '{mode}');
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+1
+
+endloop
+
+# DuckDB's read-only check does not see a COPY to a path.
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+COPY (SELECT 99::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite');
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+1
+
+# A rejected `create` leaves no dataset behind.
+statement ok
+BEGIN;
+
+statement error
+COPY (SELECT 99::BIGINT AS id) TO '{TEST_DIR}/copy_txn_new.lance' (FORMAT lance);
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+statement ok
+COPY (SELECT 99::BIGINT AS id) TO '{TEST_DIR}/copy_txn_new.lance' (FORMAT lance);
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn_new.lance';
+----
+99
+
+# Zero-row COPY is rejected even when Finalize would not publish anything.
+foreach wef true false
+
+statement ok
+BEGIN;
+
+statement error
+COPY (SELECT 7::BIGINT AS id WHERE false) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite', write_empty_file {wef});
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+1
+
+endloop
+
+# The guard is execution-time: planning stays allowed inside a transaction.
+statement ok
+BEGIN;
+
+statement ok
+EXPLAIN COPY (SELECT 7::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite');
+
+statement error
+EXPLAIN ANALYZE COPY (SELECT 7::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite');
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+1
+
+# PREPARE binds and plans in autocommit; the check must still run on EXECUTE.
+statement ok
+PREPARE txn_copy AS COPY (SELECT 7::BIGINT AS id) TO '{TEST_DIR}/copy_txn.lance' (FORMAT lance, mode 'overwrite');
+
+statement ok
+BEGIN;
+
+statement error
+EXECUTE txn_copy;
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+1
+
+statement ok
+EXECUTE txn_copy;
+
+query I
+SELECT id FROM '{TEST_DIR}/copy_txn.lance';
+----
+7
+
+# Non-Lance COPY formats keep DuckDB's own behavior.
+statement ok
+BEGIN;
+
+statement ok
+COPY (SELECT 3::BIGINT AS id) TO '{TEST_DIR}/copy_txn.csv' (FORMAT csv);
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT id FROM read_csv('{TEST_DIR}/copy_txn.csv');
+----
+3
