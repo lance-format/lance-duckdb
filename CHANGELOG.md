@@ -22,10 +22,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Pushed aggregates (`GROUP BY` over a Lance dataset) no longer fail with an out-of-memory error when their groups exceed `memory_limit`. Lance now returns partial aggregates per scan partition, handing groups over early under memory pressure, and DuckDB's aggregate combines them and spills to `temp_directory` like any aggregate. Lance's part also runs one partition per DuckDB thread instead of one per CPU core. `ORDER BY` over a pushed aggregate now runs in DuckDB, which can spill and use top-N for `ORDER BY ... LIMIT`. An aggregate whose input a join filters at runtime stays in DuckDB, so that the join's filter applies. Lance's grouped partial state is limited to 1/16 of `memory_limit`, leaving room for DuckDB's aggregate.
 
 - List child fields written by `COPY`, `INSERT`, `CREATE TABLE`, CTAS and `ALTER TABLE` are now named `item` (Arrow's convention) instead of DuckDB's `l`. Lance persists the name, and DataFusion's array-function coercion casts any column that disagrees, which hid list columns from Lance's scalar-index planner. Appends to datasets written before this change keep their existing field names.
-- Path-target `OPTIMIZE`, `VACUUM LANCE`, index optimization and `AUTO_CLEANUP` changes now reject `BEGIN TRANSACTION READ ONLY` before publishing a version. A dataset path has no attached database, so DuckDB's read-only check never saw these writes. Dry-run previews still work; use autocommit or a writable transaction for the write.
+- Path-target `OPTIMIZE`, `VACUUM LANCE`, index optimization and `AUTO_CLEANUP` changes now reject `BEGIN TRANSACTION READ ONLY` before publishing a version. A dataset path has no attached database, so DuckDB's read-only check never saw these writes. Dry-run previews still work.
 
 ### Changed
 
+- `SET`/`UNSET AUTO_CLEANUP` now require autocommit. Lance commits the cleanup policy immediately and that commit can run cleanup under the new policy, so `ROLLBACK` cannot undo it. Commit the transaction before changing the policy.
 - `COPY`, `CREATE TABLE`, and CTAS now default new or replaced datasets to Lance data storage version `2.2`.
 
 ## [0.5.1] - 2026-02-10

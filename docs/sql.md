@@ -1189,8 +1189,8 @@ of redirecting to another table.
 In a read-only transaction, you can use `SHOW MAINTENANCE` and preview
 `OPTIMIZE` or `VACUUM LANCE` with `dry_run = true` on a table name or dataset
 path.
-Running cleanup requires autocommit. Compacting files, optimizing indexes
-or changing the cleanup policy requires a writable transaction.
+Running cleanup or changing the cleanup policy requires autocommit.
+Compacting files or optimizing indexes requires a writable transaction.
 
 ### `OPTIMIZE`
 
@@ -1423,6 +1423,10 @@ SHOW MAINTENANCE ON 'path/to/dataset.lance';
 - `older_than` (if configured)
 - `retain_versions` (if configured)
 - `delete_rate_limit` and `delete_concurrency` (if configured)
+
+`SET AUTO_CLEANUP` and `UNSET AUTO_CLEANUP` require autocommit for table names
+and dataset paths. Lance commits the policy immediately and that commit can
+already run cleanup under the new policy, so `ROLLBACK` restores neither.
 
 `SET AUTO_CLEANUP` replaces these settings together. Omitted optional settings
 revert to Lance's defaults. `UNSET AUTO_CLEANUP` removes these settings together.
