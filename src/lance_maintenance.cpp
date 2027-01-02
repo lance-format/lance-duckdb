@@ -387,6 +387,15 @@ static void LanceMaintenanceFunc(ClientContext &context,
   // Lance deletes files immediately. Check at execution so prepared and
   // path-based calls cannot remove history inside a transaction either.
   const bool dry_run = bind_data.mode == LanceMaintenanceMode::DRY_RUN;
+  // A dataset path has no attached database, so DuckDB's read-only check in
+  // ModifyDatabase never sees it (attached targets already failed in
+  // LanceMaintenanceWriteInit). Reject before any resolve, fence, ticket or
+  // I/O.
+  if (!dry_run && context.ActiveTransaction().IsReadOnly()) {
+    throw TransactionException(
+        "Cannot run Lance maintenance - transaction is launched in read-only "
+        "mode");
+  }
   if (bind_data.op == LanceMaintenanceOp::CLEANUP && !dry_run &&
       !context.transaction.IsAutoCommit()) {
     throw TransactionException(
